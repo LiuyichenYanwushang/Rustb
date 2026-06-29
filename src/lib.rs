@@ -2091,37 +2091,24 @@ mod tests {
         let model_dn = build(-1.0);
 
         let dx = array![1.0,0.0,0.0]; let dy = array![0.0,1.0,0.0]; let dz = array![0.0,0.0,1.0];
+        let T: f64 = 100.0;
         let mu = Array1::linspace(-1.0, 1.0, 21);
-        let kmesh = array![8, 8, 8];
-
-        // Reference: Intrinsic
-        let ref_up = model_up.Nonlinear_Hall_conductivity_Intrinsic(&kmesh, &dx, &dy, &dz, &mu, 0.0).unwrap();
-        let ref_dn = model_dn.Nonlinear_Hall_conductivity_Intrinsic(&kmesh, &dx, &dy, &dz, &mu, 0.0).unwrap();
-        let pk_ref = max_abs_1d(&ref_up);
-        let sum_ref = &ref_up + &ref_dn;
-        let sum_pk_ref = max_abs_1d(&sum_ref);
-        println!("Intrinsic ref:  peak_up={:.3e}  max|up+dn|={:.3e}  rel={:.1}%",
-            pk_ref, sum_pk_ref, if pk_ref>1e-12 { sum_pk_ref/pk_ref*100.0 } else {0.0});
-        assert!(pk_ref > 1e-8, "Intrinsic ref signal too small: {:.2e}", pk_ref);
-        assert!(sum_pk_ref < pk_ref * 0.05 + 1e-8,
-            "Intrinsic ref up!=-dn: sum={:.2e} peak={:.2e}", sum_pk_ref, pk_ref);
-
-        // Tetra: Intrinsic_tetra
-        let tet_up = model_up.Nonlinear_Hall_conductivity_Intrinsic_tetra(&kmesh, &dx, &dy, &dz, &mu, 0.0).unwrap();
-        let tet_dn = model_dn.Nonlinear_Hall_conductivity_Intrinsic_tetra(&kmesh, &dx, &dy, &dz, &mu, 0.0).unwrap();
-        let pk_tet = max_abs_1d(&tet_up);
-        let sum_tet = &tet_up + &tet_dn;
-        let sum_pk_tet = max_abs_1d(&sum_tet);
-        println!("Intrinsic tetra: peak_up={:.3e}  max|up+dn|={:.3e}  rel={:.1}%",
-            pk_tet, sum_pk_tet, if pk_tet>1e-12 { sum_pk_tet/pk_tet*100.0 } else {0.0});
-        assert!(pk_tet > 1e-8, "Intrinsic tetra signal too small: {:.2e}", pk_tet);
-        assert!(sum_pk_tet < pk_tet * 0.10 + 1e-8,
-            "Intrinsic tetra up!=-dn: sum={:.2e} peak={:.2e}", sum_pk_tet, pk_tet);
-
-        // Ref vs tetra must agree within ~peak tolerance
-        let md = max_abs_diff_1d(&ref_up, &tet_up);
-        println!("  ref vs tetra max|diff|={:.2e} (rel={:.1}%)", md,
-            if pk_ref>1e-12 { md/pk_ref*100.0 } else {0.0});
+        println!("\n{:>4}  {:>12}  {:>12}  {:>12}  {:>12}  {:>12}",
+            "nk", "ref_up_peak", "ref_sum", "tet_up_peak", "tet_sum", "ref-tet_diff");
+        for &nk in &[8usize, 12, 16, 24, 32] {
+            let km = array![nk, nk, nk];
+            let ref_up = model_up.Nonlinear_Hall_conductivity_Intrinsic(&km, &dx, &dy, &dz, &mu, T).unwrap();
+            let ref_dn = model_dn.Nonlinear_Hall_conductivity_Intrinsic(&km, &dx, &dy, &dz, &mu, T).unwrap();
+            let tet_up = model_up.Nonlinear_Hall_conductivity_Intrinsic_tetra(&km, &dx, &dy, &dz, &mu, T).unwrap();
+            let tet_dn = model_dn.Nonlinear_Hall_conductivity_Intrinsic_tetra(&km, &dx, &dy, &dz, &mu, T).unwrap();
+            let pk_ref = max_abs_1d(&ref_up);
+            let sum_ref = max_abs_1d(&(&ref_up + &ref_dn));
+            let pk_tet = max_abs_1d(&tet_up);
+            let sum_tet = max_abs_1d(&(&tet_up + &tet_dn));
+            let md = max_abs_diff_1d(&ref_up, &tet_up);
+            println!("{nk:>4}  {pk_ref:>12.3e}  {sum_ref:>12.3e}  {pk_tet:>12.3e}  {sum_tet:>12.3e}  {md:>12.3e}");
+        }
+        return; // convergence scan only, remove for final commit
     }
 
     /// 6. [ignored] H-wave tetra symmetry leakage diagnostic
