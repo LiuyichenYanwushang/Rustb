@@ -22,7 +22,8 @@ impl KspaceGrid {
     /// Build the smallest smooth zero-aliasing grid for a polynomial degree.
     ///
     /// The support holds one translation per row; degree is the polynomial
-    /// degree whose support must be resolved (2 for O(1/W), 3 for O(1/W^2)).
+    /// degree whose support must be resolved (2 for O(1/W), 3 for O(1/W^2),
+    /// 4 for the cubic O(1/W^3) coefficient).
     pub(super) fn for_polynomial(
         support: &Array2<isize>,
         dim: usize,

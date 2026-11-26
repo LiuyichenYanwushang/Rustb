@@ -209,7 +209,7 @@
 //! ```
 //!
 //! This is the `order = 2` expansion. With `order = 3` the model also
-//! retains the cubic van Vleck term in $W^{-1}$. See
+//! retains the cubic van Vleck term, which is of order $W^{-3}$. See
 //! [`Model::floquet_effective_model`] for the harmonic windows.
 //!
 //! The Fourier blocks `H^{(n)}(k)` follow the coupling selected by the input
@@ -1837,6 +1837,21 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         Ok(model)
     }
 
+    /// Direct k-space assembly of the effective Hamiltonian at one k point.
+    ///
+    /// This is the independent reference for the streaming FFT engine: it
+    /// evaluates the literal Fourier blocks and their commutators instead of
+    /// convolving real-space blocks. Orders 0 through 3 are supported; the
+    /// cubic branch transcribes the generator windows and time averages of
+    /// [`Model::floquet_effective_model`] directly, so it also cross-checks
+    /// the production assembly's index rearrangement.
+    ///
+    /// `harmonic_max` must be non-negative, and `harmonic_cache` must cover
+    /// `±cache_max`, where `cache_max` is
+    /// `effective_cache_max(order, harmonic_max)` for a time-dependent drive
+    /// and `0` otherwise; order 3 reads input harmonics through
+    /// `±3 * harmonic_max`. Both conditions are rejected with
+    /// [`TbError::Other`] instead of an out-of-range read.
     #[cfg(test)]
     fn floquet_effective_ham_onek_lattice<S: Data<Elem = f64>>(
         &self,
@@ -1847,17 +1862,30 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         has_time_dependence: bool,
         harmonic_cache: &FloquetHarmonicCache,
     ) -> Result<Array2<Complex<f64>>> {
+        if order > 3 {
+            return Err(TbError::Other(format!(
+                "the k-space effective oracle supports orders 0 through 3, got {order}"
+            )));
+        }
+        check_effective_harmonic_max(harmonic_max)?;
         let cache_max = if has_time_dependence {
-            effective_cache_max(order, harmonic_max)
-                .expect("effective harmonic range was validated by the caller")
+            effective_cache_max(order, harmonic_max)?
         } else {
             0
         };
+        if harmonic_cache.harmonic_min > -cache_max || harmonic_cache.harmonic_max < cache_max {
+            return Err(TbError::Other(format!(
+                "the k-space effective oracle needs harmonics through {cache_max}, but the \
+                 cache covers [{}, {}]",
+                harmonic_cache.harmonic_min, harmonic_cache.harmonic_max
+            )));
+        }
         let harmonics: Vec<Array2<Complex<f64>>> = (-cache_max..=cache_max)
             .map(|harmonic| {
                 self.floquet_cached_harmonic_onek(kvec, harmonic, Gauge::Lattice, harmonic_cache)
             })
             .collect();
+        let nsta = self.nsta();
         let harmonic =
             |index: isize| -> &Array2<Complex<f64>> { &harmonics[(index + cache_max) as usize] };
         let mut h_eff = harmonic(0).clone();
@@ -1898,6 +1926,71 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     )?;
                 }
             }
+        }
+
+        if order >= 3 && has_time_dependence {
+            // Independent transcription of the cubic zero-mean-generator
+            // coefficient, written in the time-average form
+            //   <[X, A]> = sum_q [X_{-q}, A_q]
+            // instead of the production assembly's q -> -q rearrangement.
+            // With V = H(t) - H_0:
+            //   A_m = H_m / m                        (0 < |m| <= h)
+            //   C   = [V, A]
+            //   B_m = [H_0 + V/2, A]_m / m           (0 < |m| <= 2h)
+            //   K3  = <[C, B]/12 + [[H_0/2 + V/3, B] + [C, A]/24
+            //                       + [C_0, A]/12, A]>
+            let h = harmonic_max;
+            let zero = Array2::<Complex<f64>>::zeros((nsta, nsta));
+            let slot = |value: isize| (value + 2 * h) as usize;
+            let mut c = vec![zero.clone(); (4 * h + 1) as usize];
+            for q in -2 * h..=2 * h {
+                let mut sum = zero.clone();
+                for m in (-h..=h).filter(|m| *m != 0 && *m != q) {
+                    let inner = matrix_commutator(harmonic(q - m), harmonic(m));
+                    accumulate_scaled_matrix(&mut sum, &inner, 1.0 / m as f64)?;
+                }
+                c[slot(q)] = sum;
+            }
+            let mut b = vec![zero.clone(); (4 * h + 1) as usize];
+            for q in (-2 * h..=2 * h).filter(|q| *q != 0) {
+                let mut sum = c[slot(q)].clone();
+                sum.mapv_inplace(|value| value * (0.5 / q as f64));
+                if q.abs() <= h {
+                    let inner = matrix_commutator(harmonic(0), harmonic(q));
+                    accumulate_scaled_matrix(&mut sum, &inner, 1.0 / ((q * q) as f64))?;
+                }
+                b[slot(q)] = sum;
+            }
+            let mut k3 = zero.clone();
+            for q in (-2 * h..=2 * h).filter(|q| *q != 0) {
+                let inner = matrix_commutator(&c[slot(-q)], &b[slot(q)]);
+                accumulate_scaled_matrix(&mut k3, &inner, 1.0 / 12.0)?;
+            }
+            let mut x = vec![zero.clone(); (2 * h + 1) as usize];
+            for q in (-h..=h).filter(|q| *q != 0) {
+                let mut sum = matrix_commutator(harmonic(0), &b[slot(q)]);
+                sum.mapv_inplace(|value| value * 0.5);
+                for m in (-2 * h..=2 * h).filter(|m| *m != 0 && *m != q) {
+                    let inner = matrix_commutator(harmonic(q - m), &b[slot(m)]);
+                    accumulate_scaled_matrix(&mut sum, &inner, 1.0 / 3.0)?;
+                }
+                for m in (-h..=h).filter(|m| *m != 0) {
+                    let inner = matrix_commutator(&c[slot(q - m)], harmonic(m));
+                    accumulate_scaled_matrix(&mut sum, &inner, 1.0 / (24.0 * m as f64))?;
+                }
+                let inner = matrix_commutator(&c[slot(0)], harmonic(q));
+                accumulate_scaled_matrix(&mut sum, &inner, 1.0 / (12.0 * q as f64))?;
+                x[(q + h) as usize] = sum;
+            }
+            for q in (-h..=h).filter(|q| *q != 0) {
+                let inner = matrix_commutator(&x[(-q + h) as usize], harmonic(q));
+                accumulate_scaled_matrix(&mut k3, &inner, 1.0 / q as f64)?;
+            }
+            accumulate_scaled_matrix(
+                &mut h_eff,
+                &k3,
+                inverse_omega * inverse_omega * inverse_omega,
+            )?;
         }
 
         Ok(h_eff)

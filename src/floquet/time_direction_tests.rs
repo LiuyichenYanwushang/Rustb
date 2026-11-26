@@ -97,7 +97,7 @@ fn van_vleck_orders_converge_to_forward_propagation() {
             ],
         );
         let reference = propagated_positive_energy(omega, 8192, false);
-        let mut row = [0.0; 3];
+        let mut row = [0.0; 4];
         for (order, error) in row.iter_mut().enumerate() {
             let options = FloquetEffectiveOptions::default()
                 .with_order(order)
@@ -112,7 +112,7 @@ fn van_vleck_orders_converge_to_forward_propagation() {
             .unwrap();
             *error = (levels[1] - reference).abs();
         }
-        eprintln!("W={omega}: forward propagation residuals order0/1/2 = {row:?}");
+        eprintln!("W={omega}: forward propagation residuals order0/1/2/3 = {row:?}");
         assert!(
             row[1] < 0.3 * row[0],
             "first-order sign must improve forward dynamics"
@@ -120,6 +120,14 @@ fn van_vleck_orders_converge_to_forward_propagation() {
         assert!(
             row[2] < 0.3 * row[1],
             "second-order terms must improve the physical first order"
+        );
+        // At W = 96 the cubic residual already sits on the reference's
+        // roundoff floor (its 48 -> 96 ratio is ~3.6, not ~16), so this per-W
+        // assertion is a loose improvement test; the quantitative W^-4 check
+        // below uses only the first frequency doubling.
+        assert!(
+            row[3] < 0.5 * row[2],
+            "cubic terms must improve the physical second order"
         );
         errors.push(row);
     }
@@ -134,4 +142,15 @@ fn van_vleck_orders_converge_to_forward_propagation() {
         assert!((3.0..5.5).contains(&ratios[1]));
         assert!((5.0..11.0).contains(&ratios[2]));
     }
+    // The cubic residual must fall as W^-4 in the clean asymptotic window. Only
+    // the first frequency doubling is compared: the W = 96 sample is already
+    // limited by the forward-propagation reference's own roundoff, whose drift
+    // with the step count is O(1e-9). The first-order and second-order ratios
+    // remain meaningful there.
+    let cubic = errors[0][3] / errors[1][3];
+    eprintln!("cubic frequency-doubling residual ratio = {cubic}");
+    assert!(
+        cubic > 10.0,
+        "the cubic residual must fall faster than W^-3, got ratio {cubic}"
+    );
 }

@@ -165,10 +165,10 @@ fn row_of<const DIM: usize>(ham_r: &Array2<isize>, vector: &[isize; DIM]) -> Opt
     (0..ham_r.nrows()).find(|&row| (0..DIM).all(|axis| ham_r[[row, axis]] == vector[axis]))
 }
 
-/// The documented effective-model support: the input blocks, plus the pairwise
-/// Minkowski layer for order >= 1 and the triple layer for order >= 2, all
-/// present whenever harmonic_max > 0. The origin row comes first; the rest keep
-/// lexicographic order.
+/// The documented effective-model support: the input blocks plus every
+/// Minkowski layer through order + 1, all present whenever harmonic_max > 0.
+/// Order 3 is degree four in the input blocks, so it reaches the fourfold
+/// layer. The origin row comes first; the rest keep lexicographic order.
 fn documented_support<const DIM: usize>(
     model: &Model<false, DIM>,
     harmonic_max: isize,
@@ -180,19 +180,26 @@ fn documented_support<const DIM: usize>(
         vectors.insert(*vector);
     }
     if harmonic_max > 0 && order >= 1 {
-        let mut pairs = BTreeSet::<[isize; DIM]>::new();
-        for left in &primitive {
-            for right in &primitive {
-                pairs.insert(add_vectors(*left, *right));
-            }
+        // Level k holds every sum of exactly k primitive vectors. Each level is
+        // an exact Minkowski layer, so the union covers all 1..=order+1 sums.
+        // The production `polynomial_support` only re-expands vectors newly
+        // marked at the previous level, and the two sets are still equal: for a
+        // sum s with minimal factor count r, removing one factor leaves a
+        // minimal (r-1)-sum, which is newly marked at level r-1 and therefore
+        // expanded into s at level r. The pruned union is this union.
+        let mut level = BTreeSet::<[isize; DIM]>::new();
+        for vector in &primitive {
+            level.insert(*vector);
         }
-        vectors.extend(pairs.iter().copied());
-        if order >= 2 {
-            for pair in &pairs {
+        for _ in 2..=order + 1 {
+            let mut next = BTreeSet::<[isize; DIM]>::new();
+            for left in &level {
                 for right in &primitive {
-                    vectors.insert(add_vectors(*pair, *right));
+                    next.insert(add_vectors(*left, *right));
                 }
             }
+            vectors.extend(next.iter().copied());
+            level = next;
         }
     }
     let zero = [0_isize; DIM];
@@ -323,6 +330,7 @@ fn effective<const SPIN: bool, const DIM: usize, R: RMatrixData>(
 /// Literal signed sums evaluated directly at fractional k, independently of
 /// the FFT grid and all adjoint and swapped-inner reuse in the slab engine.
 pub(super) fn assert_matches_oracle<const SPIN: bool, const DIM: usize>(
+    context: &str,
     model: &Model<SPIN, DIM>,
     evaluated: &Model<SPIN, DIM>,
     drive: &FloquetDrive,
@@ -352,7 +360,8 @@ pub(super) fn assert_matches_oracle<const SPIN: bool, const DIM: usize>(
             let reference = expected[index];
             assert!(
                 (entry - reference).norm() <= 1e-10 * scale,
-                "order {order}, cutoff {harmonic_max}, k={k:?}, at {index:?}: {entry} vs {reference}"
+                "{context}: order {order}, cutoff {harmonic_max}, k={k:?}, \
+                 at {index:?}: {entry} vs {reference}"
             );
         }
     }
@@ -593,23 +602,83 @@ fn cubic_peierls_only_support_and_time_origin() {
 }
 
 #[test]
+fn onek_oracle_rejects_unsupported_orders_and_narrow_caches() {
+    let model = one_dimensional_model();
+    let drive = two_mode_drive::<1>();
+    let k = array![0.17];
+    let h = 1;
+    let covering = model.floquet_harmonic_cache(&drive, -3 * h, 3 * h, &BESSEL);
+    // Order 4 has no formula here. Fail instead of silently returning the
+    // cubic expansion, which is the gap this oracle used to have for order 3.
+    let error = model
+        .floquet_effective_ham_onek_lattice(&k, &drive, 4, h, true, &covering)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("orders 0 through 3"),
+        "unexpected error: {error}"
+    );
+    // The cubic branch reads input harmonics through +-3h, so a +-h or +-2h
+    // cache must be rejected before any out-of-range harmonic read. The +-2h
+    // case distinguishes the cubic window from the +-2h second-order window.
+    for narrow_max in [h, 2 * h] {
+        let narrow = model.floquet_harmonic_cache(&drive, -narrow_max, narrow_max, &BESSEL);
+        let error = model
+            .floquet_effective_ham_onek_lattice(&k, &drive, 3, h, true, &narrow)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cache covers"),
+            "unexpected error for a +-{narrow_max} cache: {error}"
+        );
+    }
+    // The documented window is accepted, and a negative cutoff fails closed.
+    assert!(
+        model
+            .floquet_effective_ham_onek_lattice(&k, &drive, 3, h, true, &covering)
+            .is_ok()
+    );
+    let error = model
+        .floquet_effective_ham_onek_lattice(&k, &drive, 3, -1, true, &covering)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("non-negative"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn streaming_fft_preserves_support_metadata_and_matches_literal_sum() {
-    fn check<const DIM: usize>(model: &Model<false, DIM>) {
+    fn check<const DIM: usize>(label: &str, model: &Model<false, DIM>) {
         let drive = two_mode_drive::<DIM>();
-        for order in 0..=2 {
+        // Order 3 is included: it exercises the cubic generator windows and
+        // the fourfold Minkowski support against the direct k-space oracle.
+        for order in 0..=3 {
             for cutoff in 0..=2 {
                 let actual = effective(model, &drive, order, cutoff);
-                assert_metadata_preserved("FFT", model, &actual);
-                assert_support("FFT", &actual, &documented_support(model, cutoff, order));
-                assert_exactly_hermitian("FFT", &actual);
-                assert_matches_oracle(model, &actual, &drive, order, cutoff);
+                if order == 3 && cutoff > 0 {
+                    // The cubic term must actually change the model, so the
+                    // order-3 oracle comparison below is not vacuous.
+                    let lower = effective(model, &drive, 2, cutoff);
+                    let k = Array1::from_shape_fn(DIM, |axis| 0.13 + 0.37 * axis as f64);
+                    let cubic = actual.gen_ham(&k, Gauge::Lattice);
+                    let scale = cubic.iter().fold(0.0_f64, |m, z| m.max(z.norm()));
+                    let change = matrix_error(&cubic, &lower.gen_ham(&k, Gauge::Lattice));
+                    assert!(
+                        change > 1e-6 * scale,
+                        "{label}: order 3 must differ from order 2 at cutoff {cutoff}: \
+                         change {change:e}, scale {scale:e}"
+                    );
+                }
+                assert_metadata_preserved(label, model, &actual);
+                assert_support(label, &actual, &documented_support(model, cutoff, order));
+                assert_exactly_hermitian(label, &actual);
+                assert_matches_oracle(label, model, &actual, &drive, order, cutoff);
             }
         }
     }
-    check(&one_dimensional_model());
-    check(&two_dimensional_model());
-    check(&three_dimensional_model(1));
-    check(&long_range_chain());
+    check("1D", &one_dimensional_model());
+    check("2D", &two_dimensional_model());
+    check("3D", &three_dimensional_model(1));
+    check("long range chain", &long_range_chain());
 }
 
 #[test]
@@ -626,15 +695,26 @@ fn static_or_cancelling_drives_keep_exact_h0_and_zero_minkowski_layers() {
         ),
     ] {
         let static_model = effective(&model, &drive, 0, 2);
-        let order_two = effective(&model, &drive, 2, 2);
-        assert_support("static FFT", &order_two, &documented_support(&model, 2, 2));
-        assert!(order_two.hamR.nrows() > static_model.hamR.nrows());
-        for (ir, row) in support_vectors::<2>(&order_two.hamR).iter().enumerate() {
-            let block = order_two.ham.index_axis(Axis(0), ir);
-            if let Some(input) = row_of(&static_model.hamR, row) {
-                assert_eq!(block, static_model.ham.index_axis(Axis(0), input));
-            } else {
-                assert!(block.iter().all(|z| *z == Complex::new(0.0, 0.0)));
+        assert_support(
+            "static FFT order 0",
+            &static_model,
+            &documented_support(&model, 2, 0),
+        );
+        // Orders 2 and 3 keep their documented Minkowski layers (degree three
+        // and four) even though no correction is generated: input rows equal
+        // the driven time average and every generated row is exactly zero.
+        for order in [2, 3] {
+            let correction = effective(&model, &drive, order, 2);
+            let context = format!("static FFT order {order}");
+            assert_support(&context, &correction, &documented_support(&model, 2, order));
+            assert!(correction.hamR.nrows() > static_model.hamR.nrows());
+            for (ir, row) in support_vectors::<2>(&correction.hamR).iter().enumerate() {
+                let block = correction.ham.index_axis(Axis(0), ir);
+                if let Some(input) = row_of(&static_model.hamR, row) {
+                    assert_eq!(block, static_model.ham.index_axis(Axis(0), input));
+                } else {
+                    assert!(block.iter().all(|z| *z == Complex::new(0.0, 0.0)));
+                }
             }
         }
     }
@@ -729,7 +809,7 @@ fn slab_fft_matches_with_one_and_four_rayon_threads() {
     });
     assert_same(&serial.0, &parallel.0);
     assert_same(&serial.1, &parallel.1);
-    assert_matches_oracle(&model, &parallel.0, &drive, 2, 1);
+    assert_matches_oracle("slab FFT", &model, &parallel.0, &drive, 2, 1);
 
     // Only the diagonal hop at R=(1,-1) can pair with itself to reach 2R.
     // At that row the two gradient products give -2 |a·d|² t², then the
@@ -792,7 +872,7 @@ fn streaming_spinful_model_matches_literal_sum() {
     model.set_onsite(&arr1(&[0.2, -0.2]), None);
     let drive = two_mode_drive::<1>();
     let actual = effective(&model, &drive, 2, 2);
-    assert_matches_oracle(&model, &actual, &drive, 2, 2);
+    assert_matches_oracle("spinful", &model, &actual, &drive, 2, 2);
 }
 
 #[test]
