@@ -923,7 +923,10 @@ further callbacks run.
 order. Effective models preserve the input metadata and choose their own
 support. The legacy test-only DFT reference covers orders 0–2 and accepts
 explicit `n_time` and `target_hamR` for cross-checks; the latter must be
-unique and closed under `R -> -R`. Neither option is public.
+unique and closed under `R -> -R`. Neither option is public. The test-only
+direct k-space oracle (`floquet_effective_ham_onek_lattice`) covers orders
+0–3 and rejects higher orders instead of returning a lower-order expansion;
+the streaming FFT tests compare every supported order through it.
 
 **FFT workspace and threading:** OpenBLAS and MKL evaluate disjoint k slices
 in the same Rayon pool. The 64 GiB FFT working-set cap limits how many slices

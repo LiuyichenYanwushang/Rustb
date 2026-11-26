@@ -146,9 +146,10 @@ fn canonical(vector: &[isize; 3]) -> bool {
 
 /// Exact output support, in lexicographic order.
 ///
-/// The result is the union of the input support, its pairwise Minkowski sum
-/// when harmonic_max > 0 and order >= 1, and its triple sum when order >= 2,
-/// matching the zero-valued layers the real-space wrapper inserts.
+/// The result is the union of the input support and, when harmonic_max > 0,
+/// every Minkowski layer of exactly 2..=degree factors, matching the zero-valued
+/// layers the real-space wrapper inserts: order 1 reaches double sums, order 2
+/// triple sums, and order 3 (degree four) fourfold sums.
 pub(super) fn effective_support(
     support: &Array2<isize>,
     dim: usize,

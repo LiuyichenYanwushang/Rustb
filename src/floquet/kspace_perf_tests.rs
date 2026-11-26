@@ -101,7 +101,7 @@ fn kspace_engine_matches_literal_sum_on_a_synthetic_model() {
         kspace.hamR.nrows(),
         started.elapsed().as_secs_f64()
     );
-    super::kspace_tests::assert_matches_oracle(&model, &kspace, &drive, 2, 2);
+    super::kspace_tests::assert_matches_oracle("synthetic", &model, &kspace, &drive, 2, 2);
 }
 
 #[test]

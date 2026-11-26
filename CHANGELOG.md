@@ -436,6 +436,11 @@
 - Move example and test output into `target/`, remove tracked band-data
   products, and stop ignoring Rust source under `tests/`. Handle previously
   discarded example plotting errors.
+- Cover the cubic van Vleck order in the test-only direct k-space oracle
+  (it previously returned the second-order expansion for `order = 3` and now
+  rejects unsupported orders), and exercise order 3 through the streaming FFT,
+  support, and forward-propagation tests. Correct the module documentation
+  that stated the cubic term as `W^-1`.
 
 This repair batch does not migrate every infallible library API to `Result`,
 privatize `Model` fields, add Floquet q-scan caches, split large modules,
