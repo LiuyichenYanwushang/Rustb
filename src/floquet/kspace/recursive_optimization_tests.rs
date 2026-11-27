@@ -11,7 +11,7 @@ fn dense_series(h: usize, d: usize, seed: usize) -> Series {
             ((5 * slot + 13 * i + 2 * j + 3 * seed) % 19) as f64 / 64.0 - 0.125,
         );
     }
-    series.refresh().unwrap();
+    series.refresh();
     series
 }
 
@@ -36,11 +36,11 @@ fn impose_parity(series: &mut Series, sign: f64) {
             series.data[[h, j, i]] = series.data[[h, i, j]].conj() * sign;
         }
     }
-    series.refresh().unwrap();
+    series.refresh();
 }
 
 // Deliberately evaluate every ordered pair using ordinary matrix products:
-// no cached minima, zero-block skips, unordered folding or adjoint reuse.
+// no activity cache, zero-block skips, unordered folding or adjoint reuse.
 fn reference_commutator(left: ArrayView3<'_, C>, right: ArrayView3<'_, C>) -> Array3<C> {
     let d = left.shape()[1];
     let mut out = Array3::zeros((left.shape()[0] + right.shape()[0] - 1, d, d));
@@ -83,7 +83,7 @@ fn generic_and_paired_convolutions_match_ordered_matrix_products() {
                 for sparse in [false, true] {
                     if sparse {
                         left.data.index_axis_mut(Axis(0), ha).fill(C::new(0.0, 0.0));
-                        left.refresh().unwrap();
+                        left.refresh();
                     }
                     let reference = reference_commutator(left.data.view(), right.data.view());
                     for weight in [1.0, -0.375] {
@@ -100,8 +100,7 @@ fn generic_and_paired_convolutions_match_ordered_matrix_products() {
                             weight,
                             paired,
                             &mut products,
-                        )
-                        .unwrap();
+                        );
                         add_commutator(
                             &left,
                             &right,
@@ -109,8 +108,7 @@ fn generic_and_paired_convolutions_match_ordered_matrix_products() {
                             weight,
                             paired,
                             &mut products,
-                        )
-                        .unwrap();
+                        );
                         assert_close(full.view(), expected.view());
                         assert_close(
                             mean.view(),
@@ -138,7 +136,7 @@ fn first_commutator_unordered_fold_matches_full_ordered_reference() {
             }
             // This kernel takes V, not H: its zero harmonic must vanish.
             input.data.index_axis_mut(Axis(0), h).fill(C::new(0.0, 0.0));
-            input.refresh().unwrap();
+            input.refresh();
             let mut s1 = input.data.clone();
             for (slot, mut matrix) in s1.outer_iter_mut().enumerate() {
                 let m = slot as isize - h as isize;
@@ -152,10 +150,8 @@ fn first_commutator_unordered_fold_matches_full_ordered_reference() {
                 let mut full = Array3::zeros(expected.dim());
                 let mut mean = Array3::zeros((1, d, d));
                 let mut products = [Array2::zeros((d, d)), Array2::zeros((d, d))];
-                add_first_commutator(&input, full.view_mut(), scale, paired, &mut products)
-                    .unwrap();
-                add_first_commutator(&input, mean.view_mut(), scale, paired, &mut products)
-                    .unwrap();
+                add_first_commutator(&input, full.view_mut(), scale, paired, &mut products);
+                add_first_commutator(&input, mean.view_mut(), scale, paired, &mut products);
                 assert_close(full.view(), expected.view());
                 assert_close(
                     mean.view(),
@@ -199,52 +195,46 @@ fn normalization_can_hide_raw_adjoint_mismatch() {
     assert!(exact_hermitian_series(normalized.view()));
 }
 
-fn assert_cached_minima(series: &Series) {
-    assert_eq!(series.minimum.len(), series.data.shape()[0]);
-    for (&cached, block) in series.minimum.iter().zip(series.data.outer_iter()) {
-        let mut expected = f64::INFINITY;
-        for z in block {
-            assert!(z.re.is_finite() && z.im.is_finite());
-            for component in [z.re, z.im] {
-                if component != 0.0 {
-                    expected = expected.min(component.abs());
-                }
-            }
-        }
-        assert_eq!(
-            cached,
-            if expected.is_infinite() {
-                0.0
-            } else {
-                expected
-            }
-        );
+fn assert_cached_activity(series: &Series) {
+    assert_eq!(series.nonzero.len(), series.data.shape()[0]);
+    for (&cached, block) in series.nonzero.iter().zip(series.data.outer_iter()) {
+        let expected = block.iter().any(|z| z.re != 0.0 || z.im != 0.0);
+        assert_eq!(cached, expected);
     }
 }
 
 #[test]
-fn refreshing_minima_clears_stale_blocks_and_rejects_nonfinite_components() {
+fn refreshing_activity_clears_stale_blocks_without_validating_components() {
     let mut series = Series::new(1, 2);
+    assert_eq!(series.nonzero, [false, false, false]);
     series.data[[0, 0, 0]] = C::new(3.0, -0.125);
     series.data[[2, 1, 0]] = C::new(0.0, 0.5);
-    series.refresh().unwrap();
-    assert_eq!(series.minimum, [0.125, 0.0, 0.5]);
+    series.refresh();
+    assert_eq!(series.nonzero, [true, false, true]);
     series.data.fill(C::new(0.0, -0.0));
     series.data[[1, 0, 1]] = C::new(-0.0625, 0.25);
-    series.refresh().unwrap();
-    assert_eq!(series.minimum, [0.0, 0.0625, 0.0]);
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        for z in [C::new(bad, 0.0), C::new(0.0, bad)] {
+    series.refresh();
+    assert_eq!(series.nonzero, [false, true, false]);
+    for active in [
+        f64::from_bits(1),
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        for z in [C::new(active, 0.0), C::new(0.0, active)] {
             series.data.fill(C::new(0.0, 0.0));
-            series.refresh().unwrap();
-            // This block's cached minimum is zero: finiteness must still be read.
+            series.refresh();
+            // Activity is not a finite/range validator: all these entries are
+            // nonzero, even when their components are subnormal or nonfinite.
             series.data[[2, 1, 1]] = z;
-            assert!(series.refresh().is_err());
+            series.refresh();
+            assert_eq!(series.nonzero, [false, false, true]);
+            assert_cached_activity(&series);
         }
     }
     series.data.fill(C::new(0.0, 0.0));
-    series.refresh().unwrap();
-    assert_eq!(series.minimum, [0.0, 0.0, 0.0]);
+    series.refresh();
+    assert_eq!(series.nonzero, [false, false, false]);
 }
 
 #[test]
@@ -309,7 +299,7 @@ fn dense_sparse_dense_points_reuse_scratch_in_serial_and_rayon_pools() {
                     .chain(&scratch.effective)
                     .chain(scratch.nested.iter().flatten().filter_map(Option::as_ref))
                 {
-                    assert_cached_minima(series);
+                    assert_cached_activity(series);
                 }
                 if point % 3 == 1 || order == 0 || h == 0 {
                     assert!(reused.iter().all(|&z| z == C::new(0.0, 0.0)));
@@ -334,7 +324,7 @@ fn dense_sparse_dense_points_reuse_scratch_in_serial_and_rayon_pools() {
 fn scratch_payload_and_metadata_fit_budget_without_dead_terminal_tables() {
     let small_cases =
         (0..=10).flat_map(|order| (0..=3).flat_map(move |h| [1, 2, 5].map(|d| (order, h, d))));
-    // Make minima storage and matrix payload separately dominate header slack.
+    // Make activity storage and matrix payload separately dominate header slack.
     for (order, h, d) in small_cases.chain([(6, 257, 1), (2, 1, 64)]) {
         let plan = Plan::new(order, h as isize, d).unwrap();
         let scratch = Scratch::new(&plan, d);
@@ -374,7 +364,7 @@ fn scratch_payload_and_metadata_fit_budget_without_dead_terminal_tables() {
             .chain(scratch.nested.iter().flatten().filter_map(Option::as_ref))
         {
             bytes +=
-                series.data.len() * size_of::<C>() + series.minimum.capacity() * size_of::<f64>();
+                series.data.len() * size_of::<C>() + series.nonzero.capacity() * size_of::<bool>();
         }
         bytes += (scratch.mean.len()
             + scratch.work.len()

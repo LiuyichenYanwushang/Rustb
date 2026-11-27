@@ -907,13 +907,14 @@ right-hand side) is needed: do not cache final-order `T[:,N]`, and keep
 penultimate `T[r,N-1]` with even `r` transient. Convert each nonterminal `Phi_n`
 to `S_(n+1)` in place. Retain the full generated harmonic ranges of every
 required dependency; this pruning does not change the input-cutoff semantics.
-Reuse scratch across points, including single-thread execution, and cache each
-operand block's minimum nonzero component magnitude for arithmetic range checks.
-The first commutator combines unordered harmonic pairs by antisymmetry before
-matrix multiplication. Enable adjoint reuse only for exact input parity
-(`H_-m = H_m†`), never a tolerance-based input projection; preserve the
-general-complex fallback. Spatial FFT roundoff can prevent that exact parity
-and hence reuse.
+Reuse scratch across points, including single-thread execution, and cache only
+whether each operand block has a nonzero component using an early-exit scan.
+Retain exact zero-block and commutation equality shortcuts as algebraic/performance
+optimizations, not arithmetic-safety checks. The first commutator combines
+unordered harmonic pairs by antisymmetry before matrix multiplication. Enable
+adjoint reuse only for exact raw-input parity (`H_-m = H_m†`), never a
+tolerance-based input projection; preserve the general-complex fallback. Spatial
+FFT roundoff can prevent that exact parity and hence reuse.
 Harmonic convolutions remain full linear convolutions with no time FFT in the
 recursion (the link coefficient DFT fallback is separate). Cost grows with both
 order and harmonic support; do not claim order-independent `O(M²)`, a speedup
@@ -927,12 +928,16 @@ on `W`, as with full position coupling, formal inverse-frequency order is not
 automatically a literal asymptotic error estimate at fixed drive.
 
 The conservative 64 GiB working-set preflight includes retained harmonic caches,
-FFT buffers, recursion tables/scratch, range/table metadata and output, not all
+FFT buffers, recursion tables/scratch, activity/table metadata and output, not all
 coefficient-generation temporaries or caller allocations. Account for the full
-generated-harmonic dependencies. Reject unrepresentable ranges, coefficients and
-non-finite recurrence arithmetic; extreme scales may fail even where the
-specialized low-order solver succeeds. These optimizations change no public API
-and require no new dependencies.
+generated-harmonic dependencies. Retain shape/index and frequency validation,
+finite `H/W` normalization, representable Bernoulli-coefficient preflight and
+final finite-correction checks. Do not perform per-component scaling,
+minimum-product or per-coefficient finite/minimum guards inside the recurrence.
+Ordinary IEEE subnormal values and underflow are allowed; detection of intermediate
+underflow/overflow loss or cancellation is not guaranteed. A finite result is not
+an accuracy certificate: rescale extreme inputs and check cutoff/order convergence
+independently. These optimizations change no public API and require no new dependencies.
 
 ### Graphene circular-light benchmarks (tests in [floquet/tests.rs](<src/floquet/tests.rs>))
 

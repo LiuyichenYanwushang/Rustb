@@ -1688,15 +1688,16 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// ```
     ///
     /// # Errors
-    /// Rejects invalid input, unrepresentable index ranges or coefficients,
-    /// non-finite recurrence arithmetic, and working sets beyond the 64 GiB
-    /// budget. There is no fixed formula-order cap; available memory and f64
-    /// arithmetic still limit attainable orders. This budget covers retained
-    /// harmonic/FFT/recursion buffers, not all coefficient-generation temporaries
-    /// or the caller's allocations. Subnormal intermediate products/scalings
-    /// are conservatively rejected, even if the final answer would fit in f64;
-    /// this is not an error or conditioning bound. Extreme-scale inputs may be
-    /// rejected where the optimized solver has specialized rescaling paths.
+    /// Rejects invalid input, unrepresentable index ranges or Bernoulli
+    /// coefficients, non-finite `H/W` normalization or final corrections, and
+    /// working sets beyond the 64 GiB budget. There is no fixed formula-order
+    /// cap; available memory and `f64` arithmetic still limit attainable orders.
+    /// This budget covers retained harmonic/FFT/recursion buffers, not all
+    /// coefficient-generation temporaries or the caller's allocations.
+    /// Ordinary recurrence arithmetic permits subnormal values and underflow;
+    /// detection of intermediate underflow/overflow loss or cancellation is not
+    /// guaranteed. A finite result is not an accuracy certificate: rescale
+    /// extreme inputs and check cutoff/order convergence independently.
     pub fn floquet_effective_recursive_model(
         &self,
         drive: &FloquetDrive,

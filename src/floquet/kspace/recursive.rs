@@ -62,15 +62,15 @@ impl Plan {
             / 3
             + k.saturating_mul(k + 1) / 2)
             .saturating_sub((k / 2).saturating_mul(2 * (k + 1) * h128 + 1));
-        let ranged_blocks = generators
+        let active_blocks = generators
             .saturating_add(nested)
             .saturating_add(2 * h128 + 1)
             .saturating_add(n.max(1));
         // Phi_n is built directly in S_(n+1). Only one terminal mean remains.
-        let scratch_blocks = ranged_blocks
+        let scratch_blocks = active_blocks
             .saturating_add(2 * n * h128 + 1)
             .saturating_add(3);
-        let range_bytes = ranged_blocks.saturating_mul(size_of::<f64>() as u128);
+        let activity_bytes = active_blocks.saturating_mul(size_of::<bool>() as u128);
         // Include Array headers and vector metadata conservatively as matrix blocks.
         let headers = n.saturating_mul(n + 1) / 2 + 4 * n + 8;
         let matrix_bytes = (nsta as u128)
@@ -78,7 +78,7 @@ impl Plan {
             .saturating_mul(size_of::<C>() as u128);
         let bytes = scratch_blocks
             .saturating_mul(matrix_bytes)
-            .saturating_add(range_bytes)
+            .saturating_add(activity_bytes)
             .saturating_add(headers.saturating_mul(256));
         if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
             return Err(TbError::Other(
@@ -87,7 +87,7 @@ impl Plan {
             ));
         }
         let scratch_blocks = scratch_blocks.saturating_add(
-            range_bytes
+            activity_bytes
                 .saturating_add(headers.saturating_mul(256))
                 .div_ceil(matrix_bytes.max(1)),
         );
@@ -174,39 +174,25 @@ fn bernoulli_coefficients(order: usize) -> Result<Vec<f64>> {
     Ok(c)
 }
 
-// A coefficient is immutable while consumed by convolutions. Cache its minimum
-// nonzero component once after construction, instead of rescanning every pair.
+// Cache only block activity to skip zero products. Dense blocks stop at their
+// first nonzero entry; no component magnitudes or arithmetic ranges are scanned.
 struct Series {
     data: Array3<C>,
-    minimum: Vec<f64>, // zero means the whole matrix block is exactly zero
+    nonzero: Vec<bool>,
 }
 
 impl Series {
     fn new(radius: usize, d: usize) -> Self {
         Self {
             data: Array3::zeros((2 * radius + 1, d, d)),
-            minimum: vec![0.0; 2 * radius + 1],
+            nonzero: vec![false; 2 * radius + 1],
         }
     }
 
-    fn refresh(&mut self) -> Result<()> {
-        for (minimum, block) in self.minimum.iter_mut().zip(self.data.outer_iter()) {
-            let mut value = f64::INFINITY;
-            for z in block {
-                for x in [z.re, z.im] {
-                    if !x.is_finite() {
-                        return Err(TbError::Other(
-                            "recursive Floquet produced a non-finite coefficient".into(),
-                        ));
-                    }
-                    if x != 0.0 {
-                        value = value.min(x.abs());
-                    }
-                }
-            }
-            *minimum = if value.is_infinite() { 0.0 } else { value };
+    fn refresh(&mut self) {
+        for (nonzero, block) in self.nonzero.iter_mut().zip(self.data.outer_iter()) {
+            *nonzero = block.iter().any(|&z| z != C::new(0.0, 0.0));
         }
-        Ok(())
     }
 }
 
@@ -255,17 +241,14 @@ impl Scratch {
         out.fill(zero);
         // Divide components separately: complex division's squared denominator
         // can overflow even when the dimensionless components are representable.
+        let mut finite = true;
         Zip::from(&mut self.input.data)
             .and(harmonics)
             .for_each(|dst, &z| {
                 *dst = C::new(z.re / omega, z.im / omega);
+                finite &= dst.re.is_finite() && dst.im.is_finite();
             });
-        if self.input.data.iter().zip(harmonics.iter()).any(|(a, b)| {
-            !a.re.is_finite()
-                || !a.im.is_finite()
-                || (b.re != 0.0 && !a.re.is_normal())
-                || (b.im != 0.0 && !a.im.is_normal())
-        }) {
+        if !finite {
             return Err(TbError::Other(
                 "recursive Floquet H/omega normalization is outside the representable range".into(),
             ));
@@ -277,15 +260,15 @@ impl Scratch {
             .data
             .index_axis_mut(Axis(0), 0)
             .assign(&self.input.data.index_axis(Axis(0), plan.h));
-        self.effective[0].refresh()?;
+        self.effective[0].refresh();
         self.input.data.index_axis_mut(Axis(0), plan.h).fill(zero);
-        self.input.refresh()?;
+        self.input.refresh();
         if plan.order == 0 {
             return Ok(());
         }
         self.generators[0].data.assign(&self.input.data);
-        inverse_derivative(self.generators[0].data.view_mut())?;
-        self.generators[0].refresh()?;
+        inverse_derivative(self.generators[0].data.view_mut());
+        self.generators[0].refresh();
         let radius = plan.order * plan.h;
         for n in 1..plan.order {
             let width = (n + 1) * plan.h;
@@ -305,7 +288,7 @@ impl Scratch {
                     1.0,
                     paired,
                     &mut self.products,
-                )?;
+                );
             } else {
                 add_commutator(
                     &generators[n - 1],
@@ -314,10 +297,10 @@ impl Scratch {
                     1.0,
                     paired,
                     &mut self.products,
-                )?;
+                );
             }
             for (dst, &z) in phi.iter_mut().zip(t1.data.iter()) {
-                *dst = checked_scale(z, 0.5)?;
+                *dst = z * 0.5;
             }
             work.fill(zero);
             for a in 1..n {
@@ -328,12 +311,12 @@ impl Scratch {
                     1.0,
                     paired,
                     &mut self.products,
-                )?;
+                );
             }
             t1.data.scaled_add(C::new(-1.0, 0.0), &work);
-            t1.refresh()?;
+            t1.refresh();
             for (dst, &z) in phi.iter_mut().zip(work.iter()) {
-                *dst += checked_scale(z, 0.5)?;
+                *dst += z * 0.5;
             }
             add_commutator(
                 &generators[n - 1],
@@ -342,7 +325,7 @@ impl Scratch {
                 1.0,
                 paired,
                 &mut self.products,
-            )?;
+            );
             for r in 2..=n {
                 let mut target = match &mut current[r - 1] {
                     Some(series) => series.data.view_mut(),
@@ -358,27 +341,27 @@ impl Scratch {
                         1.0,
                         paired,
                         &mut self.products,
-                    )?;
+                    );
                 }
                 if r % 2 == 0 {
                     for (dst, &z) in phi.iter_mut().zip(target.iter()) {
-                        *dst += checked_scale(z, plan.coefficients[r])?;
+                        *dst += z * plan.coefficients[r];
                     }
                 }
                 if let Some(series) = &mut current[r - 1] {
-                    series.refresh()?;
+                    series.refresh();
                 }
             }
             self.effective[n]
                 .data
                 .index_axis_mut(Axis(0), 0)
                 .assign(&phi.index_axis(Axis(0), width));
-            self.effective[n].refresh()?;
+            self.effective[n].refresh();
             for (dst, &z) in out.iter_mut().zip(self.effective[n].data.iter()) {
-                *dst += checked_scale(z, omega)?;
+                *dst += z * omega;
             }
-            inverse_derivative(next.data.view_mut())?;
-            next.refresh()?;
+            inverse_derivative(next.data.view_mut());
+            next.refresh();
         }
         // At the final order, P0[S_a,E_b]=[S_a,0,E_b]=0. No generator
         // follows, so neither nonzero Phi harmonics nor any final T row is live.
@@ -390,7 +373,7 @@ impl Scratch {
                 0.5,
                 paired,
                 &mut self.products,
-            )?;
+            );
         } else {
             add_commutator(
                 &self.generators[plan.order - 1],
@@ -399,7 +382,7 @@ impl Scratch {
                 0.5,
                 paired,
                 &mut self.products,
-            )?;
+            );
         }
         for r in (2..=plan.order).step_by(2) {
             for a in 1..=plan.order - r + 1 {
@@ -413,11 +396,11 @@ impl Scratch {
                     plan.coefficients[r],
                     paired,
                     &mut self.products,
-                )?;
+                );
             }
         }
         for (dst, &z) in out.iter_mut().zip(self.mean.iter()) {
-            *dst += checked_scale(z, omega)?;
+            *dst += z * omega;
         }
         if out.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
             return Err(TbError::Other(
@@ -428,37 +411,22 @@ impl Scratch {
     }
 }
 
-// Deliberately reject subnormal/underflowed intermediates: restoring W later
-// can amplify a lost term into a representable answer. This is a conservative
-// arithmetic-domain check, not a conditioning/error bound or a rescaling retry.
-fn checked_scale(z: C, factor: f64) -> Result<C> {
-    let result = C::new(z.re * factor, z.im * factor);
-    if [(z.re, result.re), (z.im, result.im)]
-        .into_iter()
-        .any(|(before, after)| {
-            !after.is_finite() || (before != 0.0 && factor != 0.0 && !after.is_normal())
-        })
-    {
-        return Err(TbError::Other(
-            "recursive Floquet scaling is outside the normal f64 range; rescale the problem or lower the order".into(),
-        ));
-    }
-    Ok(result)
-}
-
-fn inverse_derivative(mut series: ArrayViewMut3<'_, C>) -> Result<()> {
+// ponytail: use ordinary f64 arithmetic inside the recurrence; intermediate
+// underflow is not diagnosed. Rescale extreme inputs instead of adding hot-loop
+// range scans; input normalization and the final correction remain finite-checked.
+fn inverse_derivative(mut series: ArrayViewMut3<'_, C>) {
     let radius = (series.shape()[0] / 2) as isize;
     for (slot, mut block) in series.outer_iter_mut().enumerate() {
         let m = slot as isize - radius;
         if m == 0 {
             block.fill(C::new(0.0, 0.0));
         } else {
+            let weight = -1.0 / m as f64;
             for z in &mut block {
-                *z = checked_scale(*z, -1.0 / m as f64)?;
+                *z *= weight;
             }
         }
     }
-    Ok(())
 }
 
 fn exact_hermitian_series(series: ArrayView3<'_, C>) -> bool {
@@ -478,47 +446,44 @@ fn add_commutator(
     weight: f64,
     paired: bool,
     products: &mut [Array2<C>; 2],
-) -> Result<()> {
-    let ha = (left.minimum.len() / 2) as isize;
-    let hb = (right.minimum.len() / 2) as isize;
+) {
+    let ha = (left.nonzero.len() / 2) as isize;
+    let hb = (right.nonzero.len() / 2) as isize;
     let mean_only = out.len_of(Axis(0)) == 1;
-    for (i, &a_min) in left.minimum.iter().enumerate() {
-        if a_min == 0.0 {
+    for (i, &active) in left.nonzero.iter().enumerate() {
+        if !active {
             continue;
         }
         let m = i as isize - ha;
         let (start, end) = if mean_only {
             let j = hb - m;
-            if j < 0 || j >= right.minimum.len() as isize || (paired && m < 0) {
+            if j < 0 || j >= right.nonzero.len() as isize || (paired && m < 0) {
                 continue;
             }
             (j as usize, j as usize + 1)
         } else {
             (
                 (if paired { hb - m } else { 0 }).max(0) as usize,
-                right.minimum.len(),
+                right.nonzero.len(),
             )
         };
         for j in start..end {
-            let b_min = right.minimum[j];
             let q = m + j as isize - hb;
-            if b_min == 0.0 || (paired && q == 0 && m < 0) {
+            if !right.nonzero[j] || (paired && q == 0 && m < 0) {
                 continue;
             }
             add_product(
                 left.data.index_axis(Axis(0), i),
                 right.data.index_axis(Axis(0), j),
-                a_min * b_min,
                 out.view_mut(),
                 q,
                 weight,
                 paired,
                 q == 0 && m != 0,
                 products,
-            )?;
+            );
         }
     }
-    Ok(())
 }
 
 // [S1,V]: combine (m,l) and (l,m) BEFORE matrix multiplication. S1_m=-V_m/m,
@@ -529,11 +494,11 @@ fn add_first_commutator(
     scale: f64,
     paired: bool,
     products: &mut [Array2<C>; 2],
-) -> Result<()> {
-    let h = (input.minimum.len() / 2) as isize;
+) {
+    let h = (input.nonzero.len() / 2) as isize;
     let mean_only = out.len_of(Axis(0)) == 1;
-    for i in 0..input.minimum.len() {
-        if input.minimum[i] == 0.0 {
+    for i in 0..input.nonzero.len() {
+        if !input.nonzero[i] {
             continue;
         }
         let m = i as isize - h;
@@ -544,10 +509,10 @@ fn add_first_commutator(
             }
             (j as usize, j as usize + 1)
         } else {
-            (i + 1, input.minimum.len())
+            (i + 1, input.nonzero.len())
         };
         for j in start..end {
-            if input.minimum[j] == 0.0 {
+            if !input.nonzero[j] {
                 continue;
             }
             let l = j as isize - h;
@@ -559,37 +524,30 @@ fn add_first_commutator(
             add_product(
                 input.data.index_axis(Axis(0), i),
                 input.data.index_axis(Axis(0), j),
-                input.minimum[i] * input.minimum[j],
                 out.view_mut(),
                 q,
                 weight,
                 paired,
                 false,
                 products,
-            )?;
+            );
         }
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn add_product(
     a: ndarray::ArrayView2<'_, C>,
     b: ndarray::ArrayView2<'_, C>,
-    minimum_product: f64,
     mut out: ArrayViewMut3<'_, C>,
     q: isize,
     weight: f64,
     paired: bool,
     pair_zero: bool,
     products: &mut [Array2<C>; 2],
-) -> Result<()> {
+) {
     if a == b || a.iter().zip(b.iter()).all(|(x, y)| *x == -*y) {
-        return Ok(());
-    }
-    // The same actual-operand guard as before, now using cached block minima.
-    if !minimum_product.is_normal() {
-        return Err(TbError::Other("recursive Floquet matrix products exceed the normal f64 range; rescale the problem or lower the order".into()));
+        return;
     }
     let [forward, backward] = products;
     let zero = C::new(0.0, 0.0);
@@ -600,9 +558,9 @@ fn add_product(
     let slot = (center + q) as usize;
     for i in 0..a.nrows() {
         for j in 0..a.ncols() {
-            let mut z = checked_scale(forward[[i, j]] - backward[[i, j]], weight)?;
+            let mut z = (forward[[i, j]] - backward[[i, j]]) * weight;
             if paired && q == 0 {
-                let adj = checked_scale((forward[[j, i]] - backward[[j, i]]).conj(), weight)?;
+                let adj = (forward[[j, i]] - backward[[j, i]]).conj() * weight;
                 z = if pair_zero {
                     z + adj
                 } else {
@@ -617,7 +575,6 @@ fn add_product(
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -650,39 +607,86 @@ mod tests {
         assert!(Plan::new(5, isize::MAX, 2).is_err());
         assert!(Plan::new(10_000, 2, 100).is_err());
         assert!(Plan::new(5, -1, 2).is_err());
+        assert!(bernoulli_coefficients(1000).is_err());
     }
 
     #[test]
-    fn recursive_extreme_intermediates_fail_instead_of_losing_corrections() {
+    fn recursive_boundary_validation_remains() {
+        let mut h = Array4::zeros((3, 1, 2, 2));
+        let mut out = Array3::zeros((1, 2, 2));
+        for order in [0, 1] {
+            let plan = Plan::new(order, 1, 2).unwrap();
+            for omega in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(plan.assemble(h.view(), omega, out.view_mut()).is_err());
+            }
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for z in [C::new(bad, 0.0), C::new(0.0, bad)] {
+                    h[[1, 0, 0, 0]] = z;
+                    assert!(plan.assemble(h.view(), 1.0, out.view_mut()).is_err());
+                }
+            }
+            h[[1, 0, 0, 0]] = C::new(1.0, 0.0);
+            assert!(plan.assemble(h.view(), 1e-320, out.view_mut()).is_err());
+            h.fill(C::new(0.0, 0.0));
+            for shape in [(1, 1, 2, 2), (3, 1, 2, 3), (3, 2, 2, 2)] {
+                assert!(
+                    plan.assemble(Array4::zeros(shape).view(), 1.0, out.view_mut())
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_final_nonfinite_corrections_are_rejected() {
         let plan = Plan::new(1, 1, 2).unwrap();
         let mut h = Array4::zeros((3, 1, 2, 2));
-        h[[0, 0, 1, 0]] = C::new(1.0, 0.0);
-        h[[2, 0, 0, 1]] = C::new(1.0, 0.0);
         let mut out = Array3::zeros((1, 2, 2));
-        // The exact first corrections ±1/W are normal f64, but the H/W
-        // products underflow/overflow. We must reject, not return zero/NaN.
-        for omega in [1e200, 1e-200] {
-            assert!(plan.assemble(h.view(), omega, out.view_mut()).is_err());
+        // First overflow GEMM with finite H/W; then overflow only restoration
+        // of W. Both the paired and generic paths reach the final output check.
+        for (amplitude, omega) in [(1.0, 1e-200), (8e307, 1e307)] {
+            h[[0, 0, 1, 0]] = C::new(amplitude, 0.0);
+            h[[2, 0, 0, 1]] = C::new(amplitude, 0.0);
+            for imaginary_static in [0.0, 0.25] {
+                h[[1, 0, 0, 0]] = C::new(0.0, imaginary_static);
+                let error = plan.assemble(h.view(), omega, out.view_mut()).unwrap_err();
+                assert!(error.to_string().contains("correction exceeds"), "{error}");
+            }
         }
-        h.mapv_inplace(|z| z * 1e-200);
-        assert!(plan.assemble(h.view(), 1e200, out.view_mut()).is_err());
-        assert!(checked_scale(C::new(1e-300, 0.0), 1e-100).is_err());
-        assert!(checked_scale(C::new(1e-300, 0.0), 1e-10).is_err());
-        assert!(checked_scale(C::new(0.0, 0.0), 1e300).is_ok());
-        // Two individually lost subnormal contributions can have a nonzero
-        // sum. Reject this domain rather than silently returning that zero.
-        let tiny = f64::from_bits(1);
-        let mut h = Array4::zeros((7, 1, 2, 2));
-        h[[3, 0, 0, 0]] = C::new(tiny, 0.0);
-        h[[3, 0, 1, 1]] = C::new(-tiny, 0.0);
-        h[[6, 0, 0, 1]] = C::new(tiny, 0.0);
+    }
+
+    #[test]
+    fn recursive_underflow_uses_ordinary_f64_arithmetic() {
+        let plan = Plan::new(1, 1, 2).unwrap();
+        let mut h = Array4::zeros((3, 1, 2, 2));
+        let mut out = Array3::zeros((1, 2, 2));
+        for amplitude in [1.0, 1e-200] {
+            h[[0, 0, 1, 0]] = C::new(amplitude, 0.0);
+            h[[2, 0, 0, 1]] = C::new(amplitude, 0.0);
+            plan.assemble(h.view(), 1e200, out.view_mut()).unwrap();
+            // Product or normalization underflow is intentionally not diagnosed.
+            // In the first case even the representable ±1e-200 correction is lost.
+            assert!(out.iter().all(|&z| z == C::new(0.0, 0.0)));
+        }
+        let tiny = 1e-310;
         h[[0, 0, 1, 0]] = C::new(tiny, 0.0);
-        assert!(
-            Plan::new(2, 3, 2)
-                .unwrap()
-                .assemble(h.view(), tiny, out.view_mut())
-                .is_err()
-        );
+        h[[2, 0, 0, 1]] = C::new(tiny, 0.0);
+        plan.assemble(h.view(), tiny, out.view_mut()).unwrap();
+        assert_eq!(out[[0, 0, 0]], C::new(-tiny, 0.0));
+        assert_eq!(out[[0, 1, 1]], C::new(tiny, 0.0));
+
+        // Normal input at m=±2 becomes subnormal under inverse differentiation;
+        // the second-order recurrence still runs, with quadratic terms lost to zero.
+        let mut h = Array4::zeros((5, 1, 2, 2));
+        h[[2, 0, 0, 0]] = C::new(1.0, 0.0);
+        h[[2, 0, 1, 1]] = C::new(-1.0, 0.0);
+        h[[0, 0, 1, 0]] = C::new(f64::MIN_POSITIVE, 0.0);
+        h[[4, 0, 0, 1]] = C::new(f64::MIN_POSITIVE, 0.0);
+        Plan::new(2, 2, 2)
+            .unwrap()
+            .assemble(h.view(), 1.0, out.view_mut())
+            .unwrap();
+        assert!(out.iter().all(|&z| z == C::new(0.0, 0.0)));
     }
 
     #[test]

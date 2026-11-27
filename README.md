@@ -860,14 +860,19 @@ harmonics needed by earlier dependencies are retained. No final-order
 nested-commutator (`T`) cache is kept, and penultimate even-depth `T` blocks are
 transient. Each nonterminal right-hand side (`Phi`) becomes the next generator
 in place. Scratch is reused across points, including single-thread execution;
-operand component minima are cached for range checks, and the first commutator
-combines unordered harmonic pairs by antisymmetry. Adjoint reuse requires exact
-input parity (`H_-m = H_m†`), with no tolerance-based input projection. General
-complex input uses the full path; FFT roundoff can prevent reuse.
+operand block activity is cached with an early-exit nonzero scan, and the first
+commutator combines unordered harmonic pairs by antisymmetry. Adjoint reuse
+requires exact raw-input parity (`H_-m = H_m†`), with no tolerance-based input
+projection. General complex input uses the full path; FFT roundoff can prevent reuse.
 
 The conservative 64 GiB working-set preflight includes retained harmonic caches,
-FFT/recursion scratch, range/table metadata and output, not all
-coefficient-generation temporaries or caller allocations. These internal
+FFT/recursion scratch, activity/table metadata and output, not all
+coefficient-generation temporaries or caller allocations. Shape/index, frequency,
+finite `H/W` normalization, Bernoulli-coefficient range and final-correction
+finiteness checks remain. Ordinary recurrence arithmetic permits subnormal values
+and underflow; detection of intermediate underflow/overflow loss or cancellation
+is not guaranteed. A finite result is not an accuracy certificate: rescale extreme
+inputs and check cutoff/order convergence independently. These internal
 optimizations change neither the public API nor the input-cutoff semantics and
 add no dependencies. The result retains the full bare position embedding,
 without micromotion dressing; when input harmonics depend on `W`, formal order

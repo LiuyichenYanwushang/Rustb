@@ -1254,12 +1254,14 @@ This is an experimental finite truncation, not a summation of an infinite
 series or a guarantee of convergence as order increases. A conservative
 64 GiB working-set budget includes retained input caches, spatial FFT buffers,
 recursion tables/scratch and output; it is not a process-memory cap and excludes
-some coefficient-generation temporaries and caller allocations. Subnormal
-intermediate products/scalings are conservatively rejected even when the final
-answer could fit in `f64`; these guards are not accuracy/conditioning bounds.
-Extreme scales or non-finite arithmetic return errors, including cases the
-specialized low-order solver may handle. Metadata, independent state centres and the full
-bare position embedding are retained, with new position rows zero-filled,
+some coefficient-generation temporaries and caller allocations. Shape/index,
+frequency, finite `H/W` normalization, Bernoulli-coefficient range and final
+finite-correction checks remain. Ordinary recurrence arithmetic permits subnormal
+values and underflow, without guaranteeing detection of intermediate
+underflow/overflow loss or cancellation. A finite result is not an accuracy
+certificate: rescale extreme inputs and check cutoff/order convergence
+independently. Metadata, independent state centres and the full bare position
+embedding are retained, with new position rows zero-filled,
 not micromotion dressed. If `H_m` itself depends on `W` (as with full position
 coupling), formal inverse-frequency order is not automatically a literal
 asymptotic error estimate at fixed drive.
