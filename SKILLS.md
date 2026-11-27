@@ -159,6 +159,14 @@ overlaps. Interpreting the canonical transverse spin operators assumes a
 corresponding common orbital gauge, not merely matching orbital labels;
 unequal spin centres remain supported. No reverse conversion API is provided.
 
+
+### Expand a collinear pair
+
+`CollinearModel::make_supercell(&u)` expands both channels with one integer
+matrix and revalidates the shared lattice/atom/orbital invariant. Each channel
+folds its own centres and position blocks, then `CollinearModel::new` rejects a
+structural disagreement instead of mixing the two.
+
 ### Hoppings and onsite terms
 
 ```rust
@@ -1271,6 +1279,9 @@ asymptotic error estimate at fixed drive.
 `pair.floquet_effective_model(&drive, None)?` returns an effective pair for
 the same uniform drive applied separately to each channel. Pass
 `Some(&options)` to use the same custom `FloquetEffectiveOptions` for both.
+`pair.floquet_effective_recursive_model(&drive, Some(&options))` applies the
+experimental finite-order recursion per channel. As for `Model`, its
+`harmonic_max` cuts input harmonics only; there is no fixed formula-order cap.
 `floquet_effective_sweep` borrows an effective `CollinearModel` in the callback
 for each `(order, harmonic_max)` in input order, including duplicates. An empty
 list is a no-op. It processes consecutive batches of up to two requests,

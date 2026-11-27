@@ -368,6 +368,11 @@ pub struct Model<
   missing channel blocks and sum duplicate translations. Embed `H` and every
   full `HasRMatrix` position block diagonally in spin; `NoRMatrix` stays
   storage-free. Do not invent SOC/spin-flips or add a reverse conversion API.
+  `make_supercell(&Array2<f64>)` expands both channels with one integer matrix
+  and revalidates the shared structural invariant; channel-local hopping and
+  spin-centre data expand independently. `floquet_effective_recursive_model`
+  mirrors the optimized `floquet_effective_model` entry for the experimental
+  Bernoulli recursion, applying it per channel.
 - **`Gauge`**: `Atom` (orbital positions in phase) or `Lattice` (only R vectors).
 - **`RMatrixData`**: Trait — `HasRMatrix` (Deref to Array4) or `NoRMatrix` (ZST, literally no field).
 - **`SpinDirection`**: `X/Y/Z` Pauli matrices; `Option<SpinDirection>::None`

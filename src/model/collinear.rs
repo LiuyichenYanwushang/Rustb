@@ -281,6 +281,16 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
         Ok(model)
     }
 
+    /// Build the supercell for both channels with the same integer matrix.
+    ///
+    /// Each channel is expanded independently; the shared lattice, atom and
+    /// orbital metadata invariant of [`Self::new`] is then revalidated, so a
+    /// structural disagreement between channels is rejected instead of being
+    /// silently mixed.
+    pub fn make_supercell(&self, u: &Array2<f64>) -> Result<Self> {
+        Self::new(self.up.make_supercell(u)?, self.down.make_supercell(u)?)
+    }
+
     /// Return the two independently sorted energy arrays in `up, down` order.
     pub fn solve_band_onek<S: Data<Elem = f64>>(
         &self,
@@ -418,6 +428,21 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
         Ok(Self {
             up: self.up.floquet_effective_model(drive, options)?,
             down: self.down.floquet_effective_model(drive, options)?,
+        })
+    }
+
+    /// Apply the same spin-conserving uniform drive with the experimental
+    /// finite-order Bernoulli recursion in each channel.
+    pub fn floquet_effective_recursive_model(
+        &self,
+        drive: &FloquetDrive,
+        options: Option<&FloquetEffectiveOptions>,
+    ) -> Result<Self> {
+        Ok(Self {
+            up: self.up.floquet_effective_recursive_model(drive, options)?,
+            down: self
+                .down
+                .floquet_effective_recursive_model(drive, options)?,
         })
     }
 

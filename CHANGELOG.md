@@ -174,6 +174,12 @@
   Common geometry and k-path validation/units are unchanged;
   orbital/Hamiltonian queries remain channel-explicit, with no forwarded mutations.
 
+- Add `CollinearModel::make_supercell`, which expands both spin channels with
+  the same integer matrix and revalidates the shared structural invariant, plus
+  `CollinearModel::floquet_effective_recursive_model`, which applies the
+  experimental finite-order recursion per channel and keeps that entry point's
+  input-cutoff meaning for `harmonic_max`.
+
 ### Safety and numerical fixes
 
 - `Wannier90::from_hr` now assigns orbital owners and characters in the
