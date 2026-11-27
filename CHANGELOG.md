@@ -444,11 +444,18 @@
 ### Performance
 
 - Prune recursive Floquet work to the final-order zero harmonic, omit unused
-  commutator caches and reuse generator/scratch buffers. Cache operand range
-  checks, combine unordered first-commutator pairs, and reuse adjoints only
-  for exact input parity, with a general-complex fallback. Input-cutoff
-  semantics, full generated dependencies and public APIs are unchanged; the
-  64 GiB preflight includes metadata. No new dependencies.
+  commutator caches and reuse generator/scratch buffers. Cache block activity
+  with an early-exit nonzero scan, combine unordered first-commutator pairs,
+  and reuse adjoints only for exact raw-input parity, with a general-complex
+  fallback. Input-cutoff semantics, full generated dependencies and public APIs
+  are unchanged; the 64 GiB preflight includes metadata. No new dependencies.
+- Remove recursive Floquet per-component scaling, minimum-product and
+  per-coefficient finite/minimum guards. Retain shape/index/64 GiB preflight,
+  frequency, finite `H/W` normalization, Bernoulli-coefficient range and final
+  finite-correction checks. Ordinary recurrence arithmetic permits subnormal
+  values and underflow; intermediate underflow/overflow loss and cancellation
+  need not be detected. Finite output does not certify accuracy: rescale extreme
+  inputs and check cutoff/order convergence independently.
 
 ### Build and repository changes
 
