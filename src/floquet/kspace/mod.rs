@@ -25,6 +25,7 @@ use num_complex::Complex;
 
 mod blocks;
 mod grid;
+mod recursive;
 mod sweep;
 mod transform;
 mod vanvleck;
@@ -57,6 +58,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             has_time_dependence,
             false,
             None,
+            None,
         )?;
         self.floquet_effective_output(ham, ham_r)
     }
@@ -78,7 +80,53 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             has_time_dependence,
             true,
             None,
+            None,
         )
+    }
+
+    pub(super) fn floquet_effective_recursive_kspace(
+        &self,
+        drive: &FloquetDrive,
+        options: &FloquetEffectiveOptions,
+    ) -> Result<Model<SPIN, DIM, R>> {
+        check_effective_harmonic_max(options.harmonic_max)?;
+        if options.target_hamR.is_some() {
+            return Err(TbError::Other(
+                "the recursive Floquet model determines its own support; target_hamR is unsupported".into(),
+            ));
+        }
+        let plan = recursive::Plan::new(options.order, options.harmonic_max, self.nsta())?;
+        let has_ac = drive_has_ac_components(drive);
+        let used_max = if has_ac && options.order > 0 {
+            options.harmonic_max
+        } else {
+            0
+        };
+        let cache_bytes =
+            validate_effective_cache_layout(used_max, self.hamR.nrows(), self.nsta())? as u128;
+        let retained_bytes = recursive_retained_bytes(
+            cache_bytes,
+            self.hamR.nrows(),
+            DIM,
+            options.order,
+            R::HAS_RMATRIX,
+        )?;
+        let cache = self.effective_harmonics_for_window(drive, used_max, has_ac)?;
+        let budget = SweepWorkspace {
+            requests: 1,
+            cache_bytes: retained_bytes,
+            has_position: R::HAS_RMATRIX,
+        };
+        let (ham, ham_r) = self.floquet_effective_blocks_kspace(
+            drive,
+            &cache,
+            (options.order, options.harmonic_max),
+            has_ac,
+            false,
+            Some(budget),
+            Some(&plan),
+        )?;
+        self.floquet_effective_output(ham, ham_r)
     }
 
     fn floquet_effective_blocks_kspace(
@@ -89,11 +137,14 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         has_time_dependence: bool,
         subtract_bare: bool,
         sweep: Option<SweepWorkspace>,
+        recursion: Option<&recursive::Plan>,
     ) -> Result<(Array3<C>, Array2<isize>)> {
-        let used_max = if has_time_dependence {
-            effective_cache_max(order, harmonic_max)?
-        } else {
+        let used_max = if !has_time_dependence || order == 0 {
             0
+        } else if recursion.is_some() {
+            harmonic_max
+        } else {
+            effective_cache_max(order, harmonic_max)?
         };
         self.validate_kspace_cache(harmonic_cache, used_max)?;
         let slots = (2 * used_max + 1) as usize;
@@ -148,13 +199,25 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             return Ok((ham, ham_r));
         }
         let grid = KspaceGrid::for_polynomial(&self.hamR, DIM, degree)?;
-        let concurrent_slabs = workspace_concurrency(
-            &grid,
-            slots,
-            nsta,
-            Some(if order == 3 { harmonic_max as usize } else { 0 }),
-            sweep,
-        )?;
+        let concurrent_slabs = if let Some(plan) = recursion {
+            let (slabs, bytes) =
+                workspace_slab_limit(&grid, slots, nsta, plan.scratch_blocks, 0, sweep);
+            if slabs == 0 {
+                return Err(TbError::Other(format!(
+                    "recursive Floquet FFT needs about {:.1} GiB with one slab; reduce order, harmonic_max, or spatial support",
+                    bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                )));
+            }
+            slabs
+        } else {
+            workspace_concurrency(
+                &grid,
+                slots,
+                nsta,
+                Some(if order == 3 { harmonic_max as usize } else { 0 }),
+                sweep,
+            )?
+        };
         let mut accumulator = self.effective_accumulator(order, harmonic_max)?;
         inverse_polynomial(
             &grid,
@@ -171,15 +234,19 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     kz,
                     harmonics.view_mut(),
                 )?;
-                vanvleck::assemble_pointwise(
-                    harmonics.view(),
-                    harmonic_max,
-                    order,
-                    true,
-                    true,
-                    drive.omega0_ev,
-                    assembled,
-                )
+                if let Some(plan) = recursion {
+                    plan.assemble(harmonics.view(), drive.omega0_ev, assembled)
+                } else {
+                    vanvleck::assemble_pointwise(
+                        harmonics.view(),
+                        harmonic_max,
+                        order,
+                        true,
+                        true,
+                        drive.omega0_ev,
+                        assembled,
+                    )
+                }
             },
         )?;
         self.finish_effective_correction(accumulator, &rows, h0, subtract_bare)
@@ -349,6 +416,38 @@ pub(super) fn kspace_anticommutator(
     )?;
     let (blocks, rows) = finish_checked(accumulator)?;
     Ok((blocks, rows, restore))
+}
+
+/// Allocation-free preflight: sorting and the grid/support clone precede the
+/// full static/FFT budget checks. Reserve them before constructing the cache.
+/// The position remapping index and Bernoulli vector also remain live later.
+fn recursive_retained_bytes(
+    cache_bytes: u128,
+    input_rows: usize,
+    dim: usize,
+    order: usize,
+    has_position: bool,
+) -> Result<u128> {
+    let coordinates = dim as u128 * size_of::<isize>() as u128;
+    let input_metadata =
+        (input_rows as u128).saturating_mul(coordinates + size_of::<usize>() as u128);
+    let position_index = if has_position {
+        (input_rows as u128)
+            .saturating_mul(coordinates + 16 * size_of::<usize>() as u128)
+            .saturating_add(1024)
+    } else {
+        0
+    };
+    let bytes = cache_bytes
+        .saturating_add(input_metadata)
+        .saturating_add(position_index)
+        .saturating_add((order as u128 + 1) * size_of::<f64>() as u128);
+    if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
+        return Err(TbError::Other(
+            "recursive Floquet input cache and indices exceed the memory budget".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Return the maximum number of simultaneously live slab buffers.
@@ -612,6 +711,45 @@ fn output_slots(grid: &KspaceGrid, accumulator: &blocks::DenseBlocks) -> Vec<(us
     }
     slots.sort_unstable();
     slots
+}
+
+#[cfg(test)]
+#[test]
+fn recursive_preflight_reserves_indices_before_allocating_the_cache() {
+    let cache = 720;
+    let coordinates = 2 * size_of::<isize>() as u128;
+    let metadata = 3 * (coordinates + size_of::<usize>() as u128);
+    let coefficients = 6 * size_of::<f64>() as u128;
+    let position = 3 * (coordinates + 16 * size_of::<usize>() as u128) + 1024;
+    assert_eq!(
+        recursive_retained_bytes(cache, 3, 2, 5, false).unwrap(),
+        cache + metadata + coefficients
+    );
+    assert_eq!(
+        recursive_retained_bytes(cache, 3, 2, 5, true).unwrap(),
+        cache + metadata + coefficients + position
+    );
+    let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
+    let rows = (limit / size_of::<C>() as u128 - 1) as usize;
+    let almost_full_cache = rows as u128 * size_of::<C>() as u128;
+    assert!(almost_full_cache < limit);
+    assert!(recursive_retained_bytes(almost_full_cache, rows, 1, 0, false).is_err());
+    assert!(recursive_retained_bytes(almost_full_cache, rows, 1, 0, true).is_err());
+    assert!(recursive_retained_bytes(0, usize::MAX, usize::MAX, 0, true).is_err());
+}
+
+#[cfg(test)]
+pub(super) fn recursive_correction_onek(
+    harmonics: ArrayView3<'_, C>,
+    order: usize,
+    h: isize,
+    omega: f64,
+) -> Result<Array2<C>> {
+    let d = harmonics.shape()[1];
+    let plan = recursive::Plan::new(order, h, d)?;
+    let mut out = Array3::zeros((1, d, d));
+    plan.assemble(harmonics.insert_axis(Axis(1)), omega, out.view_mut())?;
+    Ok(out.index_axis_move(Axis(0), 0))
 }
 
 #[cfg(test)]

@@ -126,6 +126,7 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
                 has_ac,
                 false,
                 Some(single),
+                None,
             )?;
             let output = model.floquet_effective_output(ham, ham_r)?;
             visit(key, output)?;

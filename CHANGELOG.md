@@ -118,6 +118,24 @@
   `validates_orbital_centres()`; the default remains strict, and
   centre-resolved providers opt out of the per-matrix-element centring gate
   while retaining parent-atom and cell-shift validation.
+- Add experimental `Model::floquet_effective_recursive_model(&drive, options)`
+  returning a same-size `Model<SPIN, DIM, R>`. Reuse `FloquetEffectiveOptions`
+  for finite orders without a fixed formula-order cap, subject to index,
+  memory and `f64` guards. Here `harmonic_max = h` truncates input `H_m` to
+  `±h`, not generated generator/commutator harmonics. Finite-cutoff results
+  need not equal the optimized outer/generator truncation; they agree through
+  order three for an actual input bandlimited to `±h`, up to roundoff.
+  Use dimensionless input `H/W`, generate normalized Bernoulli coefficients as
+  needed, and cache nested-order commutators; no fixed order-formula table or new
+  dependency is introduced. Reuse degree-`N + 1` spatial FFT support at order
+  `N` for `h > 0`; temporal harmonic convolutions are direct, not time FFTs.
+  The conservative 64 GiB working-set budget covers retained caches,
+  FFT/recursion scratch and output, not all coefficient-generation temporaries
+  or caller allocations. Preserve metadata, state centres and the full bare
+  position embedding without micromotion dressing. This finite expansion does
+  not guarantee convergence; when `H_m` depends on `W`, its formal order is not
+  automatically an asymptotic error estimate. The optimized model, linear-`q`,
+  mode-resolved and sweep APIs remain unchanged at orders 0–3.
 - Add `Model::floquet_effective_sweep` to compare electronic van Vleck
   `(order, harmonic_max)` pairs for one coherent uniform drive. A fallible
   callback borrows each full effective `Model` in input order, including

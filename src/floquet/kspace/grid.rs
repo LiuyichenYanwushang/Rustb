@@ -60,7 +60,9 @@ impl KspaceGrid {
         Ok(Self {
             shape,
             dim,
-            support: support.clone(),
+            // Copy only logical rows, not an owned slice's unused backing Vec:
+            // the workspace preflight budgets the logical support size.
+            support: support.to_owned(),
         })
     }
 
@@ -167,6 +169,21 @@ mod tests {
         assert_eq!(grid.signed(grid.folded(-1, 0), 0), -1);
         assert_eq!(grid.signed(grid.folded(0, 0), 0), 0);
         assert_eq!(grid.total_points(), shape[0] * shape[1] * shape[2]);
+    }
+
+    #[test]
+    fn grid_compacts_sliced_support_backing_storage() {
+        let backing = Array2::from_shape_fn((100, 2), |(i, j)| i as isize - 50 + j as isize);
+        for support in [
+            backing.clone().slice_move(ndarray::s![20..23, ..]),
+            backing.slice_move(ndarray::s![20..30;3, ..;-1]),
+        ] {
+            let grid = KspaceGrid::for_polynomial(&support, 2, 3).unwrap();
+            assert_eq!(grid.support, support);
+            let logical_len = support.len();
+            assert!(support.into_raw_vec_and_offset().0.len() > logical_len);
+            assert_eq!(grid.support.into_raw_vec_and_offset().0.len(), logical_len);
+        }
     }
 
     #[test]

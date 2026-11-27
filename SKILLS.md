@@ -1097,8 +1097,9 @@ let effective_linear_q = model.floquet_effective_q_model(
 | API | Basis size | Intended regime |
 |---|---:|---|
 | `floquet_model` | `nsta * (2*n_max + 1)` | Real-space Sambe model with a photon cutoff |
-| `floquet_effective_model` | `nsta` | Coherent off-resonant, high-frequency expansion |
-| `floquet_effective_sweep` | `nsta` | Compare van Vleck orders and harmonic cutoffs for one coherent uniform drive |
+| `floquet_effective_model` | `nsta` | Coherent off-resonant, high-frequency expansion through order 3 |
+| `floquet_effective_recursive_model` | `nsta` | Experimental finite-order coherent recursion; `harmonic_max` cuts input harmonics only |
+| `floquet_effective_sweep` | `nsta` | Compare van Vleck orders 0–3 and harmonic cutoffs for one coherent uniform drive |
 | `floquet_effective_mode_resolved_model` | `nsta` | Mode-diagonal mutually incoherent correction sum |
 | `floquet_effective_q_model` | `nsta` | One coherent common `q`, through `O(a² q/W)`; nonzero `q` requires `NoRMatrix` |
 
@@ -1134,8 +1135,8 @@ response methods to the result does not establish physical Floquet transport.
 
 `FloquetTruncation::new(N)` controls only the Sambe photon sectors
 `-N..=N`. Their differences require Hamiltonian harmonics through `±2N`;
-converge `N` for the quasienergies of interest. For one effective model,
-use `FloquetEffectiveOptions` (defaults: `order = 1`,
+converge `N` for the quasienergies of interest. For the optimized effective
+model APIs, use `FloquetEffectiveOptions` (defaults: `order = 1`,
 `harmonic_max = 2`). Order 0 keeps the driven time average; orders 1–3
 retain terms through `O(W^-1)`, `O(W^-2)`, and `O(W^-3)`, respectively.
 With `h = harmonic_max`, the order-two outer indices `|m|, |m'|` are still
@@ -1211,6 +1212,57 @@ active nonpositive harmonics are rejected.
 
 For three-dimensional illumination, `IncidentBasis::from_direction` constructs
 two transverse polarization vectors from a propagation direction.
+
+### Experimental recursive finite-order model
+
+`Model::floquet_effective_recursive_model(&drive, Option<&FloquetEffectiveOptions>)`
+is a separate inherent method returning `Result<Model<SPIN, DIM, R>>` with the
+same basis size and `R` type. It treats all modes as one coherent uniform drive
+and accepts finite requested orders without a fixed formula-order cap, subject
+to index, memory and `f64` representability checks. The existing optimized
+`floquet_effective_model`, linear-`q`, mode-resolved, and sweep APIs remain
+unchanged at orders 0–3; this does not add recursive variants of those helpers.
+
+```rust
+let recursive_options = FloquetEffectiveOptions::new()
+    .with_order(5)
+    .with_harmonic_max(3);
+let fifth_order = model.floquet_effective_recursive_model(&drive, Some(&recursive_options))?;
+let fifth_order_bands = fifth_order.solve_band_onek(&k)?;
+```
+
+Here `harmonic_max = h` retains only the **input** Hamiltonian coefficients
+`H_m` with `|m| <= h`, setting all others to zero. Generated harmonics of the
+zero-mean anti-Hermitian generator and full commutators are not clipped back
+to `h`. This differs from the optimized outer/generator windows: finite-`h`
+results need not match, although the paths agree through order three when the
+actual input Hamiltonian is bandlimited to `±h` (up to numerical roundoff).
+Order zero still returns the driven time average. Check `h` independently of
+expansion order; neither is the Sambe photon-sector cutoff.
+
+The kernel uses dimensionless input `H/W` and computes the required normalized
+Bernoulli coefficients recursively, including those needed beyond order five,
+rather than selecting from a fixed formula table. Cached nested-order
+commutator tables avoid enumerating all ordered compositions. Temporal
+harmonic convolutions are direct in this first implementation, not time FFTs;
+the existing link Bessel/DFT sampler is separate. The zero-aliasing **spatial**
+FFT resolves degree `N + 1` at requested order `N` for `h > 0`. Cost grows with
+order and harmonic support; there is no order-independent quadratic-cost or
+speed advantage claim over the optimized order-3 solver.
+
+This is an experimental finite truncation, not a summation of an infinite
+series or a guarantee of convergence as order increases. A conservative
+64 GiB working-set budget includes retained input caches, spatial FFT buffers,
+recursion tables/scratch and output; it is not a process-memory cap and excludes
+some coefficient-generation temporaries and caller allocations. Subnormal
+intermediate products/scalings are conservatively rejected even when the final
+answer could fit in `f64`; these guards are not accuracy/conditioning bounds.
+Extreme scales or non-finite arithmetic return errors, including cases the
+specialized low-order solver may handle. Metadata, independent state centres and the full
+bare position embedding are retained, with new position rows zero-filled,
+not micromotion dressed. If `H_m` itself depends on `W` (as with full position
+coupling), formal inverse-frequency order is not automatically a literal
+asymptotic error estimate at fixed drive.
 
 ### Collinear Floquet sweep
 
