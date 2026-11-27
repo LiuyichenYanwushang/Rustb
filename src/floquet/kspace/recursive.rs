@@ -51,22 +51,26 @@ impl Plan {
             .saturating_mul(n)
             .saturating_mul(n + 1)
             .saturating_add(n);
-        // T[r,n], 1<=r<=n<=N: sum n * (2(n+1)h+1).
-        let nested = h128
+        // Only n<N is cached. Even T[r,N-1] has no later consumer: its
+        // contribution to Phi_(N-1) is evaluated in the reusable work buffer.
+        let k = n.saturating_sub(1);
+        let nested = (h128
             .saturating_mul(2)
-            .saturating_mul(n)
-            .saturating_mul(n + 1)
-            .saturating_mul(n + 2)
+            .saturating_mul(k)
+            .saturating_mul(k + 1)
+            .saturating_mul(k + 2)
             / 3
-            + n.saturating_mul(n + 1) / 2;
-        let slots = 2 * max_h as u128 + 1;
-        // Dimensionless H, E_0..E_N, Phi, a convolution sum, two GEMM products.
-        let scratch_blocks = generators
+            + k.saturating_mul(k + 1) / 2)
+            .saturating_sub((k / 2).saturating_mul(2 * (k + 1) * h128 + 1));
+        let ranged_blocks = generators
             .saturating_add(nested)
             .saturating_add(2 * h128 + 1)
-            .saturating_add(n + 1)
-            .saturating_add(2 * slots)
-            .saturating_add(2);
+            .saturating_add(n.max(1));
+        // Phi_n is built directly in S_(n+1). Only one terminal mean remains.
+        let scratch_blocks = ranged_blocks
+            .saturating_add(2 * n * h128 + 1)
+            .saturating_add(3);
+        let range_bytes = ranged_blocks.saturating_mul(size_of::<f64>() as u128);
         // Include Array headers and vector metadata conservatively as matrix blocks.
         let headers = n.saturating_mul(n + 1) / 2 + 4 * n + 8;
         let matrix_bytes = (nsta as u128)
@@ -74,6 +78,7 @@ impl Plan {
             .saturating_mul(size_of::<C>() as u128);
         let bytes = scratch_blocks
             .saturating_mul(matrix_bytes)
+            .saturating_add(range_bytes)
             .saturating_add(headers.saturating_mul(256));
         if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
             return Err(TbError::Other(
@@ -81,8 +86,11 @@ impl Plan {
                     .into(),
             ));
         }
-        let scratch_blocks = scratch_blocks
-            .saturating_add(headers.saturating_mul(256).div_ceil(matrix_bytes.max(1)));
+        let scratch_blocks = scratch_blocks.saturating_add(
+            range_bytes
+                .saturating_add(headers.saturating_mul(256))
+                .div_ceil(matrix_bytes.max(1)),
+        );
         let coefficients = bernoulli_coefficients(order)?;
         Ok(Self {
             order,
@@ -111,7 +119,9 @@ impl Plan {
         }
         // Chunking reuses the complete table across points, without retaining
         // one table per point. Netlib products stay serial as in the old kernel.
-        if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
+        if cfg!(any(feature = "netlib-static", feature = "netlib-system"))
+            || rayon::current_num_threads() == 1
+        {
             let mut scratch = Scratch::new(self, rows);
             for (point, mut target) in out.outer_iter_mut().enumerate() {
                 scratch.solve(
@@ -164,28 +174,72 @@ fn bernoulli_coefficients(order: usize) -> Result<Vec<f64>> {
     Ok(c)
 }
 
+// A coefficient is immutable while consumed by convolutions. Cache its minimum
+// nonzero component once after construction, instead of rescanning every pair.
+struct Series {
+    data: Array3<C>,
+    minimum: Vec<f64>, // zero means the whole matrix block is exactly zero
+}
+
+impl Series {
+    fn new(radius: usize, d: usize) -> Self {
+        Self {
+            data: Array3::zeros((2 * radius + 1, d, d)),
+            minimum: vec![0.0; 2 * radius + 1],
+        }
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        for (minimum, block) in self.minimum.iter_mut().zip(self.data.outer_iter()) {
+            let mut value = f64::INFINITY;
+            for z in block {
+                for x in [z.re, z.im] {
+                    if !x.is_finite() {
+                        return Err(TbError::Other(
+                            "recursive Floquet produced a non-finite coefficient".into(),
+                        ));
+                    }
+                    if x != 0.0 {
+                        value = value.min(x.abs());
+                    }
+                }
+            }
+            *minimum = if value.is_infinite() { 0.0 } else { value };
+        }
+        Ok(())
+    }
+}
+
 struct Scratch {
-    input: Array3<C>,
-    generators: Vec<Array3<C>>,
-    effective: Vec<Array2<C>>,
-    nested: Vec<Vec<Array3<C>>>,
-    phi: Array3<C>,
+    input: Series,
+    generators: Vec<Series>,
+    effective: Vec<Series>,
+    nested: Vec<Vec<Option<Series>>>,
+    mean: Array3<C>,
     work: Array3<C>,
     products: [Array2<C>; 2],
 }
 
 impl Scratch {
     fn new(plan: &Plan, d: usize) -> Self {
-        let harmonic = |degree: usize| Array3::zeros((2 * degree * plan.h + 1, d, d));
         Self {
-            input: harmonic(1),
-            generators: (1..=plan.order).map(harmonic).collect(),
-            effective: (0..=plan.order).map(|_| Array2::zeros((d, d))).collect(),
-            nested: (1..=plan.order)
-                .map(|n| (1..=n).map(|_| harmonic(n + 1)).collect())
+            input: Series::new(plan.h, d),
+            generators: (1..=plan.order)
+                .map(|n| Series::new(n * plan.h, d))
                 .collect(),
-            phi: harmonic(plan.order + 1),
-            work: harmonic(plan.order + 1),
+            effective: (0..plan.order.max(1)).map(|_| Series::new(0, d)).collect(),
+            nested: (1..plan.order)
+                .map(|n| {
+                    (1..=n)
+                        .map(|r| {
+                            (n + 1 < plan.order || r % 2 == 1)
+                                .then(|| Series::new((n + 1) * plan.h, d))
+                        })
+                        .collect()
+                })
+                .collect(),
+            mean: Array3::zeros((1, d, d)),
+            work: Array3::zeros((2 * plan.order * plan.h + 1, d, d)),
             products: [Array2::zeros((d, d)), Array2::zeros((d, d))],
         }
     }
@@ -201,12 +255,12 @@ impl Scratch {
         out.fill(zero);
         // Divide components separately: complex division's squared denominator
         // can overflow even when the dimensionless components are representable.
-        Zip::from(&mut self.input)
+        Zip::from(&mut self.input.data)
             .and(harmonics)
             .for_each(|dst, &z| {
                 *dst = C::new(z.re / omega, z.im / omega);
             });
-        if self.input.iter().zip(harmonics.iter()).any(|(a, b)| {
+        if self.input.data.iter().zip(harmonics.iter()).any(|(a, b)| {
             !a.re.is_finite()
                 || !a.im.is_finite()
                 || (b.re != 0.0 && !a.re.is_normal())
@@ -216,65 +270,93 @@ impl Scratch {
                 "recursive Floquet H/omega normalization is outside the representable range".into(),
             ));
         }
-        self.effective[0].assign(&self.input.index_axis(Axis(0), plan.h));
-        self.input.index_axis_mut(Axis(0), plan.h).fill(zero); // V/W
+        // No tolerance-based projection of input: arbitrary complex coefficients
+        // retain the generic path. Exact parity is propagated by paired updates.
+        let paired = exact_hermitian_series(harmonics);
+        self.effective[0]
+            .data
+            .index_axis_mut(Axis(0), 0)
+            .assign(&self.input.data.index_axis(Axis(0), plan.h));
+        self.effective[0].refresh()?;
+        self.input.data.index_axis_mut(Axis(0), plan.h).fill(zero);
+        self.input.refresh()?;
         if plan.order == 0 {
             return Ok(());
         }
-        self.generators[0].assign(&self.input);
-        inverse_derivative(self.generators[0].view_mut())?;
-        let radius = (plan.order + 1) * plan.h;
-        for n in 1..=plan.order {
+        self.generators[0].data.assign(&self.input.data);
+        inverse_derivative(self.generators[0].data.view_mut())?;
+        self.generators[0].refresh()?;
+        let radius = plan.order * plan.h;
+        for n in 1..plan.order {
             let width = (n + 1) * plan.h;
             let range = Slice::from(radius - width..=radius + width);
-            let mut phi = self.phi.slice_axis_mut(Axis(0), range);
             let mut work = self.work.slice_axis_mut(Axis(0), range);
-            phi.fill(zero);
-            work.fill(zero);
+            let (generators, next) = self.generators.split_at_mut(n);
+            let next = &mut next[0];
+            let mut phi = next.data.view_mut();
             let (prior, current) = self.nested.split_at_mut(n - 1);
             let current = &mut current[0];
-            let t1 = &mut current[0];
-            t1.fill(zero);
-            add_commutator(
-                self.generators[n - 1].view(),
-                self.input.view(),
-                t1.view_mut(),
-                1.0,
-                &mut self.products,
-            )?;
-            for (dst, &z) in phi.iter_mut().zip(t1.iter()) {
-                *dst = checked_scale(z, 0.5)?;
-            }
-            // R = sum_{a=1}^{n-1} [S_a,E_{n-a}]. Compute once, use twice.
-            for a in 1..n {
-                add_commutator(
-                    self.generators[a - 1].view(),
-                    self.effective[n - a].view().insert_axis(Axis(0)),
-                    work.view_mut(),
+            let t1 = current[0].as_mut().expect("T[1,n<N] has consumers");
+            t1.data.fill(zero);
+            if n == 1 {
+                add_first_commutator(
+                    &self.input,
+                    t1.data.view_mut(),
                     1.0,
+                    paired,
+                    &mut self.products,
+                )?;
+            } else {
+                add_commutator(
+                    &generators[n - 1],
+                    &self.input,
+                    t1.data.view_mut(),
+                    1.0,
+                    paired,
                     &mut self.products,
                 )?;
             }
-            t1.scaled_add(C::new(-1.0, 0.0), &work);
+            for (dst, &z) in phi.iter_mut().zip(t1.data.iter()) {
+                *dst = checked_scale(z, 0.5)?;
+            }
+            work.fill(zero);
+            for a in 1..n {
+                add_commutator(
+                    &generators[a - 1],
+                    &self.effective[n - a],
+                    work.view_mut(),
+                    1.0,
+                    paired,
+                    &mut self.products,
+                )?;
+            }
+            t1.data.scaled_add(C::new(-1.0, 0.0), &work);
+            t1.refresh()?;
             for (dst, &z) in phi.iter_mut().zip(work.iter()) {
                 *dst += checked_scale(z, 0.5)?;
             }
             add_commutator(
-                self.generators[n - 1].view(),
-                self.effective[0].view().insert_axis(Axis(0)),
+                &generators[n - 1],
+                &self.effective[0],
                 phi.view_mut(),
                 1.0,
+                paired,
                 &mut self.products,
             )?;
             for r in 2..=n {
-                let target = &mut current[r - 1];
+                let mut target = match &mut current[r - 1] {
+                    Some(series) => series.data.view_mut(),
+                    None => work.view_mut(),
+                };
                 target.fill(zero);
                 for a in 1..=n - r + 1 {
+                    let source = prior[n - a - 1][r - 2].as_ref().expect("live T dependency");
                     add_commutator(
-                        self.generators[a - 1].view(),
-                        prior[n - a - 1][r - 2].view(),
+                        &generators[a - 1],
+                        source,
                         target.view_mut(),
                         1.0,
+                        paired,
                         &mut self.products,
                     )?;
                 }
@@ -283,26 +365,59 @@ impl Scratch {
                         *dst += checked_scale(z, plan.coefficients[r])?;
                     }
                 }
+                if let Some(series) = &mut current[r - 1] {
+                    series.refresh()?;
+                }
             }
-            if phi
-                .iter()
-                .chain(current.iter().flat_map(|x| x.iter()))
-                .any(|z| !z.re.is_finite() || !z.im.is_finite())
-            {
-                return Err(TbError::Other(format!(
-                    "recursive Floquet order {n} produced non-finite coefficients; lower order or increase omega0_ev"
-                )));
-            }
-            self.effective[n].assign(&phi.index_axis(Axis(0), width));
-            // Restore units per coefficient, retaining the unrounded baseline
-            // in real space rather than sending H_0 through the spatial FFT.
-            for (dst, &z) in out.iter_mut().zip(self.effective[n].iter()) {
+            self.effective[n]
+                .data
+                .index_axis_mut(Axis(0), 0)
+                .assign(&phi.index_axis(Axis(0), width));
+            self.effective[n].refresh()?;
+            for (dst, &z) in out.iter_mut().zip(self.effective[n].data.iter()) {
                 *dst += checked_scale(z, omega)?;
             }
-            if n < plan.order {
-                self.generators[n].assign(&phi);
-                inverse_derivative(self.generators[n].view_mut())?;
+            inverse_derivative(next.data.view_mut())?;
+            next.refresh()?;
+        }
+        // At the final order, P0[S_a,E_b]=[S_a,0,E_b]=0. No generator
+        // follows, so neither nonzero Phi harmonics nor any final T row is live.
+        self.mean.fill(zero);
+        if plan.order == 1 {
+            add_first_commutator(
+                &self.input,
+                self.mean.view_mut(),
+                0.5,
+                paired,
+                &mut self.products,
+            )?;
+        } else {
+            add_commutator(
+                &self.generators[plan.order - 1],
+                &self.input,
+                self.mean.view_mut(),
+                0.5,
+                paired,
+                &mut self.products,
+            )?;
+        }
+        for r in (2..=plan.order).step_by(2) {
+            for a in 1..=plan.order - r + 1 {
+                let source = self.nested[plan.order - a - 1][r - 2]
+                    .as_ref()
+                    .expect("final even T uses a live odd predecessor");
+                add_commutator(
+                    &self.generators[a - 1],
+                    source,
+                    self.mean.view_mut(),
+                    plan.coefficients[r],
+                    paired,
+                    &mut self.products,
+                )?;
             }
+        }
+        for (dst, &z) in out.iter_mut().zip(self.mean.iter()) {
+            *dst += checked_scale(z, omega)?;
         }
         if out.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
             return Err(TbError::Other(
@@ -346,50 +461,159 @@ fn inverse_derivative(mut series: ArrayViewMut3<'_, C>) -> Result<()> {
     Ok(())
 }
 
-/// Full linear harmonic convolution, not a circular/truncated convolution.
+fn exact_hermitian_series(series: ArrayView3<'_, C>) -> bool {
+    let last = series.len_of(Axis(0)) - 1;
+    series
+        .indexed_iter()
+        .all(|((m, i, j), &z)| z == series[[last - m, j, i]].conj())
+}
+
+// Generic linear convolution; a one-block output requests ONLY its mean.
+// With verified input parity, S is anti-Hermitian and V/E/T are Hermitian.
+// Hence the result obeys C_-q=C_q†. Only half the pairs need two GEMMs.
 fn add_commutator(
-    left: ArrayView3<'_, C>,
-    right: ArrayView3<'_, C>,
+    left: &Series,
+    right: &Series,
     mut out: ArrayViewMut3<'_, C>,
     weight: f64,
+    paired: bool,
     products: &mut [Array2<C>; 2],
 ) -> Result<()> {
-    let shift = out.shape()[0] / 2 - left.shape()[0] / 2 - right.shape()[0] / 2;
-    let zero = C::new(0.0, 0.0);
-    let one = C::new(1.0, 0.0);
-    let [forward, backward] = products;
-    for (i, a) in left.outer_iter().enumerate() {
-        if a.iter().all(|&z| z == zero) {
+    let ha = (left.minimum.len() / 2) as isize;
+    let hb = (right.minimum.len() / 2) as isize;
+    let mean_only = out.len_of(Axis(0)) == 1;
+    for (i, &a_min) in left.minimum.iter().enumerate() {
+        if a_min == 0.0 {
             continue;
         }
-        let a_min = a
-            .iter()
-            .flat_map(|z| [z.re.abs(), z.im.abs()])
-            .filter(|&v| v != 0.0)
-            .fold(f64::INFINITY, f64::min);
-        for (j, b) in right.outer_iter().enumerate() {
-            if b.iter().all(|&z| z == zero) || a == b {
+        let m = i as isize - ha;
+        let (start, end) = if mean_only {
+            let j = hb - m;
+            if j < 0 || j >= right.minimum.len() as isize || (paired && m < 0) {
                 continue;
             }
-            // Check the actual operands, including cancellation-generated small
-            // components. This bound can reject products involving structural
-            // zeros unnecessarily, but never knowingly feeds underflowing real
-            // scalar products to GEMM. Overflow is caught after the contraction.
-            let b_min = b
-                .iter()
-                .flat_map(|z| [z.re.abs(), z.im.abs()])
-                .filter(|&v| v != 0.0)
-                .fold(f64::INFINITY, f64::min);
-            if !(a_min * b_min).is_normal() {
-                return Err(TbError::Other(
-                    "recursive Floquet matrix products exceed the normal f64 range; rescale the problem or lower the order".into(),
-                ));
+            (j as usize, j as usize + 1)
+        } else {
+            (
+                (if paired { hb - m } else { 0 }).max(0) as usize,
+                right.minimum.len(),
+            )
+        };
+        for j in start..end {
+            let b_min = right.minimum[j];
+            let q = m + j as isize - hb;
+            if b_min == 0.0 || (paired && q == 0 && m < 0) {
+                continue;
             }
-            general_mat_mul(one, &a, &b, zero, forward);
-            general_mat_mul(one, &b, &a, zero, backward);
-            let mut dst = out.index_axis_mut(Axis(0), i + j + shift);
-            for ((dst, &ab), &ba) in dst.iter_mut().zip(forward.iter()).zip(backward.iter()) {
-                *dst += checked_scale(ab - ba, weight)?;
+            add_product(
+                left.data.index_axis(Axis(0), i),
+                right.data.index_axis(Axis(0), j),
+                a_min * b_min,
+                out.view_mut(),
+                q,
+                weight,
+                paired,
+                q == 0 && m != 0,
+                products,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// [S1,V]: combine (m,l) and (l,m) BEFORE matrix multiplication. S1_m=-V_m/m,
+// so their joint weight is (m-l)/(m*l). This also works for generic input.
+fn add_first_commutator(
+    input: &Series,
+    mut out: ArrayViewMut3<'_, C>,
+    scale: f64,
+    paired: bool,
+    products: &mut [Array2<C>; 2],
+) -> Result<()> {
+    let h = (input.minimum.len() / 2) as isize;
+    let mean_only = out.len_of(Axis(0)) == 1;
+    for i in 0..input.minimum.len() {
+        if input.minimum[i] == 0.0 {
+            continue;
+        }
+        let m = i as isize - h;
+        let (start, end) = if mean_only {
+            let j = 2 * h - i as isize;
+            if j <= i as isize {
+                continue;
+            }
+            (j as usize, j as usize + 1)
+        } else {
+            (i + 1, input.minimum.len())
+        };
+        for j in start..end {
+            if input.minimum[j] == 0.0 {
+                continue;
+            }
+            let l = j as isize - h;
+            let q = m + l;
+            if paired && q < 0 {
+                continue;
+            }
+            let weight = ((m - l) as f64 / m as f64 / l as f64) * scale;
+            add_product(
+                input.data.index_axis(Axis(0), i),
+                input.data.index_axis(Axis(0), j),
+                input.minimum[i] * input.minimum[j],
+                out.view_mut(),
+                q,
+                weight,
+                paired,
+                false,
+                products,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_product(
+    a: ndarray::ArrayView2<'_, C>,
+    b: ndarray::ArrayView2<'_, C>,
+    minimum_product: f64,
+    mut out: ArrayViewMut3<'_, C>,
+    q: isize,
+    weight: f64,
+    paired: bool,
+    pair_zero: bool,
+    products: &mut [Array2<C>; 2],
+) -> Result<()> {
+    if a == b || a.iter().zip(b.iter()).all(|(x, y)| *x == -*y) {
+        return Ok(());
+    }
+    // The same actual-operand guard as before, now using cached block minima.
+    if !minimum_product.is_normal() {
+        return Err(TbError::Other("recursive Floquet matrix products exceed the normal f64 range; rescale the problem or lower the order".into()));
+    }
+    let [forward, backward] = products;
+    let zero = C::new(0.0, 0.0);
+    let one = C::new(1.0, 0.0);
+    general_mat_mul(one, &a, &b, zero, forward);
+    general_mat_mul(one, &b, &a, zero, backward);
+    let center = (out.len_of(Axis(0)) / 2) as isize;
+    let slot = (center + q) as usize;
+    for i in 0..a.nrows() {
+        for j in 0..a.ncols() {
+            let mut z = checked_scale(forward[[i, j]] - backward[[i, j]], weight)?;
+            if paired && q == 0 {
+                let adj = checked_scale((forward[[j, i]] - backward[[j, i]]).conj(), weight)?;
+                z = if pair_zero {
+                    z + adj
+                } else {
+                    // The unordered first-order pair already includes its
+                    // partner. Restore only generated roundoff, not the input.
+                    C::new(z.re.midpoint(adj.re), z.im.midpoint(adj.im))
+                };
+            }
+            out[[slot, i, j]] += z;
+            if paired && q > 0 {
+                out[[(center - q) as usize, j, i]] += z.conj();
             }
         }
     }
@@ -399,6 +623,10 @@ fn add_commutator(
 #[cfg(test)]
 #[path = "recursive_checks.rs"]
 mod checks;
+
+#[cfg(test)]
+#[path = "recursive_optimization_tests.rs"]
+mod optimization_tests;
 
 #[cfg(test)]
 mod tests {

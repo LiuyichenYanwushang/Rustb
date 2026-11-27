@@ -901,12 +901,23 @@ by `-1/m`; the zero harmonic of each generator is set to zero. Generate every
 required even Bernoulli coefficient with `c_2 = 1/12` and
 `c_(2j) = -sum_(k=1)^(j-1) c_(2k) c_(2j-2k) / (2j+1)` for `j >= 2`, including
 `B_6/6!` and higher as required, not a fixed order-formula table. Cache the
-nested-order commutator coefficients rather than enumerate ordered
-compositions. Harmonic convolutions are full linear convolutions; this first
-implementation has no time FFT in the recursion (the link coefficient DFT
-fallback is separate). Cost grows with both order and harmonic support; do
-not claim order-independent `O(M²)`, a speedup over optimized order three,
-or convergence of the finite series.
+nested-order commutator coefficients `T[r,n]` rather than enumerate ordered
+compositions. Only `P_0 Phi_N` (the final-order zero harmonic of the recurrence
+right-hand side) is needed: do not cache final-order `T[:,N]`, and keep
+penultimate `T[r,N-1]` with even `r` transient. Convert each nonterminal `Phi_n`
+to `S_(n+1)` in place. Retain the full generated harmonic ranges of every
+required dependency; this pruning does not change the input-cutoff semantics.
+Reuse scratch across points, including single-thread execution, and cache each
+operand block's minimum nonzero component magnitude for arithmetic range checks.
+The first commutator combines unordered harmonic pairs by antisymmetry before
+matrix multiplication. Enable adjoint reuse only for exact input parity
+(`H_-m = H_m†`), never a tolerance-based input projection; preserve the
+general-complex fallback. Spatial FFT roundoff can prevent that exact parity
+and hence reuse.
+Harmonic convolutions remain full linear convolutions with no time FFT in the
+recursion (the link coefficient DFT fallback is separate). Cost grows with both
+order and harmonic support; do not claim order-independent `O(M²)`, a speedup
+over optimized order three, or convergence of the finite series.
 
 Reuse the zero-aliasing spatial FFT through polynomial degree `N + 1` for
 `h > 0`, preserving all corresponding Minkowski support layers. Retain input
@@ -915,11 +926,13 @@ new position rows are zero, not micromotion dressed. If the input `H_m` depends
 on `W`, as with full position coupling, formal inverse-frequency order is not
 automatically a literal asymptotic error estimate at fixed drive.
 
-The conservative 64 GiB working-set budget includes retained harmonic caches,
-FFT buffers, recursion tables/scratch and output, not all coefficient-generation
-temporaries or caller allocations. Reject unrepresentable ranges, coefficients
-and non-finite recurrence arithmetic; extreme scales may fail even where the
-specialized low-order solver succeeds. No new dependencies are required.
+The conservative 64 GiB working-set preflight includes retained harmonic caches,
+FFT buffers, recursion tables/scratch, range/table metadata and output, not all
+coefficient-generation temporaries or caller allocations. Account for the full
+generated-harmonic dependencies. Reject unrepresentable ranges, coefficients and
+non-finite recurrence arithmetic; extreme scales may fail even where the
+specialized low-order solver succeeds. These optimizations change no public API
+and require no new dependencies.
 
 ### Graphene circular-light benchmarks (tests in [floquet/tests.rs](<src/floquet/tests.rs>))
 

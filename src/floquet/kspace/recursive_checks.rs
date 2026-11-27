@@ -176,10 +176,8 @@ fn formal_effective(harmonics: &Array3<C>, order: usize) -> Vec<Array2<C>> {
     effective
 }
 
-#[test]
-fn general_complex_coefficients_through_six_match_formal_exponentials() {
-    let harmonics = fixture();
-    let expected = formal_effective(&harmonics, 6);
+fn check_coefficients_through_six(harmonics: &Array3<C>) -> Vec<Array2<C>> {
+    let expected = formal_effective(harmonics, 6);
     let plan = Plan::new(6, 2, 3).unwrap();
     let mut scratch = Scratch::new(&plan, 3);
     let mut out = Array2::zeros((3, 3));
@@ -190,7 +188,12 @@ fn general_complex_coefficients_through_six_match_formal_exponentials() {
     for (n, reference) in expected.iter().enumerate() {
         // Scratch E_n is homogeneous of degree n+1 in H/W. Compare the
         // entire unscaled coefficient, not a tiny cumulative remainder.
-        let actual = scratch.effective[n].mapv(|z| z * omega.powi(n as i32 + 1));
+        let coefficient = if n < scratch.effective.len() {
+            scratch.effective[n].data.index_axis(Axis(0), 0)
+        } else {
+            scratch.mean.index_axis(Axis(0), 0)
+        };
+        let actual = coefficient.mapv(|z| z * omega.powi(n as i32 + 1));
         let error = matrix_error(actual.view(), reference.view());
         assert!(
             reference.iter().map(|z| z.norm()).fold(0.0, f64::max) > 1e-3,
@@ -198,12 +201,28 @@ fn general_complex_coefficients_through_six_match_formal_exponentials() {
         );
         assert!(error < 2e-12, "order {n}: full coefficient error {error:e}");
     }
-    for order in [4, 5, 6] {
+    for order in 1..=6 {
+        let terminal_plan = Plan::new(order, 2, 3).unwrap();
+        let mut terminal = Scratch::new(&terminal_plan, 3);
+        terminal
+            .solve(&terminal_plan, harmonics.view(), omega, &mut out.view_mut())
+            .unwrap();
+        // Each requested N takes the mean-only terminal path, unlike E_n<N
+        // cached above. Check its full coefficient before any W^-N suppression.
+        let coefficient = terminal
+            .mean
+            .index_axis(Axis(0), 0)
+            .mapv(|z| z * omega.powi(order as i32 + 1));
+        let error = matrix_error(coefficient.view(), expected[order].view());
+        assert!(
+            error < 2e-12,
+            "order {order}: terminal coefficient error {error:e}"
+        );
         let mut sum = Array2::zeros((3, 3));
         for (n, coefficient) in expected.iter().enumerate().take(order + 1).skip(1) {
             sum.scaled_add(C::new(omega.powi(-(n as i32)), 0.0), coefficient);
         }
-        let actual = correction(&harmonics, order, omega);
+        let actual = correction(harmonics, order, omega);
         let error = matrix_error(actual.view(), sum.view());
         assert!(
             error < 2e-13,
@@ -211,19 +230,46 @@ fn general_complex_coefficients_through_six_match_formal_exponentials() {
         );
     }
 
+    expected
+}
+
+#[test]
+fn hermitian_coefficients_through_six_match_formal_exponentials() {
+    let harmonics = fixture();
+    assert!(exact_hermitian_series(harmonics.view()));
+    let expected = check_coefficients_through_six(&harmonics);
     // Guard the fixture itself: order six must genuinely require B_6/6!,
     // rather than accidentally passing a recurrence truncated after B_4.
+    let mut out = Array2::zeros((3, 3));
     let mut without_b6 = Plan::new(6, 2, 3).unwrap();
     without_b6.coefficients[6] = 0.0;
     let mut perturbed = Scratch::new(&without_b6, 3);
     perturbed
         .solve(&without_b6, harmonics.view(), 1.0, &mut out.view_mut())
         .unwrap();
-    let omission = matrix_error(perturbed.effective[6].view(), expected[6].view());
+    let omission = matrix_error(perturbed.mean.index_axis(Axis(0), 0), expected[6].view());
     assert!(
         omission > 1e-6,
         "fixture is insensitive to B_6: {omission:e}"
     );
+}
+
+#[test]
+fn nonhermitian_coefficients_through_six_match_formal_exponentials() {
+    // Break the negative-harmonic adjoint relation and the static block
+    // separately, then together. All must use the unprojected generic path.
+    for (negative, static_block) in [(true, false), (false, true), (true, true)] {
+        let mut harmonics = fixture();
+        if negative {
+            harmonics[[0, 0, 1]] += C::new(0.041, -0.027);
+        }
+        if static_block {
+            harmonics[[2, 1, 2]] += C::new(-0.033, 0.052);
+            harmonics[[2, 0, 0]] += C::new(0.0, 0.019);
+        }
+        assert!(!exact_hermitian_series(harmonics.view()));
+        check_coefficients_through_six(&harmonics);
+    }
 }
 
 #[test]
