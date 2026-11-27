@@ -17,12 +17,14 @@ use crate::error::{Result, TbError};
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array2, Array3, ArrayView3, ArrayView4, ArrayViewMut3, Axis, Slice, Zip};
 use rayon::prelude::*;
+use std::cell::RefCell;
 
 /// Scalar layout shared by the public preflight and each worker's scratch.
 /// No order-specific formula table or arbitrary maximum expansion order.
 pub(super) struct Plan {
     order: usize,
     h: usize,
+    nsta: usize,
     pub(super) scratch_blocks: u128,
     coefficients: Vec<f64>,
 }
@@ -95,6 +97,7 @@ impl Plan {
         Ok(Self {
             order,
             h,
+            nsta,
             scratch_blocks,
             coefficients,
         })
@@ -112,25 +115,35 @@ impl Plan {
                 "recursive Floquet harmonic/output shape mismatch".into(),
             ));
         }
+        if rows != self.nsta {
+            return Err(TbError::Other(
+                "recursive Floquet state count does not match the plan".into(),
+            ));
+        }
         if !omega.is_finite() || omega == 0.0 {
             return Err(TbError::Other(
                 "recursive Floquet requires finite nonzero omega0_ev".into(),
             ));
+        }
+        if points == 0 {
+            return Ok(());
         }
         // Chunking reuses the complete table across points, without retaining
         // one table per point. Netlib products stay serial as in the old kernel.
         if cfg!(any(feature = "netlib-static", feature = "netlib-system"))
             || rayon::current_num_threads() == 1
         {
-            let mut scratch = Scratch::new(self, rows);
-            for (point, mut target) in out.outer_iter_mut().enumerate() {
-                scratch.solve(
-                    self,
-                    harmonics.index_axis(Axis(1), point),
-                    omega,
-                    &mut target,
-                )?;
-            }
+            Scratch::with(self, rows, |scratch| -> Result<()> {
+                for (point, mut target) in out.outer_iter_mut().enumerate() {
+                    scratch.solve(
+                        self,
+                        harmonics.index_axis(Axis(1), point),
+                        omega,
+                        &mut target,
+                    )?;
+                }
+                Ok(())
+            })?;
         } else {
             let chunk_len = points
                 .div_ceil(rayon::current_num_threads().saturating_mul(4))
@@ -139,17 +152,18 @@ impl Plan {
                 .into_par_iter()
                 .enumerate()
                 .try_for_each(|(chunk, mut targets)| -> Result<()> {
-                    let mut scratch = Scratch::new(self, rows);
-                    for (offset, mut target) in targets.outer_iter_mut().enumerate() {
-                        let point = chunk * chunk_len + offset;
-                        scratch.solve(
-                            self,
-                            harmonics.index_axis(Axis(1), point),
-                            omega,
-                            &mut target,
-                        )?;
-                    }
-                    Ok(())
+                    Scratch::with(self, rows, |scratch| -> Result<()> {
+                        for (offset, mut target) in targets.outer_iter_mut().enumerate() {
+                            let point = chunk * chunk_len + offset;
+                            scratch.solve(
+                                self,
+                                harmonics.index_axis(Axis(1), point),
+                                omega,
+                                &mut target,
+                            )?;
+                        }
+                        Ok(())
+                    })
                 })?;
         }
         Ok(())
@@ -206,8 +220,53 @@ struct Scratch {
     products: [Array2<C>; 2],
 }
 
+struct CachedScratch {
+    order: usize,
+    h: usize,
+    d: usize,
+    scratch: Scratch,
+}
+
+thread_local! {
+    static SCRATCH_CACHE: RefCell<Option<CachedScratch>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCRATCH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Scratch {
+    /// Reuse one table per worker thread across points and assembly calls.
+    /// Concurrent threads keep independent tables, so this adds no sharing.
+    /// The borrow spans `f`; no caller may re-enter `Scratch::with` or
+    /// `Plan::assemble` on the same thread.
+    fn with<R>(plan: &Plan, d: usize, f: impl FnOnce(&mut Scratch) -> R) -> R {
+        SCRATCH_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let reusable = slot.as_ref().is_some_and(|cached| {
+                cached.order == plan.order && cached.h == plan.h && cached.d == d
+            });
+            if !reusable {
+                // Drop the old table before building the new one: a key change
+                // must never hold two full tables at once.
+                slot.take();
+                *slot = Some(CachedScratch {
+                    order: plan.order,
+                    h: plan.h,
+                    d,
+                    scratch: Scratch::new(plan, d),
+                });
+            }
+            f(&mut slot.as_mut().expect("scratch cache is populated").scratch)
+        })
+    }
+}
+
 impl Scratch {
     fn new(plan: &Plan, d: usize) -> Self {
+        #[cfg(test)]
+        SCRATCH_BUILDS.with(|count| count.set(count.get() + 1));
         Self {
             input: Series::new(plan.h, d),
             generators: (1..=plan.order)
@@ -635,6 +694,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scratch_table_is_reused_across_assembly_calls() {
+        // Force the serial branch so one worker thread owns the cache.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let plan = Plan::new(2, 1, 2).unwrap();
+        let mut first_input = Array4::zeros((3, 1, 2, 2));
+        first_input[[0, 0, 1, 0]] = C::new(0.3, 0.0);
+        first_input[[2, 0, 0, 1]] = C::new(0.3, 0.0);
+        let mut second_input = first_input.clone();
+        second_input[[0, 0, 1, 0]] = C::new(0.5, 0.0);
+        second_input[[2, 0, 0, 1]] = C::new(0.5, 0.0);
+        let mut out = Array3::zeros((1, 2, 2));
+        let mut again = Array3::zeros((1, 2, 2));
+        pool.install(|| {
+            SCRATCH_BUILDS.with(|count| count.set(0));
+            plan.assemble(first_input.view(), 1.0, out.view_mut())
+                .unwrap();
+            assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 1);
+            // Same key, different data: the table is reused, not rebuilt.
+            plan.assemble(second_input.view(), 1.0, again.view_mut())
+                .unwrap();
+            assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 1);
+            assert_ne!(out, again);
+            // A different order is a different key and rebuilds exactly once.
+            Plan::new(3, 1, 2)
+                .unwrap()
+                .assemble(second_input.view(), 1.0, again.view_mut())
+                .unwrap();
+            assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 2);
+        });
     }
 
     #[test]

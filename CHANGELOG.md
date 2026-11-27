@@ -456,6 +456,10 @@
   values and underflow; intermediate underflow/overflow loss and cancellation
   need not be detected. Finite output does not certify accuracy: rescale extreme
   inputs and check cutoff/order convergence independently.
+- Reuse one recursive Floquet scratch table per worker thread across points and
+  assembly calls. Parallel assembly no longer rebuilds the table for every
+  point chunk; concurrent workers keep independent tables. Results and public
+  APIs are unchanged.
 
 ### Build and repository changes
 
