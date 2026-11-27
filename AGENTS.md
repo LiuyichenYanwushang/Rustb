@@ -803,8 +803,8 @@ to `[-W/2, W/2)` with `fold_quasienergy`.
 
 ### van Vleck and spatial convolution
 
-The coherent and mode-resolved effective models keep the same basis size
-and separately truncate van Vleck at order 0–3 in `1/W`. Their time
+The optimized coherent and mode-resolved effective models keep the same basis
+size and separately truncate van Vleck at order 0–3 in `1/W`. Their time
 average is `H^(0)`. First order is `[H^(-n), H^(n)]/(nW)` summed over
 `1 <= n <= harmonic_max`. Second order adds
 `[H^(-m), [H^(0), H^(m)]]/(2m²W²)` and
@@ -870,6 +870,57 @@ negate all quasienergies. The two `W^-2` families have no overall sign flip.
 The linear-q sign follows the midpoint expansion of the `H_n: k→k+q`
 and `H_-n: k→k-q` paths.
 
+### Experimental recursive finite-order van Vleck
+
+`Model::floquet_effective_recursive_model(&drive, Option<&FloquetEffectiveOptions>)`
+is a separate inherent method returning the same `Model<SPIN, DIM, R>` type
+and basis size for one coherent uniform drive. It reuses `options.order = N`
+without a fixed formula-order cap; finite orders remain subject to index,
+memory and `f64` guards. The optimized model, linear-`q`, mode-resolved and
+sweep APIs retain their unchanged order-0–3 contract.
+
+Here `harmonic_max = h` is an **input Hamiltonian** cutoff: keep `H_m` for
+`|m| <= h` and set all others to zero, without clipping generated generator
+or full commutator harmonics back to `±h`. This is not the optimized path's
+outer/generator truncation; finite-`h` results can differ. The paths agree
+through order three when the actual input is bandlimited to `±h`, up to
+roundoff. Converge `h` separately from `N`; neither is a Sambe sector cutoff.
+
+Normalize the input as `H/W` and solve for a zero-mean anti-Hermitian `S`.
+With `E = H_eff/W`, `theta = Ω₀t` and `ad_S(X) = [S,X]`, the formal recurrence is
+
+```math
+E-i\partial_\theta S
+=H/W+\frac{[S,H/W+E]}{2}
++\sum_{j\ge1}c_{2j}\operatorname{ad}_S^{2j}(H/W-E),
+\qquad c_{2j}=\frac{B_{2j}}{(2j)!}.
+```
+
+For `exp(-im theta)`, the inverse of `-i ∂_theta` multiplies nonzero harmonics
+by `-1/m`; the zero harmonic of each generator is set to zero. Generate every
+required even Bernoulli coefficient with `c_2 = 1/12` and
+`c_(2j) = -sum_(k=1)^(j-1) c_(2k) c_(2j-2k) / (2j+1)` for `j >= 2`, including
+`B_6/6!` and higher as required, not a fixed order-formula table. Cache the
+nested-order commutator coefficients rather than enumerate ordered
+compositions. Harmonic convolutions are full linear convolutions; this first
+implementation has no time FFT in the recursion (the link coefficient DFT
+fallback is separate). Cost grows with both order and harmonic support; do
+not claim order-independent `O(M²)`, a speedup over optimized order three,
+or convergence of the finite series.
+
+Reuse the zero-aliasing spatial FFT through polynomial degree `N + 1` for
+`h > 0`, preserving all corresponding Minkowski support layers. Retain input
+metadata, independent spin-state centres and the full bare position embedding;
+new position rows are zero, not micromotion dressed. If the input `H_m` depends
+on `W`, as with full position coupling, formal inverse-frequency order is not
+automatically a literal asymptotic error estimate at fixed drive.
+
+The conservative 64 GiB working-set budget includes retained harmonic caches,
+FFT buffers, recursion tables/scratch and output, not all coefficient-generation
+temporaries or caller allocations. Reject unrepresentable ranges, coefficients
+and non-finite recurrence arithmetic; extreme scales may fail even where the
+specialized low-order solver succeeds. No new dependencies are required.
+
 ### Graphene circular-light benchmarks (tests in [floquet/tests.rs](<src/floquet/tests.rs>))
 
 `floquet::tests::graphene_*` pins the implementation against the analytic
@@ -904,9 +955,10 @@ quasienergy spectrum (the residual changes from `O(Ω⁻²)` to `O(Ω⁻³)`).
 | `FloquetDrive` | `omega0_ev` + `Vec<LightMode>`; builder: `new()`, `with_modes()`, `add_mode()` |
 | `FloquetTruncation` | Finite Sambe only: `new(n_max)`, `n_sector()` = `2n_max+1` (fallible); no user sampling count |
 | `IncidentBasis` | Transverse polarization basis from incident direction |
-| `FloquetEffectiveOptions` | van Vleck controls: `with_order(n)` for `n = 0..=3` and `with_harmonic_max(h)`; defaults are `order = 1`, `harmonic_max = 2` (`with_target_hamR(rs)` is crate-internal, legacy path only) |
+| `FloquetEffectiveOptions` | van Vleck controls: `with_order(n)` (optimized APIs: `0..=3`; recursive method: finite orders subject to guards) and `with_harmonic_max(h)` (recursive method: input cutoff); defaults are `order = 1`, `harmonic_max = 2` (`with_target_hamR(rs)` is crate-internal, legacy path only) |
 | `Floquet` trait | `floquet_model` only: build a real-space Sambe `Model`; use ordinary `Model` Hamiltonian/band solvers and `fold_quasienergy` afterwards |
-| `Model::floquet_effective_model` | Inherent method returning same-size effective Model |
+| `Model::floquet_effective_model` | Inherent method returning same-size effective Model through order 3 |
+| `Model::floquet_effective_recursive_model` | Experimental coherent finite-order Bernoulli recursion returning the same `Model<SPIN, DIM, R>` type; input cutoff only, full generated harmonics |
 | `Model::floquet_effective_sweep` | One coherent uniform drive, explicit `(order, harmonic_max)` pairs; the callback borrows each full `Model` |
 | `Model::floquet_effective_q_model` | Same-size coherent weak-field correction through `O(A^2 q/W)` for one common Cartesian `q` |
 | `Model::floquet_effective_mode_resolved_model` | `H_0 + sum_alpha (H_eff[a_alpha] - H_0)` for mutually incoherent modes; no weights |
@@ -926,7 +978,7 @@ explicit `n_time` and `target_hamR` for cross-checks; the latter must be
 unique and closed under `R -> -R`. Neither option is public. The test-only
 direct k-space oracle (`floquet_effective_ham_onek_lattice`) covers orders
 0–3 and rejects higher orders instead of returning a lower-order expansion;
-the streaming FFT tests compare every supported order through it.
+the streaming FFT tests compare every optimized order through it.
 
 **FFT workspace and threading:** OpenBLAS and MKL evaluate disjoint k slices
 in the same Rayon pool. The 64 GiB FFT working-set cap limits how many slices

@@ -624,14 +624,19 @@ impl IncidentBasis {
 /// `target_hamR`.
 #[derive(Clone, Debug)]
 pub struct FloquetEffectiveOptions {
-    /// van Vleck order, from `0` (time average) through `3` (inverse-frequency cubed).
+    /// van Vleck order: `0` is the time average. The optimized entry points
+    /// support `0..=3`; [`Model::floquet_effective_recursive_model`] also accepts
+    /// higher finite orders subject to its memory and arithmetic limits.
     pub order: usize,
     /// Signed-harmonic cutoff for commutator sums. Defaults to `2`,
     /// independently of any Sambe photon cutoff. It bounds the outer indices
     /// `m` and `m'`; the mixed harmonic `m'-m` can reach twice the bound.
     /// At order 3 the first and second generator windows are this cutoff
     /// and twice it, and the input reaches three times the cutoff.
-    /// The cutoff does not affect the time average.
+    /// The cutoff does not affect the time average. The separate
+    /// [`Model::floquet_effective_recursive_model`] entry instead truncates the
+    /// input Hamiltonian to `|m| <= harmonic_max`, without truncating generated
+    /// harmonics; the two conventions need not agree at a finite cutoff.
     pub harmonic_max: isize,
     /// Optional target real-space hopping vectors for the legacy path's
     /// inverse Fourier transform.  Rejected by the real-space path.
@@ -655,7 +660,8 @@ impl FloquetEffectiveOptions {
         Self::default()
     }
 
-    /// Set the van Vleck order. Orders `0` through `3` are supported.
+    /// Set the van Vleck order. Optimized entry points support `0..=3`;
+    /// [`Model::floquet_effective_recursive_model`] also supports higher finite orders.
     pub fn with_order(mut self, order: usize) -> Self {
         self.order = order;
         self
@@ -1647,6 +1653,59 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         )
     }
 
+    /// Experimental finite-order van Vleck model using Bernoulli recursion.
+    ///
+    /// Unlike [`Self::floquet_effective_model`], this accepts finite orders above
+    /// three and interprets `harmonic_max = h` as an **input** harmonic cutoff:
+    /// the exact driven coefficients with `|m| <= h` are retained and all others
+    /// are zero. Intermediate generator harmonics are kept in full, not clipped
+    /// back to `h`. Thus finite-cutoff results can differ from the optimized
+    /// 0–3 path, which also reads input harmonics outside `h`. Converge `h`
+    /// independently of `order`; neither is a Sambe sector cutoff.
+    ///
+    /// The zero-average anti-Hermitian generator is solved order by order with
+    /// normalized Bernoulli coefficients. Reused commutator tables avoid an
+    /// explicit enumeration of nested harmonic sums. Only the finite requested
+    /// order is evaluated: this does not sum an infinite series or guarantee
+    /// convergence as the order increases. The existing optimized method is
+    /// normally preferable through order three.
+    ///
+    /// The spatial FFT resolves every Minkowski layer through `order + 1` when
+    /// `h > 0`. Metadata, state centres, and the bare position operator are
+    /// preserved just as in [`Self::floquet_effective_model`]; no observable
+    /// micromotion dressing is returned. With full position coupling the input
+    /// coefficients themselves depend on `W`, so formal inverse-frequency
+    /// order is not automatically an asymptotic error estimate at fixed drive.
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use Rustb::*;
+    /// # fn high_order(model: &Model<false, 2>, drive: &FloquetDrive) -> Result<()> {
+    /// let options = FloquetEffectiveOptions::new().with_order(5).with_harmonic_max(3);
+    /// let effective = model.floquet_effective_recursive_model(drive, Some(&options))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Rejects invalid input, unrepresentable index ranges or coefficients,
+    /// non-finite recurrence arithmetic, and working sets beyond the 64 GiB
+    /// budget. There is no fixed formula-order cap; available memory and f64
+    /// arithmetic still limit attainable orders. This budget covers retained
+    /// harmonic/FFT/recursion buffers, not all coefficient-generation temporaries
+    /// or the caller's allocations. Subnormal intermediate products/scalings
+    /// are conservatively rejected, even if the final answer would fit in f64;
+    /// this is not an error or conditioning bound. Extreme-scale inputs may be
+    /// rejected where the optimized solver has specialized rescaling paths.
+    pub fn floquet_effective_recursive_model(
+        &self,
+        drive: &FloquetDrive,
+        options: Option<&FloquetEffectiveOptions>,
+    ) -> Result<Model<SPIN, DIM, R>> {
+        let defaults = FloquetEffectiveOptions::default();
+        self.floquet_effective_recursive_kspace(drive, options.unwrap_or(&defaults))
+    }
+
     /// Scan pairs of van Vleck `(order, harmonic_max)` for the same uniform drive.
     ///
     /// The callback receives a complete real-space model for each pair, in
@@ -2572,5 +2631,7 @@ fn cross3(a: &Array1<f64>, b: &Array1<f64>) -> Array1<f64> {
     ])
 }
 
+#[cfg(test)]
+mod recursive_tests;
 #[cfg(test)]
 mod tests;

@@ -832,7 +832,7 @@ remains. Both use the existing link Bessel coefficients or the per-link
 DFT fallback, with no expansion in field amplitude.
 
 Sambe retains only photon sectors `-N..=N`, using harmonics through
-`±2N` for their differences. Separately, the same-size effective models
+`±2N` for their differences. Separately, the optimized same-size effective models
 support van Vleck orders 0–3 in `1/W` (default 1). With
 `h = harmonic_max`, order 2 still reads harmonic differences through `±2h`.
 `FloquetEffectiveOptions::with_order(3)` adds the full cubic coefficient
@@ -841,6 +841,24 @@ for `A` and `|m| <= 2h` for `B`, and input Hamiltonian harmonics through
 `±3h`. The cutoff does not change the time average. The zero-aliasing
 spatial FFT handles degree-four products at order 3, so the output
 hopping support can reach fourfold sums of input translations.
+
+The separate experimental `Model::floquet_effective_recursive_model` returns
+an ordinary same-size `Model<SPIN, DIM, R>` for finite requested orders beyond
+three. It reuses `FloquetEffectiveOptions`, but `harmonic_max = h` truncates
+**input** Hamiltonian harmonics to `±h`; harmonics generated in the generator
+and full commutators are not clipped. At finite `h` this is not generally the
+optimized outer/generator cutoff, although the two agree through order three
+when the actual input Hamiltonian is bandlimited to `±h`. Bernoulli recursion
+uses no fixed order-formula table and reuses the spatial FFT for degree
+`order + 1` when `h > 0`. The optimized model, linear-`q`, mode-resolved, and
+sweep APIs remain limited to orders 0–3 and unchanged. The recursive path has
+memory/index/`f64` limits rather than a fixed formula-order cap, and offers no
+convergence or speed guarantee.
+Its conservative 64 GiB working-set budget includes retained harmonic caches,
+FFT/recursion scratch and output, not all coefficient-generation temporaries
+or caller allocations. It retains the full bare position embedding, without
+micromotion dressing; when input harmonics depend on `W`, formal order is not
+automatically a literal asymptotic error estimate.
 
 Use `floquet_effective_sweep` to compare `(order, harmonic_max)` pairs for
 one coherent uniform drive. The callback borrows a full effective `Model`
@@ -906,6 +924,12 @@ let third_order = model.floquet_effective_model(
 )?;
 assert_eq!(effective.nsta(), model.nsta());
 assert_eq!(third_order.nsta(), model.nsta());
+
+// Experimental: fifth order, with INPUT harmonics restricted to |m| <= 3.
+let recursive_options = FloquetEffectiveOptions::new()
+    .with_order(5)
+    .with_harmonic_max(3);
+let fifth_order = model.floquet_effective_recursive_model(&drive, Some(&recursive_options))?;
 
 model.floquet_effective_sweep(
     &drive,
