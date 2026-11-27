@@ -952,3 +952,98 @@ fn test_orbital_only_independent_bands_and_empty_batches() {
         ));
     }
 }
+
+#[test]
+fn test_make_supercell_expands_identically_to_the_spinful_order() {
+    let [up, down] = channels();
+    let pair = CollinearModel::new(up, down).unwrap();
+    let u = array![[2.0, 0.0], [0.0, 2.0]];
+    let expanded = pair.make_supercell(&u).unwrap();
+    assert_eq!(expanded.norb(), pair.norb() * 4);
+
+    // Channel-local centres fold independently: 0.25 -> 0.125 and 0.28 -> 0.14.
+    let has_centre = |model: &Channel, x: f64, y: f64| {
+        model
+            .orb
+            .rows()
+            .into_iter()
+            .any(|r| (r[0] - x).abs() < 1e-12 && (r[1] - y).abs() < 1e-12)
+    };
+    assert!(has_centre(expanded.up(), 0.125, 0.125));
+    assert!(!has_centre(expanded.up(), 0.14, 0.125));
+    assert!(has_centre(expanded.down(), 0.14, 0.125));
+    assert!(!has_centre(expanded.down(), 0.125, 0.125));
+
+    // Expand-then-spinful equals spinful-then-expand, positions included.
+    let via_pair = expanded.to_spinful().unwrap();
+    let via_spin = pair.to_spinful().unwrap().make_supercell(&u).unwrap();
+    assert_eq!(via_pair.orb, via_spin.orb);
+    assert_eq!(via_pair.atoms.len(), via_spin.atoms.len());
+    assert_eq!(via_pair.hamR.nrows(), via_spin.hamR.nrows());
+    for i in 0..via_pair.hamR.nrows() {
+        let row = via_pair.hamR.row(i);
+        let j = via_spin
+            .hamR
+            .rows()
+            .into_iter()
+            .position(|x| x == row)
+            .expect("same support");
+        for (a, b) in via_pair
+            .ham
+            .index_axis(Axis(0), i)
+            .iter()
+            .zip(via_spin.ham.index_axis(Axis(0), j).iter())
+        {
+            assert!((*a - *b).norm() < 1e-12, "R={row:?}");
+        }
+        assert_eq!(
+            via_pair.rmatrix.0.index_axis(Axis(0), i),
+            via_spin.rmatrix.0.index_axis(Axis(0), j),
+            "position block at R={row:?}"
+        );
+    }
+    // Support is the same set, not just a containment.
+    for row in via_spin.hamR.rows() {
+        assert!(
+            via_pair.hamR.rows().into_iter().any(|x| x == row),
+            "missing support row {row:?}"
+        );
+    }
+}
+
+#[test]
+fn test_floquet_recursive_entry_calls_the_recursive_kernel() {
+    let [up, down] = channels();
+    let pair = CollinearModel::new(up, down).unwrap();
+    let drive = FloquetDrive::with_modes(
+        2.0,
+        vec![LightMode::new(
+            1,
+            array![C::new(0.1, 0.0), C::new(0.0, 0.1)],
+        )],
+    );
+
+    // Order 4 is outside the optimized contract but inside the recursion's,
+    // so acceptance proves the recursive kernel ran.
+    let deep = FloquetEffectiveOptions::new()
+        .with_order(4)
+        .with_harmonic_max(4);
+    assert!(pair.floquet_effective_model(&drive, Some(&deep)).is_err());
+    let deep_pair = pair
+        .floquet_effective_recursive_model(&drive, Some(&deep))
+        .unwrap();
+    assert_eq!(deep_pair.norb(), pair.norb());
+
+    // At a converged cutoff both conventions agree to roundoff.
+    let converged = FloquetEffectiveOptions::new()
+        .with_order(2)
+        .with_harmonic_max(4);
+    let optimized = pair
+        .floquet_effective_model(&drive, Some(&converged))
+        .unwrap();
+    let recursive = pair
+        .floquet_effective_recursive_model(&drive, Some(&converged))
+        .unwrap();
+    assert_channel(recursive.up(), optimized.up(), 1e-9);
+    assert_channel(recursive.down(), optimized.down(), 1e-9);
+}
