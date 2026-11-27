@@ -69,9 +69,8 @@ impl Plan {
             .saturating_add(2 * h128 + 1)
             .saturating_add(n.max(1));
         // Phi_n is built directly in S_(n+1). Only one terminal mean remains.
-        let scratch_blocks = active_blocks
-            .saturating_add(2 * n * h128 + 1)
-            .saturating_add(3);
+        let work_blocks = if n <= 1 { 1 } else { 2 * n * h128 + 1 };
+        let scratch_blocks = active_blocks.saturating_add(work_blocks).saturating_add(3);
         let activity_bytes = active_blocks.saturating_mul(size_of::<bool>() as u128);
         // Include Array headers and vector metadata conservatively as matrix blocks.
         let headers = n.saturating_mul(n + 1) / 2 + 4 * n + 8;
@@ -284,7 +283,15 @@ impl Scratch {
                 })
                 .collect(),
             mean: Array3::zeros((1, d, d)),
-            work: Array3::zeros((2 * plan.order * plan.h + 1, d, d)),
+            work: Array3::zeros((
+                if plan.order <= 1 {
+                    1
+                } else {
+                    2 * plan.order * plan.h + 1
+                },
+                d,
+                d,
+            )),
             products: [Array2::zeros((d, d)), Array2::zeros((d, d))],
         }
     }
@@ -615,22 +622,44 @@ fn add_product(
     general_mat_mul(one, &b, &a, zero, backward);
     let center = (out.len_of(Axis(0)) / 2) as isize;
     let slot = (center + q) as usize;
-    for i in 0..a.nrows() {
-        for j in 0..a.ncols() {
-            let mut z = (forward[[i, j]] - backward[[i, j]]) * weight;
-            if paired && q == 0 {
-                let adj = (forward[[j, i]] - backward[[j, i]]).conj() * weight;
-                z = if pair_zero {
-                    z + adj
-                } else {
+    let n = a.nrows();
+    // Hoist the pairing decision out of the element loops: the per-element
+    // predicate is loop-invariant, and the split lets each pass run without an
+    // inner branch. The paired passes still write one transposed slot, so treat
+    // this as a small-channel win rather than a guaranteed vectorization.
+    if paired && q > 0 {
+        let neg = (center - q) as usize;
+        for i in 0..n {
+            for j in 0..n {
+                let z = (forward[[i, j]] - backward[[i, j]]) * weight;
+                out[[slot, i, j]] += z;
+                out[[neg, j, i]] += z.conj();
+            }
+        }
+    } else if paired && q == 0 {
+        if pair_zero {
+            for i in 0..n {
+                for j in 0..n {
+                    let z = (forward[[i, j]] - backward[[i, j]]) * weight;
+                    let adj = (forward[[j, i]] - backward[[j, i]]).conj() * weight;
+                    out[[slot, i, j]] += z + adj;
+                }
+            }
+        } else {
+            for i in 0..n {
+                for j in 0..n {
+                    let z = (forward[[i, j]] - backward[[i, j]]) * weight;
+                    let adj = (forward[[j, i]] - backward[[j, i]]).conj() * weight;
                     // The unordered first-order pair already includes its
                     // partner. Restore only generated roundoff, not the input.
-                    C::new(z.re.midpoint(adj.re), z.im.midpoint(adj.im))
-                };
+                    out[[slot, i, j]] += C::new(z.re.midpoint(adj.re), z.im.midpoint(adj.im));
+                }
             }
-            out[[slot, i, j]] += z;
-            if paired && q > 0 {
-                out[[(center - q) as usize, j, i]] += z.conj();
+        }
+    } else {
+        for i in 0..n {
+            for j in 0..n {
+                out[[slot, i, j]] += (forward[[i, j]] - backward[[i, j]]) * weight;
             }
         }
     }

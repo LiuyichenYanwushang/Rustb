@@ -332,7 +332,9 @@ fn scratch_payload_and_metadata_fit_budget_without_dead_terminal_tables() {
         assert_eq!(scratch.effective.len(), order.max(1));
         assert_eq!(scratch.nested.len(), order.saturating_sub(1));
         assert_eq!(scratch.mean.dim(), (1, d, d));
-        assert_eq!(scratch.work.dim(), (2 * order * h + 1, d, d));
+        // Orders 0 and 1 never enter the phi loop, so work stays minimal.
+        let work_blocks = if order <= 1 { 1 } else { 2 * order * h + 1 };
+        assert_eq!(scratch.work.dim(), (work_blocks, d, d));
         for (a, series) in scratch.generators.iter().enumerate() {
             assert_eq!(series.data.dim(), (2 * (a + 1) * h + 1, d, d));
         }
