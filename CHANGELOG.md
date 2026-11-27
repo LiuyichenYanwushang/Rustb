@@ -441,6 +441,15 @@
   concurrency when possible, while LAPACK buffers and returned arrays are
   additional. Public solver signatures are unchanged.
 
+### Performance
+
+- Prune recursive Floquet work to the final-order zero harmonic, omit unused
+  commutator caches and reuse generator/scratch buffers. Cache operand range
+  checks, combine unordered first-commutator pairs, and reuse adjoints only
+  for exact input parity, with a general-complex fallback. Input-cutoff
+  semantics, full generated dependencies and public APIs are unchanged; the
+  64 GiB preflight includes metadata. No new dependencies.
+
 ### Build and repository changes
 
 - Replace the sibling `cryspglib` path with a fixed public 0.2.1 Git commit.

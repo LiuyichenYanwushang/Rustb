@@ -854,11 +854,24 @@ uses no fixed order-formula table and reuses the spatial FFT for degree
 sweep APIs remain limited to orders 0–3 and unchanged. The recursive path has
 memory/index/`f64` limits rather than a fixed formula-order cap, and offers no
 convergence or speed guarantee.
-Its conservative 64 GiB working-set budget includes retained harmonic caches,
-FFT/recursion scratch and output, not all coefficient-generation temporaries
-or caller allocations. It retains the full bare position embedding, without
-micromotion dressing; when input harmonics depend on `W`, formal order is not
-automatically a literal asymptotic error estimate.
+
+At the final order, only the zero harmonic (`P_0`) is evaluated; full generated
+harmonics needed by earlier dependencies are retained. No final-order
+nested-commutator (`T`) cache is kept, and penultimate even-depth `T` blocks are
+transient. Each nonterminal right-hand side (`Phi`) becomes the next generator
+in place. Scratch is reused across points, including single-thread execution;
+operand component minima are cached for range checks, and the first commutator
+combines unordered harmonic pairs by antisymmetry. Adjoint reuse requires exact
+input parity (`H_-m = H_m†`), with no tolerance-based input projection. General
+complex input uses the full path; FFT roundoff can prevent reuse.
+
+The conservative 64 GiB working-set preflight includes retained harmonic caches,
+FFT/recursion scratch, range/table metadata and output, not all
+coefficient-generation temporaries or caller allocations. These internal
+optimizations change neither the public API nor the input-cutoff semantics and
+add no dependencies. The result retains the full bare position embedding,
+without micromotion dressing; when input harmonics depend on `W`, formal order
+is not automatically a literal asymptotic error estimate.
 
 Use `floquet_effective_sweep` to compare `(order, harmonic_max)` pairs for
 one coherent uniform drive. The callback borrows a full effective `Model`
