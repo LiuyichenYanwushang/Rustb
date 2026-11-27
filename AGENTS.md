@@ -907,8 +907,12 @@ right-hand side) is needed: do not cache final-order `T[:,N]`, and keep
 penultimate `T[r,N-1]` with even `r` transient. Convert each nonterminal `Phi_n`
 to `S_(n+1)` in place. Retain the full generated harmonic ranges of every
 required dependency; this pruning does not change the input-cutoff semantics.
-Reuse scratch across points, including single-thread execution, and cache only
-whether each operand block has a nonzero component using an early-exit scan.
+Reuse one scratch table per worker thread across points and assembly calls,
+rebuilt only when `(order, harmonic_max, nsta)` changes, and cache only whether
+each operand block has a nonzero component using an early-exit scan. Deferred cleanup: move table
+ownership to the caller with `Plan::assemble(..., &mut Scratch)` to drop the
+thread-local cache; the parallel chunk path still needs one table per worker,
+and the slice loop plus tests would have to pass it explicitly.
 Retain exact zero-block and commutation equality shortcuts as algebraic/performance
 optimizations, not arithmetic-safety checks. The first commutator combines
 unordered harmonic pairs by antisymmetry before matrix multiplication. Enable

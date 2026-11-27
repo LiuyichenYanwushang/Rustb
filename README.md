@@ -859,7 +859,8 @@ At the final order, only the zero harmonic (`P_0`) is evaluated; full generated
 harmonics needed by earlier dependencies are retained. No final-order
 nested-commutator (`T`) cache is kept, and penultimate even-depth `T` blocks are
 transient. Each nonterminal right-hand side (`Phi`) becomes the next generator
-in place. Scratch is reused across points, including single-thread execution;
+in place. One scratch table is reused per worker thread across points and
+assembly calls, rebuilt only when `(order, harmonic_max, nsta)` changes;
 operand block activity is cached with an early-exit nonzero scan, and the first
 commutator combines unordered harmonic pairs by antisymmetry. Adjoint reuse
 requires exact raw-input parity (`H_-m = H_m†`), with no tolerance-based input
