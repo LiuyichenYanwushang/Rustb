@@ -159,3 +159,7 @@ path="examples/chern_alter/main.rs"
 [[example]]
 name = "alter_twist"
 path="examples/alter_twist/main.rs"
+
+[[example]]
+name = "floquet_kagome_afm_bench"
+path="examples/floquet_kagome_afm_bench.rs"
