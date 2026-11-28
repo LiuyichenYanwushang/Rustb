@@ -48,35 +48,61 @@ impl Plan {
             .ok_or_else(invalid)?;
         let n = order as u128;
         let h128 = h as u128;
-        // S_1..S_N: sum (2kh+1).
-        let generators = h128
-            .saturating_mul(n)
-            .saturating_mul(n + 1)
-            .saturating_add(n);
+        let final_degree = n + 1;
+        // A zero-orbital model allocates nothing but must not bypass the
+        // absurd-order rejection below, so the scale is at least one state.
+        let state = nsta.max(1) as u128;
+        let matrix_bytes = state
+            .saturating_mul(state)
+            .saturating_mul(size_of::<C>() as u128);
+        // Exact block accounting walks the orders, so reject an absurd order
+        // first: the nested table alone holds at least (N-2)(N-1)/2 blocks.
+        if n.saturating_sub(1)
+            .saturating_mul(n.saturating_sub(2))
+            .saturating_div(2)
+            .saturating_mul(matrix_bytes)
+            > KSPACE_MEMORY_HARD_LIMIT
+        {
+            return Err(TbError::Other(
+                "recursive Floquet scratch exceeds the memory budget; reduce order or harmonic_max"
+                    .into(),
+            ));
+        }
+        // A degree-p intermediate can still reach the final zero harmonic
+        // through at most final_degree - p further input factors, each moving
+        // the harmonic index by at most h. Keep only that window: a generated
+        // harmonic outside it can never return to P_0.
+        let window = |degree: u128| -> u128 {
+            h128.saturating_mul(degree.min(final_degree.saturating_sub(degree)))
+        };
+        // S_n has degree n; sum its window over 1..=N.
+        let mut generators = 0u128;
+        for degree in 1..=n {
+            generators = generators.saturating_add(2 * window(degree) + 1);
+        }
         // Only n<N is cached. Even T[r,N-1] has no later consumer: its
         // contribution to Phi_(N-1) is evaluated in the reusable work buffer.
-        let k = n.saturating_sub(1);
-        let nested = (h128
-            .saturating_mul(2)
-            .saturating_mul(k)
-            .saturating_mul(k + 1)
-            .saturating_mul(k + 2)
-            / 3
-            + k.saturating_mul(k + 1) / 2)
-            .saturating_sub((k / 2).saturating_mul(2 * (k + 1) * h128 + 1));
+        let mut nested = 0u128;
+        for row in 1..n {
+            let live = if row + 1 < n { row } else { row.div_ceil(2) };
+            nested = nested.saturating_add(live.saturating_mul(2 * window(row + 1) + 1));
+        }
         let active_blocks = generators
             .saturating_add(nested)
             .saturating_add(2 * h128 + 1)
-            .saturating_add(n.max(1));
-        // Phi_n is built directly in S_(n+1). Only one terminal mean remains.
-        let work_blocks = if n <= 1 { 1 } else { 2 * n * h128 + 1 };
-        let scratch_blocks = active_blocks.saturating_add(work_blocks).saturating_add(3);
+            .saturating_add(n.max(1))
+            .saturating_add(1);
+        // Phi_n is built directly in S_(n+1), so the widest transient table is
+        // the middle order. Only one terminal mean remains.
+        let work_blocks = if n <= 1 {
+            1
+        } else {
+            2 * h128.saturating_mul(n.div_ceil(2)) + 1
+        };
+        let scratch_blocks = active_blocks.saturating_add(work_blocks).saturating_add(2);
         let activity_bytes = active_blocks.saturating_mul(size_of::<bool>() as u128);
         // Include Array headers and vector metadata conservatively as matrix blocks.
         let headers = n.saturating_mul(n + 1) / 2 + 4 * n + 8;
-        let matrix_bytes = (nsta as u128)
-            .saturating_mul(nsta as u128)
-            .saturating_mul(size_of::<C>() as u128);
         let bytes = scratch_blocks
             .saturating_mul(matrix_bytes)
             .saturating_add(activity_bytes)
@@ -266,10 +292,21 @@ impl Scratch {
     fn new(plan: &Plan, d: usize) -> Self {
         #[cfg(test)]
         SCRATCH_BUILDS.with(|count| count.set(count.get() + 1));
+        let final_degree = plan.order + 1;
+        // Match `Plan`'s pruned window: only harmonics that can still reach the
+        // final zero harmonic are stored, so the dense generated range is never
+        // allocated. Every retained contribution has an exact image here.
+        let window =
+            |degree: usize| -> usize { plan.h * degree.min(final_degree.saturating_sub(degree)) };
+        let work_radius = if plan.order <= 1 {
+            0
+        } else {
+            plan.h * plan.order.div_ceil(2)
+        };
         Self {
             input: Series::new(plan.h, d),
             generators: (1..=plan.order)
-                .map(|n| Series::new(n * plan.h, d))
+                .map(|n| Series::new(window(n), d))
                 .collect(),
             effective: (0..plan.order.max(1)).map(|_| Series::new(0, d)).collect(),
             nested: (1..plan.order)
@@ -277,21 +314,13 @@ impl Scratch {
                     (1..=n)
                         .map(|r| {
                             (n + 1 < plan.order || r % 2 == 1)
-                                .then(|| Series::new((n + 1) * plan.h, d))
+                                .then(|| Series::new(window(n + 1), d))
                         })
                         .collect()
                 })
                 .collect(),
             mean: Array3::zeros((1, d, d)),
-            work: Array3::zeros((
-                if plan.order <= 1 {
-                    1
-                } else {
-                    2 * plan.order * plan.h + 1
-                },
-                d,
-                d,
-            )),
+            work: Array3::zeros((2 * work_radius + 1, d, d)),
             products: [Array2::zeros((d, d)), Array2::zeros((d, d))],
         }
     }
@@ -335,10 +364,15 @@ impl Scratch {
         self.generators[0].data.assign(&self.input.data);
         inverse_derivative(self.generators[0].data.view_mut());
         self.generators[0].refresh();
-        let radius = plan.order * plan.h;
+        let work_radius = if plan.order <= 1 {
+            0
+        } else {
+            plan.h * plan.order.div_ceil(2)
+        };
         for n in 1..plan.order {
-            let width = (n + 1) * plan.h;
-            let range = Slice::from(radius - width..=radius + width);
+            // Degree n+1 transient: same window as the stored S_(n+1).
+            let width = plan.h * (n + 1).min(plan.order - n);
+            let range = Slice::from(work_radius - width..=work_radius + width);
             let mut work = self.work.slice_axis_mut(Axis(0), range);
             let (generators, next) = self.generators.split_at_mut(n);
             let next = &mut next[0];
@@ -515,6 +549,8 @@ fn add_commutator(
 ) {
     let ha = (left.nonzero.len() / 2) as isize;
     let hb = (right.nonzero.len() / 2) as isize;
+    let ho = (out.len_of(Axis(0)) / 2) as isize;
+    let count = right.nonzero.len() as isize;
     let mean_only = out.len_of(Axis(0)) == 1;
     for (i, &active) in left.nonzero.iter().enumerate() {
         if !active {
@@ -523,7 +559,7 @@ fn add_commutator(
         let m = i as isize - ha;
         let (start, end) = if mean_only {
             let j = hb - m;
-            if j < 0 || j >= right.nonzero.len() as isize || (paired && m < 0) {
+            if j < 0 || j >= count || (paired && m < 0) {
                 continue;
             }
             (j as usize, j as usize + 1)
@@ -533,6 +569,14 @@ fn add_commutator(
                 right.nonzero.len(),
             )
         };
+        // The target keeps a pruned window, so skip pairs whose sum leaves it
+        // instead of computing a matrix product that cannot be stored.
+        let low = (hb - ho - m).clamp(0, count) as usize;
+        let high = (hb + ho - m + 1).clamp(0, count) as usize;
+        let (start, end) = (start.max(low), end.min(high));
+        if start >= end {
+            continue;
+        }
         for j in start..end {
             let q = m + j as isize - hb;
             if !right.nonzero[j] || (paired && q == 0 && m < 0) {
@@ -562,6 +606,8 @@ fn add_first_commutator(
     products: &mut [Array2<C>; 2],
 ) {
     let h = (input.nonzero.len() / 2) as isize;
+    let ho = (out.len_of(Axis(0)) / 2) as isize;
+    let count = input.nonzero.len() as isize;
     let mean_only = out.len_of(Axis(0)) == 1;
     for i in 0..input.nonzero.len() {
         if !input.nonzero[i] {
@@ -577,6 +623,13 @@ fn add_first_commutator(
         } else {
             (i + 1, input.nonzero.len())
         };
+        // Same pruned-window clamp as `add_commutator`; q = m + l = m + j - h.
+        let low = (h - ho - m).clamp(0, count) as usize;
+        let high = (h + ho - m + 1).clamp(0, count) as usize;
+        let (start, end) = (start.max(low), end.min(high));
+        if start >= end {
+            continue;
+        }
         for j in start..end {
             if !input.nonzero[j] {
                 continue;

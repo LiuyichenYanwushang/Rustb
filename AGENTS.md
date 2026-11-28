@@ -813,9 +813,13 @@ size and separately truncate van Vleck at order 0–3 in `1/W`. Their time
 average is `H^(0)`. First order is `[H^(-n), H^(n)]/(nW)` summed over
 `1 <= n <= harmonic_max`. Second order adds
 `[H^(-m), [H^(0), H^(m)]]/(2m²W²)` and
-`[H^(-m'), [H^(m'-m), H^(m)]]/(3mm'W²)`. The nonzero outer indices satisfy
-`|m|, |m'| <= harmonic_max` (with `m' != m` in the mixed family), so
-`m'-m` can reach `±2 * harmonic_max`. The cutoff does not alter `H^(0)`.
+`[H^(-m'), [H^(m'-m), H^(m)]]/(3mm'W²)`. Every effective-model path defines
+`h = harmonic_max` as an **input** cutoff: keep `H_m` for `|m| <= h`, set the
+rest to zero, and never clip generated harmonics back to `±h`. The outer
+indices satisfy `|m|, |m'| <= h` (with `m' != m` in the mixed family) and each
+mixed term additionally needs `|m'-m| <= h`, so no term reads an input
+harmonic outside the window and the harmonic cache spans `±h` only. The cutoff
+does not alter `H^(0)`.
 
 `FloquetEffectiveOptions::with_order(3)` adds `K_3/W^3`, the full cubic
 coefficient in the zero-average van Vleck gauge with the following harmonic
@@ -838,10 +842,10 @@ K_3=\left\langle
 \right\rangle.
 ```
 
-`C` is needed through `±2h`; forming it and contracting `V` with `B`
-requires input Hamiltonian harmonics through `±3h`. The windows recover the
-untruncated cubic coefficient if the input Hamiltonian has no harmonics
-outside `±h`; otherwise converge `h` separately.
+`C` and `B` are generated tables reaching `±2h`, and every contraction that
+forms them reads only input harmonics inside `±h`. The windows therefore give
+the complete cubic coefficient of that bandlimited `H(t)`; increase `h` to
+converge the input truncation itself.
 
 The sole production convolution uses a zero-aliasing spatial FFT for all
 van Vleck terms and the linear-`q` anticommutator; there is no pairwise
@@ -852,7 +856,7 @@ blocks. The time-grid fallback is only for the link Fourier coefficients,
 not the spatial FFT.
 
 For `Model::floquet_effective_sweep`, prepare harmonics through the largest
-`order * h` among the requested `(order, h)` pairs, with `h = harmonic_max`.
+`h` among the requested `(order, h)` pairs, with `h = harmonic_max`.
 If the widest window uses the temporal DFT fallback, recompute narrow
 windows with their individual coefficient policy to avoid amplifying DFT
 roundoff. Group consecutive requests with the same FFT grid to share forward
@@ -886,10 +890,10 @@ sweep APIs retain their unchanged order-0–3 contract.
 
 Here `harmonic_max = h` is an **input Hamiltonian** cutoff: keep `H_m` for
 `|m| <= h` and set all others to zero, without clipping generated generator
-or full commutator harmonics back to `±h`. This is not the optimized path's
-outer/generator truncation; finite-`h` results can differ. The paths agree
-through order three when the actual input is bandlimited to `±h`, up to
-roundoff. Converge `h` separately from `N`; neither is a Sambe sector cutoff.
+or full commutator harmonics back to `±h`. The optimized path uses the same
+definition, so for `N <= 3` the two independent implementations agree at equal
+`(N, h)` up to roundoff. Converge `h` separately from `N`; neither is a Sambe
+sector cutoff.
 
 Normalize the input as `H/W` and solve for a zero-mean anti-Hermitian `S`.
 With `E = H_eff/W`, `theta = Ω₀t` and `ad_S(X) = [S,X]`, the formal recurrence is
@@ -982,7 +986,7 @@ quasienergy spectrum (the residual changes from `O(Ω⁻²)` to `O(Ω⁻³)`).
 | `FloquetDrive` | `omega0_ev` + `Vec<LightMode>`; builder: `new()`, `with_modes()`, `add_mode()` |
 | `FloquetTruncation` | Finite Sambe only: `new(n_max)`, `n_sector()` = `2n_max+1` (fallible); no user sampling count |
 | `IncidentBasis` | Transverse polarization basis from incident direction |
-| `FloquetEffectiveOptions` | van Vleck controls: `with_order(n)` (optimized APIs: `0..=3`; recursive method: finite orders subject to guards) and `with_harmonic_max(h)` (recursive method: input cutoff); defaults are `order = 1`, `harmonic_max = 2` (`with_target_hamR(rs)` is crate-internal, legacy path only) |
+| `FloquetEffectiveOptions` | van Vleck controls: `with_order(n)` (optimized APIs: `0..=3`; recursive method: finite orders subject to guards) and `with_harmonic_max(h)` (input cutoff for every effective-model path); defaults are `order = 1`, `harmonic_max = 2` (`with_target_hamR(rs)` is crate-internal, legacy path only) |
 | `Floquet` trait | `floquet_model` only: build a real-space Sambe `Model`; use ordinary `Model` Hamiltonian/band solvers and `fold_quasienergy` afterwards |
 | `Model::floquet_effective_model` | Inherent method returning same-size effective Model through order 3 |
 | `Model::floquet_effective_recursive_model` | Experimental coherent finite-order Bernoulli recursion returning the same `Model<SPIN, DIM, R>` type; input cutoff only, full generated harmonics |

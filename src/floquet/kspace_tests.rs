@@ -337,7 +337,7 @@ pub(super) fn assert_matches_oracle<const SPIN: bool, const DIM: usize>(
     order: usize,
     harmonic_max: isize,
 ) {
-    let cache_max = effective_cache_max(order, harmonic_max).unwrap();
+    let cache_max = effective_cache_max(order, harmonic_max);
     let cache = model.floquet_harmonic_cache(drive, -cache_max, cache_max, &BESSEL);
     for seed in [0.0, 0.17, 0.29, 0.41, 0.73, 0.91] {
         let k = Array1::from_shape_fn(DIM, |axis| (seed * (axis + 1) as f64) % 1.0);
@@ -555,16 +555,24 @@ fn cubic_multiharmonic_matches_sambe_and_retains_three_cutoff_edge() {
         assert!((15.5..16.5).contains(&cubic), "cubic ratio={cubic}");
     }
 
-    // At h=1 the ±3 bare harmonics cannot enter orders 0..2, but they
-    // contribute to K3. At h=0 the public cubic request is just H0.
+    // harmonic_max is the input cutoff, so the ±3 bare harmonics leave the
+    // input at h<3 and the third carrier cannot contribute at any order.
     let w = 10.0_f64;
-    for order in 0..=2 {
+    for order in 0..=3 {
         assert!(matrix_error(&h_at(w, 3, order, 1), &h_at(w, 2, order, 1)) < 2e-14);
     }
-    let edge = matrix_error(&h_at(w, 3, 3, 1), &h_at(w, 2, 3, 1)) * w.powi(3);
+    // Once h reaches 3 they are inside the window and the cubic term sees them.
+    // Isolate that order: the lower orders of the two drives also differ there.
+    let cubic = |carriers| h_at(w, carriers, 3, 3) - h_at(w, carriers, 2, 3);
+    let delta = cubic(3) - cubic(2);
+    let edge = delta.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt() * w.powi(3);
+    // The ±3 inputs now enter the whole cubic window instead of only the bare
+    // reads, so this pins 1.54e-1 rather than the older 1.66e-2. Like the
+    // constant above it is a regression pin, not an independent derivation; the
+    // h=1 zero above is the semantic check.
     assert!(
-        (edge - 0.016633725904877).abs() < 2e-10,
-        "3h edge coefficient norm={edge:e}"
+        (edge - 0.153625220929256).abs() < 2e-10,
+        "third-carrier cubic coefficient norm={edge:e}"
     );
     assert_eq!(h_at(w, 3, 3, 0), h_at(w, 3, 0, 0));
 }
@@ -607,7 +615,7 @@ fn onek_oracle_rejects_unsupported_orders_and_narrow_caches() {
     let drive = two_mode_drive::<1>();
     let k = array![0.17];
     let h = 1;
-    let covering = model.floquet_harmonic_cache(&drive, -3 * h, 3 * h, &BESSEL);
+    let covering = model.floquet_harmonic_cache(&drive, -h, h, &BESSEL);
     // Order 4 has no formula here. Fail instead of silently returning the
     // cubic expansion, which is the gap this oracle used to have for order 3.
     let error = model
@@ -617,10 +625,9 @@ fn onek_oracle_rejects_unsupported_orders_and_narrow_caches() {
         error.to_string().contains("orders 0 through 3"),
         "unexpected error: {error}"
     );
-    // The cubic branch reads input harmonics through +-3h, so a +-h or +-2h
-    // cache must be rejected before any out-of-range harmonic read. The +-2h
-    // case distinguishes the cubic window from the +-2h second-order window.
-    for narrow_max in [h, 2 * h] {
+    // harmonic_max is the input cutoff, so +-h covers every generated window
+    // and anything narrower must still be rejected before an out-of-range read.
+    for narrow_max in [h - 1] {
         let narrow = model.floquet_harmonic_cache(&drive, -narrow_max, narrow_max, &BESSEL);
         let error = model
             .floquet_effective_ham_onek_lattice(&k, &drive, 3, h, true, &narrow)
@@ -836,12 +843,18 @@ fn slab_fft_matches_with_one_and_four_rayon_threads() {
         .each_ref()
         .map(|pool| pool.install(|| effective(&model, &drive, 3, 1)));
     assert_same(&serial, &parallel);
+    assert_matches_oracle("quartic edge", &model, &parallel, &drive, 3, 1);
     // Every primitive row has x+y-z <= 1. This mixed-sign row has
     // x+y-z = 4, so only the quartic spatial convolution reaches it.
     let row = row_of(&parallel.hamR, &[2, 1, -1]).unwrap();
     // Literal cubic sums on only the x+y-z=1 links, with the Peierls
     // harmonics evaluated by direct Fourier sums on 128 time samples.
-    let expected = C::new(8.511_063_955_274e-6, 5.263_975_578_966e-6);
+    // Regenerated for the input-cutoff semantics: at h=1 the ±2 and ±3 input
+    // harmonics no longer enter, so the pinned value differs from the earlier
+    // wide-window one. This is a regression pin derived from the assembly; the
+    // semantic check is `assert_matches_oracle` above, which re-derives the
+    // whole cubic model from literal k-space sums instead of the FFT grid.
+    let expected = C::new(9.747_825_365_853_268e-6, 3.795_696_408_392_836_5e-6);
     let actual = parallel.ham[[row, 0, 1]];
     assert!(
         (actual - expected).norm() < 2e-12,

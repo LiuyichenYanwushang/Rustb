@@ -628,15 +628,20 @@ pub struct FloquetEffectiveOptions {
     /// support `0..=3`; [`Model::floquet_effective_recursive_model`] also accepts
     /// higher finite orders subject to its memory and arithmetic limits.
     pub order: usize,
-    /// Signed-harmonic cutoff for commutator sums. Defaults to `2`,
-    /// independently of any Sambe photon cutoff. It bounds the outer indices
-    /// `m` and `m'`; the mixed harmonic `m'-m` can reach twice the bound.
-    /// At order 3 the first and second generator windows are this cutoff
-    /// and twice it, and the input reaches three times the cutoff.
-    /// The cutoff does not affect the time average. The separate
-    /// [`Model::floquet_effective_recursive_model`] entry instead truncates the
-    /// input Hamiltonian to `|m| <= harmonic_max`, without truncating generated
-    /// harmonics; the two conventions need not agree at a finite cutoff.
+    /// **Input** harmonic cutoff. Defaults to `2`, independently of any Sambe
+    /// photon cutoff.
+    ///
+    /// Every effective-model entry point keeps `H_m` for `|m| <= harmonic_max`
+    /// and sets the rest to zero, so at a finite cutoff the result is the exact
+    /// van Vleck series of that bandlimited `H(t)`. Generated harmonics are
+    /// never clipped back: at order 3 the generator windows still reach
+    /// `harmonic_max` for `A` and twice it for the generated `B`/`C` tables.
+    /// The mixed difference `m'-m` is bounded by the same cutoff.
+    ///
+    /// The cutoff does not affect the time average. The optimized order-0–3 and
+    /// recursive paths share this definition, so at equal `(order,
+    /// harmonic_max)` and `order <= 3` they agree up to round-off. Converge
+    /// `harmonic_max` for the input truncation itself.
     pub harmonic_max: isize,
     /// Optional target real-space hopping vectors for the legacy path's
     /// inverse Fourier transform.  Rejected by the real-space path.
@@ -1522,7 +1527,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             &static_drive
         };
         let cache_max = if has_time_dependence {
-            effective_cache_max(options.order, harmonic_max)?
+            effective_cache_max(options.order, harmonic_max)
         } else {
             0
         };
@@ -1611,12 +1616,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// ```
     ///
     /// `options.order = 0` returns the time average. Let `h = harmonic_max`
-    /// (default 2). At order 2 the outer indices are bounded by `h`, while
-    /// `m'-m` can reach `2h`. Order 3 adds the cubic van Vleck expression with
-    /// generator windows `±h` and `±2h` and input harmonics through `±3h`.
-    /// This retains the full cubic coefficient if the input Hamiltonian has no
-    /// harmonics above `h`; otherwise converge the harmonic cutoff separately.
-    /// The spatial support can reach fourfold sums.
+    /// (default 2), an **input** cutoff: `H_m` is kept for `|m| <= h` and zero
+    /// otherwise. At order 2 the outer indices and the mixed difference `m'-m`
+    /// are all bounded by `h`. Order 3 adds the cubic van Vleck expression with
+    /// generator windows `±h` for `A` and `±2h` for the generated `B`/`C`
+    /// tables; those are generated, not read, so the result is the complete
+    /// cubic coefficient of the bandlimited input. Converge `h` for the input
+    /// truncation itself. The spatial support can reach fourfold sums.
     /// The origin-first output support is determined automatically. The input
     /// Atom/orbital labels, every state centre (including unequal spin partners),
     /// and the bare position matrix are retained; position blocks on generated
@@ -1656,12 +1662,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Experimental finite-order van Vleck model using Bernoulli recursion.
     ///
     /// Unlike [`Self::floquet_effective_model`], this accepts finite orders above
-    /// three and interprets `harmonic_max = h` as an **input** harmonic cutoff:
-    /// the exact driven coefficients with `|m| <= h` are retained and all others
-    /// are zero. Intermediate generator harmonics are kept in full, not clipped
-    /// back to `h`. Thus finite-cutoff results can differ from the optimized
-    /// 0–3 path, which also reads input harmonics outside `h`. Converge `h`
-    /// independently of `order`; neither is a Sambe sector cutoff.
+    /// three. `harmonic_max = h` is the same **input** harmonic cutoff as in the
+    /// optimized path: the driven coefficients with `|m| <= h` are retained and
+    /// all others are zero, while harmonics generated inside the recurrence are
+    /// kept in full, never clipped back to `h`. For `order <= 3` the two
+    /// independent implementations therefore agree at the same `(order, h)` up
+    /// to round-off. Converge `h` independently of `order`; neither is a Sambe
+    /// sector cutoff.
     ///
     /// The zero-average anti-Hermitian generator is solved order by order with
     /// normalized Bernoulli coefficients. Reused commutator tables avoid an
@@ -1770,12 +1777,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         // amplified by inverse powers of W even in an allowed harmonic.
         let mut remaining = requests;
         while let Some(&(order, h)) = remaining.first() {
-            let window = effective_cache_max(order, h)?;
+            let window = effective_cache_max(order, h);
             let len = remaining
                 .iter()
-                .take_while(|&&(order, h)| {
-                    effective_cache_max(order, h).is_ok_and(|span| span == window)
-                })
+                .take_while(|&&(order, h)| effective_cache_max(order, h) == window)
                 .count();
             if cache.harmonic_max != window {
                 drop(cache);
@@ -1802,7 +1807,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let cache_max = requests.iter().try_fold(0, |largest, &(order, h)| {
             validate_effective_window(order, h)?;
             let span = if has_ac {
-                effective_cache_max(order, h)?
+                effective_cache_max(order, h)
             } else {
                 0
             };
@@ -1835,7 +1840,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         }
         let has_ac = drive_has_ac_components(drive);
         let cache_max = if has_ac {
-            effective_cache_max(order, h)?
+            effective_cache_max(order, h)
         } else {
             0
         };
@@ -1909,9 +1914,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// `harmonic_max` must be non-negative, and `harmonic_cache` must cover
     /// `±cache_max`, where `cache_max` is
     /// `effective_cache_max(order, harmonic_max)` for a time-dependent drive
-    /// and `0` otherwise; order 3 reads input harmonics through
-    /// `±3 * harmonic_max`. Both conditions are rejected with
-    /// [`TbError::Other`] instead of an out-of-range read.
+    /// and `0` otherwise, so the span is the input cutoff `harmonic_max`. Both
+    /// conditions are rejected with [`TbError::Other`] instead of an
+    /// out-of-range read.
     #[cfg(test)]
     fn floquet_effective_ham_onek_lattice<S: Data<Elem = f64>>(
         &self,
@@ -1929,7 +1934,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         }
         check_effective_harmonic_max(harmonic_max)?;
         let cache_max = if has_time_dependence {
-            effective_cache_max(order, harmonic_max)?
+            effective_cache_max(order, harmonic_max)
         } else {
             0
         };
@@ -1974,7 +1979,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             }
             for &m in &signed_harmonics {
                 for &m_prime in &signed_harmonics {
-                    if m_prime == m {
+                    // H_(m'-m) is outside the input cutoff: the term is zero.
+                    if m_prime == m || (m_prime - m).abs() > harmonic_max {
                         continue;
                     }
                     let inner = matrix_commutator(harmonic(m_prime - m), harmonic(m));
@@ -2005,7 +2011,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             let mut c = vec![zero.clone(); (4 * h + 1) as usize];
             for q in -2 * h..=2 * h {
                 let mut sum = zero.clone();
-                for m in (-h..=h).filter(|m| *m != 0 && *m != q) {
+                for m in (-h..=h).filter(|m| *m != 0 && *m != q && (q - m).abs() <= h) {
                     let inner = matrix_commutator(harmonic(q - m), harmonic(m));
                     accumulate_scaled_matrix(&mut sum, &inner, 1.0 / m as f64)?;
                 }
@@ -2030,7 +2036,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             for q in (-h..=h).filter(|q| *q != 0) {
                 let mut sum = matrix_commutator(harmonic(0), &b[slot(q)]);
                 sum.mapv_inplace(|value| value * 0.5);
-                for m in (-2 * h..=2 * h).filter(|m| *m != 0 && *m != q) {
+                for m in (-2 * h..=2 * h).filter(|m| *m != 0 && *m != q && (q - m).abs() <= h) {
                     let inner = matrix_commutator(harmonic(q - m), &b[slot(m)]);
                     accumulate_scaled_matrix(&mut sum, &inner, 1.0 / 3.0)?;
                 }
@@ -2371,17 +2377,12 @@ fn check_effective_harmonic_max(harmonic_max: isize) -> Result<()> {
     Ok(())
 }
 
-fn effective_cache_max(order: usize, harmonic_max: isize) -> Result<isize> {
-    match order {
-        0 => Ok(0),
-        1 => Ok(harmonic_max),
-        2 | 3 => harmonic_max.checked_mul(order as isize).ok_or_else(|| {
-            TbError::Other(format!(
-                "FloquetEffectiveOptions.harmonic_max is too large for the order-{order} harmonic range"
-            ))
-        }),
-        _ => unreachable!("the effective order must be validated first"),
-    }
+/// Harmonic cache span the optimized and recursive paths read.
+///
+/// `harmonic_max` is the input cutoff for both, and the recursion has no fixed
+/// formula-order cap, so the span never depends on the order above zero.
+fn effective_cache_max(order: usize, harmonic_max: isize) -> isize {
+    if order == 0 { 0 } else { harmonic_max }
 }
 
 fn validate_effective_cache_layout(cache_max: isize, n_r: usize, nsta: usize) -> Result<usize> {

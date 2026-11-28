@@ -131,8 +131,9 @@ fn van_vleck(harmonics: &[Array2<C>], w: f64) -> ([Array2<C>; 3], f64) {
         );
         for l in -CUTOFF..=CUTOFF {
             if l != 0 && l != m {
-                // Only the two outer indices are cut off. Track the terms
-                // with larger inner indices so the fixture must exercise them.
+                // `harmonic_max` is an input cutoff, so terms whose inner
+                // index falls outside it must not enter the model. Track them
+                // separately to prove the fixture makes them measurable.
                 let target = if (l - m).abs() > CUTOFF {
                     &mut high_mixed
                 } else {
@@ -146,7 +147,9 @@ fn van_vleck(harmonics: &[Array2<C>], w: f64) -> ([Array2<C>; 3], f64) {
         }
     }
     let high_mixed_size = high_mixed.iter().map(|z| z.norm()).fold(0.0, f64::max);
-    ([h(0).clone(), first, second + high_mixed], high_mixed_size)
+    // harmonic_max is an input cutoff, so the model excludes the terms tracked
+    // in `high_mixed`; the fixture must still make them measurable.
+    ([h(0).clone(), first, second], high_mixed_size)
 }
 
 #[track_caller]
@@ -294,7 +297,7 @@ fn unequal_spin_centres_position_sambe_and_effective_match_strong_field_quadratu
         );
         assert!(
             high_mixed > 1e-5,
-            "fixture must exercise |m′−m| beyond the outer cutoff"
+            "fixture must make |m′−m| beyond the input cutoff measurable"
         );
         for (out, want) in effective.iter().zip(&reference) {
             assert_matrix(&out.gen_ham(&k, Gauge::Lattice), want);
@@ -346,7 +349,7 @@ fn unequal_spin_centres_match_all_orders_peierls_in_sambe_and_effective_models()
     );
     assert!(
         high_mixed > 1e-8,
-        "pure centre fixture must exercise mixed terms beyond the outer cutoff"
+        "pure centre fixture must make mixed terms beyond the input cutoff measurable"
     );
     for (order, want) in reference.iter().enumerate() {
         let options = FloquetEffectiveOptions::new()

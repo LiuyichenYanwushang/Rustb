@@ -833,22 +833,23 @@ DFT fallback, with no expansion in field amplitude.
 
 Sambe retains only photon sectors `-N..=N`, using harmonics through
 `±2N` for their differences. Separately, the optimized same-size effective models
-support van Vleck orders 0–3 in `1/W` (default 1). With
-`h = harmonic_max`, order 2 still reads harmonic differences through `±2h`.
-`FloquetEffectiveOptions::with_order(3)` adds the full cubic coefficient
-in the zero-average van Vleck gauge, with generator harmonics `|m| <= h`
-for `A` and `|m| <= 2h` for `B`, and input Hamiltonian harmonics through
-`±3h`. The cutoff does not change the time average. The zero-aliasing
-spatial FFT handles degree-four products at order 3, so the output
-hopping support can reach fourfold sums of input translations.
+support van Vleck orders 0–3 in `1/W` (default 1). `h = harmonic_max` is an
+input cutoff: `H_m` is kept for `|m| <= h` and zero otherwise, and generated
+harmonics are never clipped back to `±h`. Order 2's mixed difference stays
+inside the window, so its harmonic cache spans `±h` only.
+`FloquetEffectiveOptions::with_order(3)` adds the full cubic coefficient of
+that bandlimited `H(t)` in the zero-average van Vleck gauge, with generated
+generator harmonics `|m| <= h` for `A` and `|m| <= 2h` for `B`. The cutoff does
+not change the time average. The zero-aliasing spatial FFT handles degree-four
+products at order 3, so the output hopping support can reach fourfold sums of
+input translations.
 
 The separate experimental `Model::floquet_effective_recursive_model` returns
 an ordinary same-size `Model<SPIN, DIM, R>` for finite requested orders beyond
-three. It reuses `FloquetEffectiveOptions`, but `harmonic_max = h` truncates
-**input** Hamiltonian harmonics to `±h`; harmonics generated in the generator
-and full commutators are not clipped. At finite `h` this is not generally the
-optimized outer/generator cutoff, although the two agree through order three
-when the actual input Hamiltonian is bandlimited to `±h`. Bernoulli recursion
+three. It reuses `FloquetEffectiveOptions` and the same `harmonic_max = h`
+**input** cutoff (`H_m` kept for `|m| <= h`, generated harmonics unclipped), so
+for orders up to three the two independent implementations agree at equal
+`(order, h)` up to roundoff. Bernoulli recursion
 uses no fixed order-formula table and reuses the spatial FFT for degree
 `order + 1` when `h > 0`. The optimized model, linear-`q`, mode-resolved, and
 sweep APIs remain limited to orders 0–3 and unchanged. The recursive path has
@@ -884,7 +885,7 @@ one coherent uniform drive. The callback borrows a full effective `Model`
 for each pair in input order. Pairs can be unsorted or repeated; an empty
 sweep does nothing, and a callback error stops the sweep and is returned.
 The sweep normally prepares harmonics once through the largest
-`order * harmonic_max`. Consecutive requests on the same FFT grid share forward
+`harmonic_max`. Consecutive requests on the same FFT grid share forward
 transforms without changing their cutoffs. If temporal DFT is needed, distinct
 windows keep their own sampling to preserve numerical accuracy.
 
