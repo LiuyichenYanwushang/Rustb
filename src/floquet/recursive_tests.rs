@@ -352,7 +352,7 @@ fn recursive_static_cancelled_zero_cutoff_and_scalar_limits() {
 }
 
 #[test]
-fn recursive_defaults_and_input_cutoff_are_distinct_from_optimized_generator_windows() {
+fn recursive_and_optimized_paths_share_the_input_cutoff() {
     let model = fixture::<NoRMatrix>();
     let drive = drive();
     let implicit = model
@@ -363,45 +363,39 @@ fn recursive_defaults_and_input_cutoff_are_distinct_from_optimized_generator_win
         .unwrap();
     assert_eq!(implicit.hamR, explicit.hamR);
     assert_eq!(implicit.ham, explicit.ham);
-    for order in [0, 1] {
-        let old = model
-            .floquet_effective_model(&drive, Some(&options(order, 2)))
-            .unwrap();
-        let new = model
-            .floquet_effective_recursive_model(&drive, Some(&options(order, 2)))
-            .unwrap();
-        assert!(
-            distance(
-                &old.gen_ham(&array![0.173, -0.291], Gauge::Lattice),
-                &new.gen_ham(&array![0.173, -0.291], Gauge::Lattice)
-            ) < 3e-12
-        );
-    }
-    for order in [2, 3] {
-        let difference = |h| {
-            let old = model
+    // Both entry points define harmonic_max as an input cutoff, so the two
+    // independent implementations must agree at every order and cutoff instead
+    // of only after h converges.
+    for order in 0..=3 {
+        for h in [1_isize, 2, 3] {
+            let optimized = model
                 .floquet_effective_model(&drive, Some(&options(order, h)))
                 .unwrap();
-            let new = model
+            let recursive = model
                 .floquet_effective_recursive_model(&drive, Some(&options(order, h)))
                 .unwrap();
-            distance(
-                &old.gen_ham(&array![0.173, -0.291], Gauge::Lattice),
-                &new.gen_ham(&array![0.173, -0.291], Gauge::Lattice),
-            )
-        };
-        // The old path reads H_m outside ±h, while the recursive path sets
-        // those inputs to zero. Agreement is expected only after convergence.
-        let narrow = difference(1);
-        let wide = difference(8);
-        assert!(
-            narrow > 1e-7,
-            "order {order}: fixture must distinguish cutoffs ({narrow})"
-        );
-        assert!(
-            wide < narrow * 1e-3 && wide < 2e-8,
-            "order {order}: {narrow} -> {wide}"
-        );
+            assert_eq!(optimized.hamR, recursive.hamR, "order {order} h {h}");
+            // Per-block scale: a global maximum would hide a relative error on
+            // a small block of a model whose largest block is orders larger.
+            for index in 0..optimized.ham.len_of(Axis(0)) {
+                let a = optimized.ham.index_axis(Axis(0), index);
+                let b = recursive.ham.index_axis(Axis(0), index);
+                let scale = a
+                    .iter()
+                    .chain(b.iter())
+                    .map(|z| z.norm())
+                    .fold(0.0_f64, f64::max);
+                let worst = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (*x - *y).norm())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    worst <= 3e-12 * scale.max(f64::MIN_POSITIVE),
+                    "order {order} h {h} block {index}: {worst:e} (scale {scale:e})"
+                );
+            }
+        }
     }
     assert!(
         model

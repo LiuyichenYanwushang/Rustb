@@ -5,7 +5,9 @@ use crate::ndarray_lapack::eigvalsh_v;
 use ndarray::{Array4, ArrayView2, array};
 use ndarray_linalg::UPLO;
 
-fn fixture() -> Array3<C> {
+/// Dense noncommuting blocks for one input cutoff: `H_0` is Hermitian and
+/// `H_-m = H_m^dagger`, so the parity gate and the adjoint reuse are exercised.
+fn fixture_at(h: usize) -> Array3<C> {
     let c = C::new;
     // Three noncommuting complex matrices, with both positive harmonics dense.
     // Negative harmonics are adjoints, not complex conjugates alone.
@@ -26,16 +28,20 @@ fn fixture() -> Array3<C> {
             [c(0.05, 0.13), c(-0.09, -0.10), c(-0.02, 0.03)]
         ],
     ];
-    let mut harmonics = Array3::zeros((5, 3, 3));
-    for (m, block) in positive.iter().enumerate() {
-        harmonics.index_axis_mut(Axis(0), 2 + m).assign(block);
-        if m != 0 {
-            harmonics
-                .index_axis_mut(Axis(0), 2 - m)
-                .assign(&block.t().mapv(|z| z.conj()));
-        }
+    let mut harmonics = Array3::zeros((2 * h + 1, 3, 3));
+    harmonics.index_axis_mut(Axis(0), h).assign(&positive[0]);
+    for m in 1..=h {
+        let block = &positive[m % positive.len()];
+        harmonics.index_axis_mut(Axis(0), h + m).assign(block);
+        harmonics
+            .index_axis_mut(Axis(0), h - m)
+            .assign(&block.t().mapv(|z| z.conj()));
     }
     harmonics
+}
+
+fn fixture() -> Array3<C> {
+    fixture_at(2)
 }
 
 fn matrix_error(actual: ArrayView2<'_, C>, expected: ArrayView2<'_, C>) -> f64 {
@@ -178,7 +184,7 @@ fn formal_effective(harmonics: &Array3<C>, order: usize) -> Vec<Array2<C>> {
 
 fn check_coefficients_through_six(harmonics: &Array3<C>) -> Vec<Array2<C>> {
     let expected = formal_effective(harmonics, 6);
-    let plan = Plan::new(6, 2, 3).unwrap();
+    let plan = Plan::new(6, (harmonics.dim().0 / 2) as isize, 3).unwrap();
     let mut scratch = Scratch::new(&plan, 3);
     let mut out = Array2::zeros((3, 3));
     let omega: f64 = 3.25;
@@ -202,7 +208,7 @@ fn check_coefficients_through_six(harmonics: &Array3<C>) -> Vec<Array2<C>> {
         assert!(error < 2e-12, "order {n}: full coefficient error {error:e}");
     }
     for order in 1..=6 {
-        let terminal_plan = Plan::new(order, 2, 3).unwrap();
+        let terminal_plan = Plan::new(order, (harmonics.dim().0 / 2) as isize, 3).unwrap();
         let mut terminal = Scratch::new(&terminal_plan, 3);
         terminal
             .solve(&terminal_plan, harmonics.view(), omega, &mut out.view_mut())
@@ -255,6 +261,17 @@ fn hermitian_coefficients_through_six_match_formal_exponentials() {
 }
 
 #[test]
+fn coefficients_through_six_match_formal_exponentials_at_several_cutoffs() {
+    // The terminal mean-only window is exactly tight, so the pruned tables must
+    // also reproduce the formal series at cutoffs other than the 5-slot fixture.
+    for h in [1_usize, 2, 3] {
+        let harmonics = fixture_at(h);
+        assert!(exact_hermitian_series(harmonics.view()), "h = {h}");
+        check_coefficients_through_six(&harmonics);
+    }
+}
+
+#[test]
 fn nonhermitian_coefficients_through_six_match_formal_exponentials() {
     // Break the negative-harmonic adjoint relation and the static block
     // separately, then together. All must use the unprojected generic path.
@@ -277,22 +294,14 @@ fn finite_input_orders_one_to_three_match_specialized_kernel() {
     let harmonics = fixture();
     let h = 2;
     for order in 1..=3 {
-        // The specialized solver expects the larger generator window. Its
-        // extra input blocks must be zero for the two cutoff meanings to agree.
-        let radius = order * h;
-        let mut padded = Array4::zeros((2 * radius + 1, 1, 3, 3));
-        for slot in 0..=2 * h {
-            padded
-                .index_axis_mut(Axis(0), slot + radius - h)
-                .index_axis_mut(Axis(0), 0)
-                .assign(&harmonics.index_axis(Axis(0), slot));
-        }
+        // The optimized assembly needs exactly the +-h input slice, which is
+        // what the recurrence reads as well.
         for omega in [3.25, -5.0] {
             let actual = correction(&harmonics, order, omega);
             for reuse_adjoint in [false, true] {
                 let mut expected = Array3::zeros((1, 3, 3));
                 super::super::vanvleck::assemble_pointwise(
-                    padded.view(),
+                    harmonics.view().insert_axis(Axis(1)),
                     h as isize,
                     order,
                     true,

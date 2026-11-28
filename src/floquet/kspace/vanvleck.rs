@@ -15,21 +15,24 @@ increase omega0_ev or lower the requested order";
 
 /// Assemble the effective Hamiltonian at every k point of one slice.
 ///
-/// Layout: harmonics is (2 * cache_max + 1, points, nsta, nsta) with slot n + cache_max;
-/// out is (points, nsta, nsta) and receives
+/// Layout: harmonics is (2 * cache_max + 1, points, nsta, nsta) with slot
+/// n + cache_max; out is (points, nsta, nsta) and receives
 ///
 ///   H_eff - H_0 = sum_{n=1..h} [H_-n, H_n] / (n W)                       (order >= 1)
 ///         + sum_{m != 0, |m| <= h}
 ///             [H_-m, [H_0, H_m]] / (2 m^2 W^2)                      (order >= 2)
 ///         + sum_{m, m' with m' != 0, m' != m, m' != 2m,
-///                         |m|, |m'| <= h}
+///                         |m|, |m'| <= h, |m'-m| <= h}
 ///             [H_-m', [H_(m'-m), H_m]] / (3 m m' W^2)               (order >= 2)
 ///
-/// The correction sums are skipped when order is 0 or the drive has no time
-/// dependence. The difference m'-m can reach 2h; m' == 2m makes the inner
-/// commutator vanish and is skipped. Order 3 additionally evaluates the
-/// zero-average generator expression in `ThirdOrderScratch` with bare
-/// harmonics through 3h.
+/// `harmonic_max = h` is an input cutoff, so H_n is exactly zero outside
+/// |n| <= h and `cache_max` may exceed it. Each family above is then the
+/// complete van Vleck coefficient of that bandlimited H(t): the only skipped
+/// terms read an input harmonic outside the window. Likewise m' == 2m makes
+/// the inner commutator vanish. Generated harmonics are never truncated, so
+/// the cubic coefficient's C and B tables still reach 2h although their input
+/// stops at h. The correction sums are skipped entirely when order is 0 or the
+/// drive has no time dependence.
 ///
 /// With reuse_adjoint = true the two order-two families are evaluated on one
 /// representative of each conjugate pair and their adjoints are added, which
@@ -83,7 +86,7 @@ pub(super) fn assemble_pointwise(
         )));
     }
     let effective_order = if has_corrections { order } else { 0 };
-    let slots_needed = required_slots(harmonic_max, effective_order)?;
+    let slots_needed = required_slots(harmonic_max)?;
     if harmonic_shape[0] < slots_needed || harmonic_shape[0] % 2 != 1 {
         return Err(TbError::Other(format!(
             "k-space harmonic slice has {} slots but {slots_needed} are required for \
@@ -153,6 +156,11 @@ harmonic_max = {harmonic_max} and order {effective_order}",
 }
 
 /// Assemble corrections for a sweep of (order, h) keys in caller order.
+///
+/// The order-two families use the same fold and adjoint reuse as
+/// [`assemble_pointwise`] with `reuse_adjoint = true`, so the input must satisfy
+/// `H_0 = H_0^dagger` and `H_-n = H_n^dagger`; production Peierls blocks always
+/// do, and the test oracle keeps a separate unpaired path.
 /// The harmonics have the centered layout of [`assemble_pointwise`], and the
 /// output layout is (request, point, nsta, nsta). In particular, order zero
 /// writes zero, not H_0. Repeated keys copy the first correction for that
@@ -183,7 +191,7 @@ pub(super) fn assemble_sweep_pointwise(
             out.index_axis_mut(Axis(0), index).fill(C::new(0.0, 0.0));
             continue;
         }
-        slots_needed = slots_needed.max(required_slots(h, order)?);
+        slots_needed = slots_needed.max(required_slots(h)?);
         max_order = max_order.max(order);
         if order == 3 {
             third_cutoff = Some(third_cutoff.map_or(h, |old: isize| old.max(h)));
@@ -273,7 +281,15 @@ pub(super) fn assemble_sweep_pointwise(
             let mut target = targets.index_axis_mut(Axis(0), index);
             target.assign(&scratch.total);
             if order >= 2 {
-                for shell in second_h + 1..=h {
+                // A prefix of the shell sum is not reusable across cutoffs:
+                // a term reads its own H_(m'-m), which only enters the input
+                // window once h reaches it. Recompute the complete sum when h
+                // grows, and reuse it while h repeats.
+                let restart = h > second_h;
+                if restart {
+                    second.fill(zero);
+                }
+                for shell in if restart { 1 } else { h + 1 }..=h {
                     commutator_into(harmonic(0), harmonic(shell), &mut scratch.inner, false);
                     commutator_into(
                         harmonic(-shell),
@@ -291,19 +307,17 @@ pub(super) fn assemble_sweep_pointwise(
                     )?;
                     for (m, m_prime) in mixed_shell_pairs(shell) {
                         let difference = m_prime - m;
-                        // Fold swapped inners only when both enter this
-                        // increment. Do not reweight an earlier prefix.
-                        let swapped_shell = difference.abs().max(m_prime.abs());
-                        let paired = second_h < swapped_shell && swapped_shell <= h;
-                        if paired && m > difference.abs() {
+                        // H_(m'-m) is outside the input cutoff, so this ordered
+                        // term is exactly zero. Both fold partners share this
+                        // index, so neither is emitted.
+                        if difference.abs() > h || m > difference.abs() {
                             continue;
                         }
-                        let weight = if paired {
-                            (difference - m) as f64
-                                / (3.0 * m_prime as f64 * m as f64 * difference as f64)
-                        } else {
-                            1.0 / (3.0 * m as f64 * m_prime as f64)
-                        };
+                        // The complete sum is present, so the same two-term
+                        // fold that `assemble_point_into` applies to the m>0
+                        // representative is valid here too.
+                        let weight = (difference - m) as f64
+                            / (3.0 * m_prime as f64 * m as f64 * difference as f64);
                         commutator_into(
                             harmonic(difference),
                             harmonic(m),
@@ -436,7 +450,9 @@ impl ThirdOrderScratch {
         let one = C::new(1.0, 0.0);
         let mut largest = 0.0_f64;
         let mut smallest = f64::INFINITY;
-        for m in -3 * h..=3 * h {
+        // Only the input window is scanned: generated C and B harmonics are
+        // scratch, and the input is exactly zero outside |m| <= h.
+        for m in -h..=h {
             for z in &harmonic(m) {
                 for value in [z.re.abs(), z.im.abs()] {
                     if !value.is_finite() {
@@ -530,13 +546,13 @@ impl ThirdOrderScratch {
                 .for_each(|out, a, b| *out += (*a - *b) * weight);
         };
 
-        // A_m = H_m/m for 0 < |m| <= h. Compute C = [V,A] through 2h
-        // (requiring V through 3h), then B_m = [H0+V/2,A]_m/m there.
-        // Apply A's harmonic denominators outside each commutator.
+        // A_m = H_m/m for 0 < |m| <= h. Compute C = [V,A] through 2h over the
+        // input window, then B_m = [H0+V/2,A]_m/m there. Apply A's harmonic
+        // denominators outside each commutator.
         for q in -2 * h..=2 * h {
             let mut va = self.va.index_axis_mut(Axis(0), slot(q));
             va.fill(zero);
-            for m in a_orders().filter(|&m| q != m) {
+            for m in a_orders().filter(|&m| q != m && (q - m).abs() <= h) {
                 add_commutator(bare(q - m), bare(m), va.view_mut(), 1.0 / m as f64);
             }
             if q != 0 {
@@ -561,7 +577,7 @@ impl ThirdOrderScratch {
         for q in a_orders() {
             self.inner.fill(zero);
             add_commutator(bare(0), b(q), self.inner.view_mut(), 0.5);
-            for m in b_orders().filter(|&m| q != m) {
+            for m in b_orders().filter(|&m| q != m && (q - m).abs() <= h) {
                 add_commutator(bare(q - m), b(m), self.inner.view_mut(), 1.0 / 3.0);
             }
             for m in a_orders() {
@@ -641,9 +657,12 @@ fn restore_binary_scale(mantissa: f64, exponent: i32) -> f64 {
 }
 
 /// Number of harmonic slots the requested effective order reads.
-fn required_slots(harmonic_max: isize, effective_order: usize) -> Result<usize> {
+///
+/// This is the input cutoff, not the generated range: the cubic coefficient's
+/// C and B tables are scratch built from input blocks inside the window.
+fn required_slots(harmonic_max: isize) -> Result<usize> {
     let span = harmonic_max
-        .checked_mul(2 * effective_order as isize)
+        .checked_mul(2)
         .and_then(|span| span.checked_add(1));
     let span = span.ok_or_else(|| {
         TbError::Other(format!(
@@ -658,8 +677,17 @@ fn required_slots(harmonic_max: isize, effective_order: usize) -> Result<usize> 
 }
 
 /// Harmonic slot of order n: the slice stores n + harmonic_max.
+///
+/// Every caller must already have restricted `n` to the slice's span. The
+/// index is unchecked for speed, and with the input cutoff the span is now only
+/// `±harmonic_max`, so an out-of-window read would silently land on a different
+/// harmonic instead of panicking. Debug builds fail loudly instead.
 #[inline]
 fn harmonic_slot(n: isize, harmonic_max: isize) -> usize {
+    debug_assert!(
+        n.abs() <= harmonic_max,
+        "harmonic slot {n} is outside the +-{harmonic_max} slice span"
+    );
     (n + harmonic_max) as usize
 }
 
@@ -841,7 +869,12 @@ fn assemble_point_into(
         // partner, so canonicalize by the magnitudes of both inner indices.
         for (m, m_prime) in mixed_family_pairs(harmonic_max, reuse_adjoint) {
             let difference = m_prime - m;
-            let paired = reuse_adjoint && difference.abs() <= harmonic_max;
+            // H_(m'-m) is outside the input cutoff, so this ordered term is
+            // exactly zero and has no fold partner either.
+            if difference.abs() > harmonic_max {
+                continue;
+            }
+            let paired = reuse_adjoint;
             if paired && m > difference.abs() {
                 continue;
             }
@@ -1090,7 +1123,12 @@ mod tests {
                     continue;
                 }
                 for m_prime in -harmonic_max..=harmonic_max {
-                    if m_prime == 0 || m_prime == m || m_prime == 2 * m {
+                    // The input cutoff makes H_(m'-m) exactly zero there.
+                    if m_prime == 0
+                        || m_prime == m
+                        || m_prime == 2 * m
+                        || (m_prime - m).abs() > harmonic_max
+                    {
                         continue;
                     }
                     let term = expanded_double_commutator(
@@ -1273,17 +1311,21 @@ mod tests {
 
     #[test]
     fn cubic_reads_third_harmonic_at_extreme_energy_scales() {
-        // With H_{±1}=X, H_{±3}=±iZ, K3=2Y and both lower orders vanish.
+        // With H_{±1}=X, H_{±3}=±iZ, the complete cubic coefficient is
+        // K3=(8/3)Y: H_{±3} must lie inside the input window, so the cutoff is
+        // 3 and the sum is no longer the truncated 2Y of the older window.
         // The first case needs split frequency scaling even with normal K3;
         // the next two require normalized operands, and the last pins support
         // for subnormal W without ever forming its reciprocal in the cubic.
+        // The subnormal case uses a=W=3*2^-1074 so that (8/3)*a^4/W^3 is the
+        // exactly representable 8*2^-1074.
         for (amplitude, omega, correction) in [
-            (1e60, 1e120, 2e-120),
-            (1e90, 1e90, 2e90),
-            (1e-90, 1e-90, 2e-90),
-            (f64::from_bits(1), f64::from_bits(1), f64::from_bits(2)),
+            (1e60, 1e120, (8.0 / 3.0) * 1e-120),
+            (1e90, 1e90, (8.0 / 3.0) * 1e90),
+            (1e-90, 1e-90, (8.0 / 3.0) * 1e-90),
+            (f64::from_bits(3), f64::from_bits(3), f64::from_bits(8)),
         ] {
-            let out = assemble(&third_harmonic_toy(amplitude), 1, 3, true, omega);
+            let out = assemble(&third_harmonic_toy(amplitude), 3, 3, true, omega);
             assert_eq!(out[[0, 0, 0]], C::new(0.0, 0.0));
             assert!((out[[0, 0, 1]] / correction - C::new(0.0, -1.0)).norm() < 1e-14);
             assert!((out[[0, 1, 0]] / correction - C::new(0.0, 1.0)).norm() < 1e-14);
@@ -1296,7 +1338,7 @@ mod tests {
         let mut harmonics = third_harmonic_toy(1e90);
         harmonics[[0, 0, 0, 0]].re = 1e-250;
         let mut out = Array3::zeros((1, 2, 2));
-        let error = assemble_pointwise(harmonics.view(), 1, 3, true, true, 1e90, out.view_mut())
+        let error = assemble_pointwise(harmonics.view(), 3, 3, true, true, 1e90, out.view_mut())
             .unwrap_err();
         assert!(error.to_string().contains("representable product range"));
     }
@@ -1310,7 +1352,7 @@ mod tests {
         // The scalar H0 does not change K3. Its largest entry must not mask
         // underflow of a raw quartic that would give a 2e-120 correction.
         for omega in [1e-80, 1e-39, 0.5] {
-            let err = assemble_pointwise(harmonics.view(), 1, 3, true, true, omega, out.view_mut())
+            let err = assemble_pointwise(harmonics.view(), 3, 3, true, true, omega, out.view_mut())
                 .unwrap_err();
             assert!(err.to_string().contains("representable product range"));
         }
@@ -1559,7 +1601,7 @@ must return H_0 exactly"
         );
         assert!(
             assemble_pointwise(
-                harmonics.view(),
+                truncated.view(),
                 harmonic_max,
                 3,
                 true,

@@ -4134,8 +4134,8 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
             .is_err()
     );
 
-    // An order-2 symmetric cache needs 4*harmonic_max+1 harmonics.  Reject an
-    // unrepresentable inclusive range before ndarray arithmetic/allocation.
+    // The cache spans the input cutoff only, so an absurd harmonic_max is
+    // rejected by the layout preflight before any ndarray allocation.
     let range_error = model
         .floquet_effective_model(
             &drive,
@@ -4147,9 +4147,7 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
         )
         .unwrap_err();
     assert!(
-        range_error
-            .to_string()
-            .contains("too large to index safely"),
+        range_error.to_string().contains("addressable memory"),
         "unexpected error: {range_error}"
     );
 
@@ -6268,7 +6266,7 @@ mod order_two {
     }
 
     #[test]
-    fn mixed_family_reaches_twice_the_outer_cutoff() {
+    fn mixed_family_respects_the_input_cutoff() {
         let model = fixture();
         let drive = drive(6.0);
         let w = drive.omega0_ev;
@@ -6281,7 +6279,7 @@ mod order_two {
             .unwrap();
         let cache = model.floquet_harmonic_cache(&drive, -2 * cut, 2 * cut, &BESSEL);
         let comm = |a: &Array2<Complex<f64>>, b: &Array2<Complex<f64>>| a.dot(b) - b.dot(a);
-        let mut wide_contribution = 0.0_f64;
+        let mut excluded_contribution = 0.0_f64;
         for k in [array![0.0, 0.0], array![0.31, 0.14], array![0.43, 0.81]] {
             let blocks: Vec<_> = (-2 * cut..=2 * cut)
                 .map(|n| model.floquet_cached_harmonic_onek(&k, n, Gauge::Lattice, &cache))
@@ -6291,21 +6289,24 @@ mod order_two {
             for n in 1..=cut {
                 expected = expected + comm(get(-n), get(n)) / (n as f64 * w);
             }
-            let mut wide = Array2::<Complex<f64>>::zeros(expected.raw_dim());
+            let mut excluded = Array2::<Complex<f64>>::zeros(expected.raw_dim());
             for m in (-cut..=cut).filter(|&m| m != 0) {
                 let inner = comm(get(0), get(m));
                 expected = expected + comm(get(-m), &inner) / (2.0 * (m as f64 * w).powi(2));
                 for mp in (-cut..=cut).filter(|&mp| mp != 0 && mp != m) {
                     let inner = comm(get(mp - m), get(m));
                     let term = comm(get(-mp), &inner) / (3.0 * (m * mp) as f64 * w * w);
-                    if (mp - m).abs() == 2 * cut {
-                        wide += &term;
+                    if (mp - m).abs() > cut {
+                        // H_(mp-m) is outside the input cutoff, so the term
+                        // must not reach the assembled model.
+                        excluded += &term;
+                        continue;
                     }
                     expected += &term;
                 }
             }
-            wide_contribution =
-                wide_contribution.max(wide.iter().map(|z| z.norm()).fold(0.0, f64::max));
+            excluded_contribution =
+                excluded_contribution.max(excluded.iter().map(|z| z.norm()).fold(0.0, f64::max));
             let actual = effective.gen_ham(&k, Gauge::Lattice);
             assert_close(actual.as_slice().unwrap(), expected.as_slice().unwrap());
 
@@ -6324,7 +6325,7 @@ mod order_two {
             }
         }
         assert!(
-            wide_contribution > 1e-8,
+            excluded_contribution > 1e-8,
             "fixture does not distinguish the cutoff"
         );
     }

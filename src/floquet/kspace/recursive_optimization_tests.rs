@@ -332,11 +332,18 @@ fn scratch_payload_and_metadata_fit_budget_without_dead_terminal_tables() {
         assert_eq!(scratch.effective.len(), order.max(1));
         assert_eq!(scratch.nested.len(), order.saturating_sub(1));
         assert_eq!(scratch.mean.dim(), (1, d, d));
+        // Every table keeps only the harmonics that can still reach P_0.
+        let final_degree = order + 1;
+        let window = |degree: usize| h * degree.min(final_degree.saturating_sub(degree));
         // Orders 0 and 1 never enter the phi loop, so work stays minimal.
-        let work_blocks = if order <= 1 { 1 } else { 2 * order * h + 1 };
+        let work_blocks = if order <= 1 {
+            1
+        } else {
+            2 * h * order.div_ceil(2) + 1
+        };
         assert_eq!(scratch.work.dim(), (work_blocks, d, d));
         for (a, series) in scratch.generators.iter().enumerate() {
-            assert_eq!(series.data.dim(), (2 * (a + 1) * h + 1, d, d));
+            assert_eq!(series.data.dim(), (2 * window(a + 1) + 1, d, d));
         }
         for series in &scratch.effective {
             assert_eq!(series.data.dim(), (1, d, d));
@@ -356,7 +363,7 @@ fn scratch_payload_and_metadata_fit_budget_without_dead_terminal_tables() {
                 let r = index + 1;
                 assert_eq!(entry.is_some(), n + 1 < order || r % 2 == 1);
                 if let Some(series) = entry {
-                    assert_eq!(series.data.dim(), (2 * (n + 1) * h + 1, d, d));
+                    assert_eq!(series.data.dim(), (2 * window(n + 1) + 1, d, d));
                 }
             }
         }

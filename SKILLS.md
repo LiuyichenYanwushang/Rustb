@@ -1106,7 +1106,7 @@ let effective_linear_q = model.floquet_effective_q_model(
 |---|---:|---|
 | `floquet_model` | `nsta * (2*n_max + 1)` | Real-space Sambe model with a photon cutoff |
 | `floquet_effective_model` | `nsta` | Coherent off-resonant, high-frequency expansion through order 3 |
-| `floquet_effective_recursive_model` | `nsta` | Experimental finite-order coherent recursion; `harmonic_max` cuts input harmonics only |
+| `floquet_effective_recursive_model` | `nsta` | Experimental finite-order coherent recursion; same `harmonic_max` input cutoff as the optimized paths |
 | `floquet_effective_sweep` | `nsta` | Compare van Vleck orders 0–3 and harmonic cutoffs for one coherent uniform drive |
 | `floquet_effective_mode_resolved_model` | `nsta` | Mode-diagonal mutually incoherent correction sum |
 | `floquet_effective_q_model` | `nsta` | One coherent common `q`, through `O(a² q/W)`; nonzero `q` requires `NoRMatrix` |
@@ -1147,14 +1147,16 @@ converge `N` for the quasienergies of interest. For the optimized effective
 model APIs, use `FloquetEffectiveOptions` (defaults: `order = 1`,
 `harmonic_max = 2`). Order 0 keeps the driven time average; orders 1–3
 retain terms through `O(W^-1)`, `O(W^-2)`, and `O(W^-3)`, respectively.
-With `h = harmonic_max`, the order-two outer indices `|m|, |m'|` are still
-bounded by `h`, and the mixed difference `m'-m` can reach `±2h`. Order 3
-adds the full cubic zero-average van Vleck coefficient, using generator
-windows `0 < |m| <= h` for `A` and `0 < |m| <= 2h` for `B`. The contractions
-read input Hamiltonian harmonics through `±3h`. If the Hamiltonian has
-appreciable harmonics outside `±h`, increase `h` and check convergence. The
-cutoff does not change the time average. To preserve the outer cutoff of an
-old call that used a photon truncation, pass `.with_harmonic_max(2 * old_n_max)`.
+`h = harmonic_max` is an **input** cutoff shared by every effective-model
+entry point: `H_m` is kept for `|m| <= h` and zero otherwise, so at finite `h`
+the result is the exact van Vleck series of that bandlimited `H(t)`. The
+order-two outer indices `|m|, |m'|` are bounded by `h` and the mixed difference
+`m'-m` must also stay inside the window, so the harmonic cache spans `±h` only.
+Order 3 adds the full cubic zero-average van Vleck coefficient, using generated
+windows `0 < |m| <= h` for `A` and `0 < |m| <= 2h` for `B`. Increase `h` until
+the input truncation converges; the cutoff does not change the time average.
+Results at fixed `h` change with respect to releases whose `harmonic_max` also
+widened the input reads, so re-converge `h` instead of rescaling it.
 
 To test convergence for one coherent uniform drive, pass explicit `(order, h)`
 pairs to `floquet_effective_sweep`, where `h` is `harmonic_max`:

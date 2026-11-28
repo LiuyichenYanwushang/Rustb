@@ -139,12 +139,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         sweep: Option<SweepWorkspace>,
         recursion: Option<&recursive::Plan>,
     ) -> Result<(Array3<C>, Array2<isize>)> {
+        // Both paths treat harmonic_max as an input cutoff, so they read the
+        // same cache window.
         let used_max = if !has_time_dependence || order == 0 {
             0
-        } else if recursion.is_some() {
-            harmonic_max
         } else {
-            effective_cache_max(order, harmonic_max)?
+            effective_cache_max(order, harmonic_max)
         };
         self.validate_kspace_cache(harmonic_cache, used_max)?;
         let slots = (2 * used_max + 1) as usize;

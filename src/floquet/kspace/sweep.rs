@@ -24,7 +24,7 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
         let mut used_max = 0;
         let mut outer_max = 0;
         for &(order, h) in requests {
-            used_max = used_max.max(effective_cache_max(order, h)?);
+            used_max = used_max.max(effective_cache_max(order, h));
             if order > 0 {
                 outer_max = outer_max.max(h);
             }
@@ -43,7 +43,7 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
             let grid = KspaceGrid::for_polynomial(&model.hamR, DIM, order + 1)?;
             let mut shapes = [None; 4];
             shapes[order] = Some(grid.shape());
-            let mut used_max = effective_cache_max(order, h)?;
+            let mut used_max = effective_cache_max(order, h);
             let mut cubic_max = if order == 3 { h } else { 0 };
             let mut concurrent = 0;
             // Preserve input order. Different degrees can only share the transform
@@ -64,7 +64,7 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
                 if shapes[next_order] != shapes[order] {
                     break;
                 }
-                let next_used = used_max.max(effective_cache_max(next_order, next_h)?);
+                let next_used = used_max.max(effective_cache_max(next_order, next_h));
                 let next_cubic = cubic_max.max(if next_order == 3 { next_h } else { 0 });
                 let slabs = sweep_slab_limit(
                     &grid,

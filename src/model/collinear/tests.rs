@@ -1034,7 +1034,8 @@ fn test_floquet_recursive_entry_calls_the_recursive_kernel() {
         .unwrap();
     assert_eq!(deep_pair.norb(), pair.norb());
 
-    // At a converged cutoff both conventions agree to roundoff.
+    // Both entry points share the same input cutoff, so they agree to roundoff
+    // at any (order <= 3, harmonic_max) pair, not only after convergence.
     let converged = FloquetEffectiveOptions::new()
         .with_order(2)
         .with_harmonic_max(4);
