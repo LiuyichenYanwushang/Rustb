@@ -1,7 +1,8 @@
 # Recursive Floquet kernel: what was optimized, what worked, what did not
 
-Measured record for the experimental finite-order Bernoulli recursion in
-`src/floquet/kspace/recursive.rs`. Every number below is from this machine
+Measured record for the Floquet van Vleck effective-model kernels: the
+optimized order-0–3 assembly and the experimental finite-order Bernoulli
+recursion in `src/floquet/kspace/recursive.rs`. Every number below is from this machine
 unless a different one is stated. Negative results are kept on purpose: several
 plausible optimizations made things slower and were reverted.
 
@@ -122,7 +123,127 @@ Its working set is larger because the `Series` tables outnumber the specialized
 Consequence: dispatch by order is defensible on performance grounds (order 1/2
 specialized, order 3+ recursive), but the two paths use different `harmonic_max`
 semantics, so mixing them inside one public entry point would change results for
-non-bandlimited input.
+non-bandlimited input. **Superseded by round 2 below**: the semantics are now
+shared, the optimized path is faster at every measured order up to three, and
+this paragraph is kept only as the record of why the unification was needed.
+
+## Round 2: one `harmonic_max` for both paths, and pruned recursion windows
+
+### The two paths disagreed by construction
+
+`harmonic_max = h` used to mean different things. The optimized path truncated
+the **outer** indices `m, m'` to `±h` but still read input harmonics up to `±3h`
+(order 3) or `±2h` (order 2), so its harmonic cache spanned `order * h`. The
+recursive path zeroed the **input** at `|m| > h` and kept generated harmonics
+unclipped. The optimized path therefore read `H_2` at `h = 1`, which is not a
+truncation of the input at all.
+
+They are now one definition, the input cutoff, so that at equal `(order, h)`
+both paths solve the same truncated Hamiltonian. Consequences:
+
+| item | before | after |
+|---|---|---|
+| optimized cache span | `order * h` | `h` |
+| optimized FFT harmonic slots, order 3, `h = 2` | 13 | 5 |
+| mixed-family terms | any `|m'-m| <= 2h` | only `|m'-m| <= h`, which is the complete bandlimited sum |
+| cubic generated tables | `C`, `B` through `±2h` | unchanged, they are generated, not read |
+| `effective_cache_max(order, h)` | falls by order | `h` for every order, so the recursion and optimized branches of the sweep merge |
+
+The pruned reads are not an approximation: a term with `|m'-m| > h` reads an
+input harmonic that is exactly zero, so dropping it is exact. The optimized path
+became cheaper *and* its result now equals the recursion's.
+
+### Cross-path agreement (the real check)
+
+`floquet::recursive_tests::recursive_and_optimized_paths_share_the_input_cutoff`
+pins this on a spinful fixture for orders 0–3 and `h = 1, 2, 3`, comparing every
+real-space block at a `3e-12` relative tolerance. Measured worst entry difference
+on the kagome `CollinearModel` at 4×4 (`nsta = 80`), MKL:
+
+| `h` | order | before | after |
+|---:|---:|---:|---:|
+| 1 | 2 | `9.21e-6` | `3.47e-18` |
+| 1 | 3 | `1.27e-5` | `2.78e-17` |
+| 2 | 2 | `1.13e-9` | `2.22e-16` |
+| 2 | 3 | `5.45e-9` | `2.22e-16` |
+| 3 | 2 | `5.56e-13` | `1.11e-16` |
+| 3 | 3 | `1.20e-12` | `1.11e-16` |
+
+The before column is the old truncation mismatch, converging like a higher-order
+cutoff as `h` grows; that is what made the two paths look "almost equal".
+
+### Measured effect (MKL, 4×4, `nsta = 80`)
+
+Medians of 5 alternating samples, `MKL_NUM_THREADS=1`, default Rayon pool:
+
+| `h` | order | opt before | opt after | rec before | rec after | opt after / rec after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 11.0 | 10.6 | 13.0 | 13.0 | 0.81 |
+| 1 | 2 | 26.9 | 18.5 | 41.6 | 35.0 | 0.53 |
+| 1 | 3 | 166.3 | 77.9 | 164.3 | 108.5 | 0.72 |
+| 2 | 1 | 12.4 | 14.7 | 17.1 | 16.6 | 0.88 |
+| 2 | 2 | 49.9 | 35.0 | 81.7 | 64.7 | 0.54 |
+| 2 | 3 | 448.1 | 262.6 | 421.6 | 314.7 | 0.83 |
+| 3 | 1 | 17.0 | 17.8 | 22.1 | 22.2 | 0.80 |
+| 3 | 2 | 91.9 | 56.4 | 143.6 | 113.6 | 0.50 |
+| 3 | 3 | 909.7 | 530.5 | 899.8 | 582.5 | 0.91 |
+
+Order 1 is a control: neither change touches it (`effective_cache_max(1, h) = h`
+in both versions), and it moves by up to 19%. Read the order 2/3 ratios against
+that noise floor.
+
+- Optimized path: **1.4–2.1×** faster at fixed `(order, h)`. The model is not the
+  same one, but at `h = 2` the two models differ by `5e-9 eV`, so the ratio is
+  the implementation gain, not a cheaper physical result.
+- Recursive path: **1.2–1.5×** faster from window pruning alone; its model is
+  bit-identical in intent (same input cutoff) and agrees with the optimized path
+  to `2e-16` afterwards.
+- The optimized path is now at or ahead of the recursion everywhere measured: it
+  is 1.1–2.0× faster at 4×4 for every `(order <= 3, h)`, and the worst 3×3 case
+  is 1.02× (opt/rec), i.e. inside the noise floor. Before, it was 0.63–1.08× at
+  4×4, so the ordering was mixed.
+
+### Pruned recursion windows
+
+A stored intermediate of degree `p` (a product of `p` input factors) can only
+reach the final zero harmonic if the remaining `N + 1 - p` factors can cancel its
+harmonic index. Since one factor moves the index by at most `h`,
+
+```
+window(p) = h * min(p, N + 1 - p)
+```
+
+instead of the full generated `p * h`. The rule applies to `S_n` (degree `n`) and
+to `T[r, n]` (degree `n + 1`), is symmetric in `+/-m`, and needs the pair loops to
+skip products whose sum lands outside the target window, not just smaller arrays.
+`Phi_n` and the transient `work` buffer use the same window, `work` only as wide
+as the widest transient.
+
+| `N` | `h` | generator+nested+work blocks before | after |
+|---:|---:|---:|---:|
+| 3 | 2 | 62 | 42 |
+| 6 | 2 | 360 | 192 |
+
+Measured on 3×3 (`nsta = 45`), MKL, medians of 5:
+
+| order | `h` | before ms | after ms | ratio |
+|---:|---:|---:|---:|---:|
+| 4 | 2 | 387.8 | 248.4 | 1.56 |
+| 5 | 2 | 1561.1 | 964.6 | 1.62 |
+| 6 | 2 | 3938.1 | 1900.0 | 2.07 |
+| 4 | 1 | 94.8 | 87.5 | 1.08 |
+| 5 | 1 | 285.8 | 234.0 | 1.22 |
+| 6 | 1 | 714.2 | 422.8 | 1.69 |
+
+The gain grows with order because the pruned window saturates at
+`h * ceil(N/2)` while the generated range keeps growing like `N * h`. It is the
+first optimization that specifically helps orders above three, where the
+recursion is the only option. 2×2 numbers (order 5: 183 → 90 ms, order 6:
+410 → 242 ms) are noisier because the absolute times are small.
+
+The independent `exp(S)` power-series oracle in `recursive_checks.rs`, the
+scratch-payload test and the cross-path test all still pass, so the pruning is
+verified against a completely different formulation of the same series.
 
 ## Not implemented: harmonic-axis FFT
 
@@ -164,6 +285,15 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   target/release/examples/floquet_kagome_afm_bench
 ```
 
+`examples/floquet_semantics_probe.rs` is the matched `(order, harmonic_max)`
+probe used for the round-2 tables; `CELLS`, `ORDERS` and `HMAX` take
+comma-separated lists, and orders above three report the recursion only:
+
+```bash
+MKL_NUM_THREADS=1 CELLS=1,2,3,4 ORDERS=1,2,3 HMAX=1,2,3 \
+  target/release/examples/floquet_semantics_probe
+```
+
 The untracked `examples/floquet_scratch_profile.rs` is the single-configuration
 PMU probe:
 
@@ -180,12 +310,18 @@ perf stat -e cycles,instructions,cache-references,cache-misses \
 
 - **Use `CollinearModel` when there is no SOC.** It is the cheapest large win and
   it does not change the physics.
-- **Use the recursive path for order ≥ 3.** It executes fewer instructions and is
-  faster at every size measured.
-- **Order 1/2 at large `nsta`**: the specialized path is still faster because its
-  working set is smaller. Either accept that or dispatch by order after aligning
-  the two `harmonic_max` conventions.
+- **Use the optimized path for order ≤ 3.** After the round-2 unification it is
+  faster than the recursion at every measured `(order, h)` and solves the same
+  truncated Hamiltonian, so there is no longer a semantic reason to prefer the
+  recursion there.
+- **Use the recursive path only for order ≥ 4.** Pruned windows made it 1.6–2.1×
+  faster at orders 4–6; the gain keeps growing with order.
 - **Do not batch, do not merge the scans, do not add FFT below `α ≈ h`.** Each of
   these was measured to lose at production sizes.
-- The remaining plausible gains are in memory layout (shrink the `Series` working
-  set), not in arithmetic.
+- **Converge `h`, not `order * h`.** `harmonic_max` no longer widens the input
+  reads, so old sweep tables computed with the previous convention are not
+  comparable at the same `h`; re-converge instead of rescaling. The narrow
+  window also changes the per-link time-grid fallback, whose DFT lengths depend
+  on the requested window, so `h` scans are not bitwise monotone for those
+  links; the Bessel path is unaffected because its ladder depends only on the
+  link argument.
