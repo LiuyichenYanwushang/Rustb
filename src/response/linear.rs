@@ -128,6 +128,56 @@ mod tests {
     use crate::{HasRMatrix, NoRMatrix};
 
     #[test]
+    fn direct_hall_tiles_preserve_order_and_occupations() {
+        // At mu=3 and T=0 the per-k totals are [1e16, 1, 0] | [-1e16, 1].
+        // The ordered sum is 1; independent block totals would give 0.
+        let blocks = [
+            HallBandBlock {
+                energies: vec![-2.0, -1.0, 0.0, -3.0, 0.0, 1.0, -2.0, 0.0, 2.0],
+                curvature: vec![1e16, 0.0, 0.0, 3.0, -2.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            HallBandBlock {
+                energies: vec![-3.0, 0.0, 2.0, -2.0, 0.0, 2.0],
+                curvature: vec![-1e16, 0.0, 0.0, 0.0, -4.0, 5.0],
+            },
+        ];
+        let mus = [0.0, 2.0, -2.0, -0.0, 3.0, 0.1, 1.0, -0.5, -1.0, 2.5, -4.0];
+        for temperature in [0.0, 30.0, 300.0] {
+            let occupation = occupation_for(temperature);
+            let occupations = mus.map(|mu| (occupation, mu));
+            let expected = mus.map(|mu| {
+                blocks
+                    .iter()
+                    .flat_map(|block| block.energies.chunks(3).zip(block.curvature.chunks(3)))
+                    .map(|(energies, curvature)| {
+                        energies
+                            .iter()
+                            .zip(curvature)
+                            .map(|(&energy, &omega)| omega * occupation.value(energy, mu).unwrap())
+                            .sum::<f64>()
+                    })
+                    .sum::<f64>()
+            });
+            for threads in [1, 2] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let actual = pool.install(|| sum_direct_hall(&blocks, 3, &occupations));
+                assert_eq!(actual, expected, "T = {temperature}, threads = {threads}");
+            }
+        }
+        let one = [HallBandBlock {
+            energies: vec![0.0],
+            curvature: vec![6.0],
+        }];
+        assert_eq!(
+            sum_direct_hall(&one, 1, &[(Occupation::ZeroTemperature, -0.0)]),
+            [3.0]
+        );
+    }
+
+    #[test]
     fn spin_hall_and_berry_match_independent_spinless_sectors() {
         fn check<R: RMatrixData>() {
             // Two QWZ sectors with separated band energies. The direct sum
@@ -425,6 +475,51 @@ impl<const DIM: usize, R: RMatrixData> Model<false, DIM, R> {
     }
 }
 
+struct HallBandBlock {
+    energies: Vec<f64>,
+    curvature: Vec<f64>,
+}
+
+fn sum_direct_hall(
+    blocks: &[HallBandBlock],
+    nsta: usize,
+    occupations: &[(Occupation, f64)],
+) -> Vec<f64> {
+    // Reuse each k tile across several samples without sacrificing the
+    // parallelism of short scans or building an occupation matrix.
+    const MAX_SAMPLE_TILE: usize = 8;
+    let sample_tile = (occupations.len() / rayon::current_num_threads()).clamp(1, MAX_SAMPLE_TILE);
+    let mut sums = vec![0.0; occupations.len()];
+    sums.par_chunks_mut(sample_tile)
+        .zip(occupations.par_chunks(sample_tile))
+        .for_each(|(sums, occupations)| {
+            // Start as f64::sum does and publish only once per tile, so
+            // adjacent workers do not repeatedly write the same cache line.
+            let totals = &mut [-0.0; MAX_SAMPLE_TILE][..sums.len()];
+            for block in blocks {
+                for (sum, &(occupation, mu)) in totals.iter_mut().zip(occupations) {
+                    // Keep the original band sum at each k, then accumulate
+                    // k-points in mesh order, including across tile boundaries.
+                    *sum = block
+                        .energies
+                        .chunks_exact(nsta)
+                        .zip(block.curvature.chunks_exact(nsta))
+                        .fold(*sum, |sum, (energies, curvature)| {
+                            sum + energies
+                                .iter()
+                                .zip(curvature)
+                                .map(|(&energy, &omega)| {
+                                    omega * occupation.value_unchecked(energy, mu)
+                                })
+                                .sum::<f64>()
+                        });
+                }
+            }
+            sums.copy_from_slice(totals);
+        });
+    sums
+}
+
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     fn hall_conductivity_impl(
         &self,
@@ -478,45 +573,50 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 let prepare_guard = crate::response::config::profile::prepare();
                 let kvec: Array2<f64> = crate::kpoints::gen_kmesh(&k_mesh)?;
                 let nk = kvec.nrows();
-                // Validation already happened at the entry point; reuse the
-                // unvalidated kernel instead of re-validating per k-point. The
-                // preparation is independent of the sampled axis.
-                let band_data: Vec<_> = (0..nk)
+                let nsta = self.nsta();
+                // Aim for about 128 KiB of energies and curvatures per tile,
+                // but keep whole k-points and enough tiles for parallel preparation.
+                let k_per_block = (8192 / nsta)
+                    .max(1)
+                    .min((nk / rayon::current_num_threads()).max(1));
+                let blocks: Vec<_> = (0..nk.div_ceil(k_per_block))
                     .into_par_iter()
-                    .map(|ik| {
-                        self.berry_curvature_at_impl(
-                            &kvec.row(ik).to_owned(),
-                            direction,
-                            spin.as_ref(),
-                            eta,
-                        )
+                    .map(|block| {
+                        let start = block * k_per_block;
+                        let stop = (start + k_per_block).min(nk);
+                        let len = (stop - start) * nsta;
+                        let mut energies = Vec::with_capacity(len);
+                        let mut curvature = Vec::with_capacity(len);
+                        for ik in start..stop {
+                            let bands = self.berry_curvature_at_impl(
+                                &kvec.row(ik),
+                                direction,
+                                spin.as_ref(),
+                                eta,
+                            )?;
+                            energies.extend(bands.energies.iter().copied());
+                            curvature.extend(bands.berry_curvature.iter().copied());
+                        }
+                        Ok(HallBandBlock {
+                            energies,
+                            curvature,
+                        })
                     })
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<Result<_>>()?;
                 #[cfg(test)]
                 drop(prepare_guard);
                 #[cfg(test)]
                 let integrate_guard = crate::response::config::profile::integrate();
-                let values: Vec<f64> = (0..samples)
-                    .into_par_iter()
+                let occupations: Vec<_> = (0..samples)
                     .map(|index| {
                         let (t_kelvin, mu, _) = resolved.point(index);
-                        let occupation = occupation_for(t_kelvin);
-                        let sum: f64 = band_data
-                            .iter()
-                            .map(|bands| {
-                                bands
-                                    .berry_curvature
-                                    .iter()
-                                    .zip(&bands.energies)
-                                    .map(|(&omega, &energy)| {
-                                        omega * occupation.value_unchecked(energy, mu)
-                                    })
-                                    .sum::<f64>()
-                            })
-                            .sum();
-                        sum / nk as f64 / determinant
+                        (occupation_for(t_kelvin), mu)
                     })
                     .collect();
+                let mut values = sum_direct_hall(&blocks, nsta, &occupations);
+                for value in &mut values {
+                    *value = *value / nk as f64 / determinant;
+                }
                 #[cfg(test)]
                 drop(integrate_guard);
                 Array1::from_vec(values)
