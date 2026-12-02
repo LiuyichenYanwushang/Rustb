@@ -52,21 +52,41 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
                     Some(h) => model.paired_order_two_fft(cache, h, &rows),
                     None => Ok(false),
                 };
+                let inverse_start = std::time::Instant::now();
                 if let Ok(mut volumes) =
                     pairing.and_then(|paired| batch.inverse(cache, drive.omega0_ev, paired))
                 {
+                    if std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|v| v != "0") {
+                        eprintln!(
+                            "batch keys={} inverse_wall={:.2}s",
+                            batch.keys.len(),
+                            inverse_start.elapsed().as_secs_f64()
+                        );
+                    }
                     let h0 = cache.harmonic_blocks(0);
+                    let stages = std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|v| v != "0");
                     for (&key, volume) in batch.keys.iter().zip(volumes.outer_iter_mut()) {
+                        let t0 = std::time::Instant::now();
                         let output = (|| {
                             let mut accumulator = model.effective_accumulator(key.0, key.1)?;
                             gather_correction(&batch.grid, volume, &mut accumulator)?;
+                            let gathered = t0.elapsed().as_secs_f64();
                             let (ham, ham_r) = model.finish_effective_correction(
                                 accumulator,
                                 &rows,
                                 h0.view(),
                                 false,
                             )?;
-                            model.floquet_effective_output(ham, ham_r)
+                            let finished = t0.elapsed().as_secs_f64();
+                            let out = model.floquet_effective_output(ham, ham_r)?;
+                            if stages {
+                                eprintln!(
+                                    "{key:?} gather={gathered:.2}s finish={:.2}s output={:.2}s",
+                                    finished - gathered,
+                                    t0.elapsed().as_secs_f64() - finished
+                                );
+                            }
+                            Ok::<_, TbError>(out)
                         })();
                         let Ok(output) = output else { break };
                         visit(key, output)?;
@@ -331,6 +351,16 @@ impl Batch<'_> {
         let slices = grid.slices();
         let lanes = grid.points_per_slice();
         super::report_schedule(grid, nsta, self.schedule, self.keys.len());
+        // Storing every transformed slice turns the whole k set into one flat
+        // task list, so the pool is filled whatever the core count and however
+        // few slices the grid has. Fall back to the streaming schedules when
+        // that volume would not fit the working-set budget.
+        let slots = (2 * used_h + 1) as usize;
+        let block = (nsta * nsta) * size_of::<C>();
+        let flat_bytes = (slices as u128) * (slots as u128) * (lanes as u128) * block as u128;
+        if flat_bytes <= super::kspace_memory_limit() {
+            return self.inverse_flat(cache, omega, paired, slices, lanes, slots, nsta);
+        }
         let run = |first: usize,
                    mut part: ArrayViewMut5<'_, C>,
                    tables: &mut [recursive::SlabScratch]|
@@ -402,6 +432,118 @@ impl Batch<'_> {
                 tables.resize_with(count, recursive::SlabScratch::default);
                 run(0, volumes.view_mut(), &mut tables)?;
             }
+        }
+        Ok(volumes)
+    }
+
+    // Transform every slice, solve every k point, invert every slice: three
+    // sequential stages, each a single parallel level. Every k point is an
+    // independent task, so the schedule does not depend on the core count.
+    #[allow(clippy::too_many_arguments)]
+    fn inverse_flat(
+        &self,
+        cache: &FloquetHarmonicCache,
+        omega: f64,
+        paired: bool,
+        slices: usize,
+        lanes: usize,
+        slots: usize,
+        nsta: usize,
+    ) -> Result<Array5<C>> {
+        let grid = &self.grid;
+        let used_h = self.h;
+        let stages = std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|v| v != "0");
+        let start = std::time::Instant::now();
+        let mut harmonics = Array5::<C>::zeros((slices, slots, lanes, nsta, nsta));
+        {
+            // One task per (slice, harmonic): a thin streaming axis still
+            // exposes slices * slots independent transforms.
+            let first_slot = if paired { used_h as usize } else { 0 };
+            let mut flat = harmonics
+                .view_mut()
+                .into_shape_with_order((slices * slots, lanes, nsta, nsta))
+                .map_err(|_| TbError::Other("harmonic slab reshape failed".into()))?;
+            let planes: Vec<_> = flat
+                .axis_iter_mut(Axis(0))
+                .enumerate()
+                .filter(|(index, _)| index % slots >= first_slot)
+                .map(|(index, plane)| (index / slots, (index % slots) as isize - used_h, plane))
+                .collect();
+            planes
+                .into_par_iter()
+                .try_for_each(|(kz, harmonic, plane)| {
+                    transform::slice_harmonic_into(cache, nsta, grid, kz, harmonic, plane)
+                })?;
+        }
+        if paired {
+            let slabs: Vec<_> = harmonics.axis_iter_mut(Axis(0)).collect();
+            slabs.into_par_iter().try_for_each(|slab| {
+                transform::pair_harmonics_into(slab, nsta, used_h as usize);
+                Ok::<(), TbError>(())
+            })?;
+        }
+        let after_transform = start.elapsed().as_secs_f64();
+        let mut volumes = Array5::zeros((self.keys.len(), slices, lanes, nsta, nsta));
+        let threads = rayon::current_num_threads().max(1);
+        let per_slice = threads.div_ceil(slices).clamp(1, lanes.max(1));
+        let mut tasks = Vec::with_capacity(slices * per_slice);
+        for (kz, mut slab) in volumes.axis_iter_mut(Axis(1)).enumerate() {
+            let mut first = 0;
+            for part in 0..per_slice {
+                let length = lanes / per_slice + usize::from(part < lanes % per_slice);
+                let (dst, rest) = slab.split_at(Axis(1), length);
+                tasks.push((kz, first, first + length, dst));
+                slab = rest;
+                first += length;
+            }
+        }
+        let tables: Vec<_> = (0..tasks.len())
+            .map(|_| recursive::SlabScratch::default())
+            .collect();
+        tasks
+            .into_par_iter()
+            .zip(tables.into_par_iter())
+            .try_for_each(|((kz, first, last, mut dst), mut table)| {
+                let window = harmonics.index_axis(Axis(0), kz);
+                match &self.plans {
+                    Plans::Prefix(plan) => plan.assemble_prefix_slab(
+                        window.slice(s![.., first..last, .., ..]),
+                        omega,
+                        self.keys,
+                        dst.view_mut(),
+                        &mut table,
+                    ),
+                    Plans::Independent(plans) => {
+                        for (index, plan) in plans.iter().enumerate() {
+                            let h = plan.key().1;
+                            plan.assemble_slab(
+                                window.slice(s![used_h - h..=used_h + h, first..last, .., ..]),
+                                omega,
+                                dst.index_axis_mut(Axis(0), index),
+                                &mut table,
+                            )?;
+                        }
+                        Ok(())
+                    }
+                }
+            })?;
+        let after_solve = start.elapsed().as_secs_f64();
+        {
+            let mut flat = volumes
+                .view_mut()
+                .into_shape_with_order((self.keys.len() * slices, lanes, nsta, nsta))
+                .map_err(|_| TbError::Other("correction reshape failed".into()))?;
+            let planes: Vec<_> = flat.axis_iter_mut(Axis(0)).collect();
+            planes
+                .into_par_iter()
+                .try_for_each(|plane| transform::inverse_slice_inplace(plane, grid))?;
+        }
+        if stages {
+            eprintln!(
+                "stages: transform={after_transform:.2}s solve={:.2}s inverse={:.2}s slices={slices} slots={slots} lanes={lanes}",
+                after_solve - after_transform,
+                start.elapsed().as_secs_f64() - after_solve
+            );
         }
         Ok(volumes)
     }
