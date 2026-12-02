@@ -144,6 +144,10 @@
   at fixed cutoff can extract partial sums from one highest-order recurrence;
   other compatible requests can share forward FFT slices. Each output retains
   its own hopping support.
+- Size the k-space Floquet working set from the memory the OS and cgroup
+  report (override with `RUSTB_KSPACE_MEMORY_GIB`) instead of a fixed 64 GiB
+  floor, which capped concurrency at a couple of slabs on large hosts.
+  `RUSTB_FLOQUET_SCHEDULE=1` prints the chosen schedule once per process.
 - Parallelize independent Floquet k points when the last spatial axis exposes
   too few slices for MKL/OpenBLAS workers. Reuse a single transformed slice
   and a budgeted scratch table per k range; keep Netlib matrix products serial.

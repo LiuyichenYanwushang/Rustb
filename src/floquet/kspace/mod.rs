@@ -13,6 +13,7 @@ use super::*;
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array3, Array4, ArrayView3, ArrayViewMut3};
 use num_complex::Complex;
+use std::sync::OnceLock;
 
 mod blocks;
 mod grid;
@@ -518,6 +519,32 @@ impl SweepWorkspace {
     }
 }
 
+/// Working-set budget of the k-space FFT engine.
+///
+/// The old fixed 64 GiB floor silently capped concurrency at a couple of
+/// slabs on a large host, leaving most cores idle. `RUSTB_KSPACE_MEMORY_GIB`
+/// overrides the value; otherwise one process may use four fifths of what the
+/// OS and cgroup report, shared between the ranks the launcher announces.
+/// Unit tests keep the floor so schedules stay repeatable.
+fn kspace_memory_limit() -> u128 {
+    static LIMIT: OnceLock<u128> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let floor = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
+        if cfg!(test) {
+            return floor;
+        }
+        if let Some(gib) = crate::solve_ham::positive_env("RUSTB_KSPACE_MEMORY_GIB") {
+            return (gib as u128 * (1 << 30)).min(isize::MAX as u128);
+        }
+        let Some(ceiling) = crate::solve_ham::detected_memory_ceiling() else {
+            return floor;
+        };
+        let ranks = crate::solve_ham::local_process_count(crate::solve_ham::positive_env).max(1);
+        let share = ceiling as u128 / ranks as u128 * 4 / 5;
+        share.max(floor).min(isize::MAX as u128)
+    })
+}
+
 /// Pick a schedule within budget. The second value prices one slice and one
 /// table, retaining this pool's independent final-axis FFT scratch estimate.
 fn workspace_schedule_limit(
@@ -593,7 +620,7 @@ fn workspace_schedule_limit(
         base.saturating_add(assemble.max(inverse).max(position))
     };
     let minimum = estimate(1, 1);
-    let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
+    let limit = kspace_memory_limit();
     let Some(slabs) = (1..=max_slabs).rev().find(|&n| estimate(n, n) <= limit) else {
         return (None, minimum);
     };
@@ -608,10 +635,35 @@ fn workspace_schedule_limit(
             .rev()
             .find(|&n| slices * lanes.div_ceil(n) < slab_chain && estimate(1, n) <= limit)
         {
-            return (Some(Schedule::Points(n as usize)), minimum);
+            let schedule = Schedule::Points(n as usize);
+            report_schedule(grid, nsta, schedule);
+            return (Some(schedule), minimum);
         }
     }
-    (Some(Schedule::Slabs(slabs as usize)), minimum)
+    let schedule = Schedule::Slabs(slabs as usize);
+    report_schedule(grid, nsta, schedule);
+    (Some(schedule), minimum)
+}
+
+// One line per process, on request, so an idle-CPU launch can be diagnosed
+// without a profiler: the grid fixes the widest single parallel level.
+fn report_schedule(grid: &KspaceGrid, nsta: usize, schedule: Schedule) {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !std::env::var("RUSTB_FLOQUET_SCHEDULE").is_ok_and(|value| value != "0")
+        || !ONCE.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let workers = match schedule {
+        Schedule::Slabs(n) | Schedule::Points(n) => n,
+    };
+    eprintln!(
+        "floquet k-space: {schedule:?}, {workers} workers, slices={}, k points/slice={}, states={nsta}, threads={}, budget={:.1} GiB",
+        grid.slices(),
+        grid.points_per_slice(),
+        rayon::current_num_threads(),
+        kspace_memory_limit() as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
 }
 
 /// Give each task a disjoint part of the output grid and one reusable buffer

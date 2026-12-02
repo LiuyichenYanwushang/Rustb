@@ -96,7 +96,7 @@ fn parse_meminfo_available(text: &str) -> Option<u64> {
 
 // Positive decimal environment variable. Missing, zero and malformed values all
 // read as "not set", so a typo never silently disables parallelism.
-fn positive_env(name: &str) -> Option<u64> {
+pub(crate) fn positive_env(name: &str) -> Option<u64> {
     let value = std::env::var(name).ok()?;
     let parsed = value.trim().parse::<u64>().ok()?;
     (parsed > 0).then_some(parsed)
@@ -136,7 +136,7 @@ fn cgroup_ancestors(path: &str) -> Vec<String> {
 
 // Read Linux memory data; the injected reader keeps tests independent of
 // mutable host state without changing process-wide environment variables.
-fn detected_memory_ceiling() -> Option<u64> {
+pub(crate) fn detected_memory_ceiling() -> Option<u64> {
     detected_memory_ceiling_with(|path| std::fs::read_to_string(path).ok())
 }
 
@@ -230,7 +230,7 @@ fn resolve_fourier_budget(
 // be divided between them rather than granted once per rank. A launcher that
 // reports nothing leaves the default of one process; threads are not ranks.
 // Conflicting launchers use the largest count, so Slurm cannot hide MPI ranks.
-fn local_process_count(read: impl Fn(&str) -> Option<u64>) -> u64 {
+pub(crate) fn local_process_count(read: impl Fn(&str) -> Option<u64>) -> u64 {
     [
         "SLURM_NTASKS_PER_NODE",
         "OMPI_COMM_WORLD_LOCAL_SIZE",
