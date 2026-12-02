@@ -76,7 +76,14 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let bytes = validate_effective_cache_layout(used_max, self.hamR.nrows(), self.nsta())?;
         let plan = self.effective_plan(options.order, options.harmonic_max)?;
         self.workspace_for_cache(bytes as u128, options.order)?;
+        let cache_start = std::time::Instant::now();
         let cache = self.effective_harmonics_for_window(drive, used_max, has_ac)?;
+        if std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|value| value != "0") {
+            eprintln!(
+                "harmonic cache built in {:.2}s",
+                cache_start.elapsed().as_secs_f64()
+            );
+        }
         self.floquet_effective_blocks_kspace(drive, &cache, has_ac, subtract_bare, plan)
     }
 
@@ -704,14 +711,14 @@ fn gather_correction(
     accumulator: &mut blocks::DenseBlocks,
 ) -> Result<()> {
     transform::inverse_streaming_axis(volume.view_mut())?;
-    for (residue, lane, slot) in output_slots(grid, accumulator) {
-        accumulator.set_slot(
-            slot,
-            volume
-                .index_axis(Axis(0), residue)
-                .index_axis(Axis(0), lane),
-        );
-    }
+    let mut slots: Vec<(u32, usize, usize)> = output_slots(grid, accumulator)
+        .into_iter()
+        .map(|(residue, lane, slot)| (slot, residue, lane))
+        .collect();
+    // One writer per disjoint row range: the copy dominates once the inverse
+    // is cheap, and every output row is unique.
+    slots.sort_unstable_by_key(|&(slot, _, _)| slot);
+    accumulator.set_slots_par(&slots, volume.view());
     Ok(())
 }
 

@@ -16,7 +16,8 @@
 use super::C;
 use crate::error::{Result, TbError};
 use crate::floquet::real_space::hermitian_conjugate;
-use ndarray::{Array2, Array3, ArrayView2, Axis, s};
+use ndarray::{Array2, Array3, ArrayView2, ArrayView4, Axis, s};
+use rayon::prelude::*;
 
 /// Slot value for a translation that is not stored (outside the support or the
 /// non-canonical half of a conjugate pair).
@@ -368,6 +369,48 @@ impl DenseBlocks {
             Some(index) => self.slots[index],
             None => NO_SLOT,
         }
+    }
+
+    /// Copy many inverse-FFT blocks at once, one writer per contiguous slot
+    /// range. `items` holds `(row, residue, lane)` sorted by row, so the row
+    /// slices below never overlap.
+    pub(super) fn set_slots_par(
+        &mut self,
+        items: &[(u32, usize, usize)],
+        volume: ArrayView4<'_, C>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let threads = rayon::current_num_threads().max(1);
+        let per = items.len().div_ceil(threads).max(1);
+        let mut chunks = Vec::with_capacity(threads.min(items.len().div_ceil(per).max(1)));
+        let mut views = Vec::with_capacity(chunks.capacity());
+        let mut rest = self.ham.view_mut();
+        let mut cursor = 0;
+        for chunk in items.chunks(per) {
+            let low = chunk[0].0 as usize;
+            let high = chunk[chunk.len() - 1].0 as usize + 1;
+            let (_, tail) = rest.split_at(Axis(0), low - cursor);
+            let (part, tail) = tail.split_at(Axis(0), high - low);
+            chunks.push(chunk);
+            views.push(part);
+            rest = tail;
+            cursor = high;
+        }
+        chunks
+            .into_par_iter()
+            .zip(views.into_par_iter())
+            .for_each(|(chunk, mut rows)| {
+                let low = chunk[0].0 as usize;
+                for &(slot, residue, lane) in chunk {
+                    rows.index_axis_mut(Axis(0), slot as usize - low).assign(
+                        &volume
+                            .index_axis(Axis(0), residue)
+                            .index_axis(Axis(0), lane),
+                    );
+                }
+            });
     }
 
     /// Copy one inverse-FFT block into the canonical output row.

@@ -10,7 +10,32 @@ use ndarray::Array3;
 use ndarray::parallel::prelude::*;
 use ndarray::{Array1, Array4, ArrayView3, ArrayViewMut3, ArrayViewMut4, Axis, Zip, s};
 use ndrustfft::{FftHandler, ndfft_inplace};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::rc::Rc;
+
+// FFT planning is not free and the axis lengths repeat for every slice and
+// harmonic. Cache the plans per thread, keyed by the padded axis pair.
+thread_local! {
+    static PLANS: RefCell<HashMap<(usize, usize), Rc<(FftHandler<f64>, FftHandler<f64>)>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn shared_handlers(first: usize, second: usize) -> Rc<(FftHandler<f64>, FftHandler<f64>)> {
+    PLANS.with(|plans| {
+        plans
+            .borrow_mut()
+            .entry((first, second))
+            .or_insert_with(|| {
+                Rc::new((
+                    FftHandler::<f64>::new(first),
+                    FftHandler::<f64>::new(second),
+                ))
+            })
+            .clone()
+    })
+}
 
 /// Harmonic blocks on one slice of the streaming axis.
 ///
@@ -44,6 +69,80 @@ pub(super) fn slice_harmonics(
     ));
     slice_harmonics_into(cache, harmonic_max, nsta, grid, kz, out.view_mut(), false)?;
     Ok(out)
+}
+
+/// Transform one signed harmonic of one slice into `plane`.
+///
+/// The caller owns the (points_per_slice, nsta, nsta) plane, so independent
+/// `(slice, harmonic)` pairs can run concurrently. Harmonics outside the
+/// cache's stored range are written as exact zeros.
+pub(super) fn slice_harmonic_into(
+    cache: &FloquetHarmonicCache,
+    nsta: usize,
+    grid: &KspaceGrid,
+    kz: usize,
+    harmonic: isize,
+    mut plane: ArrayViewMut3<'_, C>,
+) -> Result<()> {
+    let lanes = grid.points_per_slice();
+    if nsta == 0 {
+        return Err(TbError::Other(
+            "the k-space slice transform needs at least one state".into(),
+        ));
+    }
+    if kz >= grid.slices() {
+        return Err(TbError::Other(format!(
+            "the k-space slice index {kz} is outside 0..{}",
+            grid.slices()
+        )));
+    }
+    if plane.shape() != [lanes, nsta, nsta] {
+        return Err(TbError::Other(format!(
+            "the k-space harmonic plane needs shape ({lanes}, {nsta}, {nsta}), got {:?}",
+            plane.shape()
+        )));
+    }
+    if harmonic < cache.harmonic_min || harmonic > cache.harmonic_max {
+        plane.fill(C::new(0.0, 0.0));
+        return Ok(());
+    }
+    let (first, second) = padded_transform_axes(grid);
+    let handlers = shared_handlers(first, second);
+    forward_slice_with_handlers(
+        cache.harmonic_blocks(harmonic),
+        grid,
+        kz,
+        plane,
+        1.0,
+        &handlers.0,
+        &handlers.1,
+    )
+}
+
+/// Complete a paired half-window in place: mirror the nonnegative harmonics
+/// and symmetrize the zero mode.
+pub(super) fn pair_harmonics_into(mut out: ArrayViewMut4<'_, C>, nsta: usize, h: usize) {
+    let (mut negative, mut nonnegative) = out.split_at(Axis(0), h);
+    for (dst, src) in negative
+        .outer_iter_mut()
+        .rev()
+        .zip(nonnegative.outer_iter().skip(1))
+    {
+        Zip::from(dst)
+            .and(src.permuted_axes([0, 2, 1]))
+            .for_each(|d, &z| *d = z.conj());
+    }
+    for mut block in nonnegative.index_axis_mut(Axis(0), 0).outer_iter_mut() {
+        for i in 0..nsta {
+            for j in i..nsta {
+                let a = block[[i, j]];
+                let b = block[[j, i]].conj();
+                let z = C::new(a.re.midpoint(b.re), a.im.midpoint(b.im));
+                block[[i, j]] = z;
+                block[[j, i]] = z.conj();
+            }
+        }
+    }
 }
 
 /// Write one harmonic slice into a caller-provided buffer.
@@ -96,8 +195,8 @@ pub(super) fn slice_harmonics_into(
     }
 
     let (first, second) = padded_transform_axes(grid);
-    let first_handler = FftHandler::<f64>::new(first);
-    let second_handler = FftHandler::<f64>::new(second);
+    let handlers = shared_handlers(first, second);
+    let (first_handler, second_handler) = (&handlers.0, &handlers.1);
     let h = harmonic_max as usize;
     let start = if paired { h } else { 0 };
     for (slot, mut plane) in out.outer_iter_mut().enumerate().skip(start) {
@@ -153,14 +252,15 @@ pub(super) fn forward_slice_into(
     input_factor: f64,
 ) -> Result<()> {
     let (first, second) = padded_transform_axes(grid);
+    let handlers = shared_handlers(first, second);
     forward_slice_with_handlers(
         blocks,
         grid,
         kz,
         out,
         input_factor,
-        &FftHandler::new(first),
-        &FftHandler::new(second),
+        &handlers.0,
+        &handlers.1,
     )
 }
 
