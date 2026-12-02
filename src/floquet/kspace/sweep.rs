@@ -2,6 +2,7 @@
 
 use super::*;
 use ndarray::{Array5, ArrayViewMut5};
+use std::cell::RefCell;
 
 pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     model: &Model<SPIN, DIM, R>,
@@ -27,6 +28,9 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
         None
     };
     let cache_bytes = cache.blocks.len() as u128 * size_of::<C>() as u128;
+    // One correction volume reused across batches: a fresh mapping per request
+    // would fault in tens of gigabytes that the next request overwrites anyway.
+    let mut reuse: Option<Array5<C>> = None;
     while !requests.is_empty() {
         let mut batch_len = 1;
         let mut emitted = 0;
@@ -53,9 +57,27 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
                     None => Ok(false),
                 };
                 let inverse_start = std::time::Instant::now();
-                if let Ok(mut volumes) =
-                    pairing.and_then(|paired| batch.inverse(cache, drive.omega0_ev, paired))
-                {
+                let nsta = cache.blocks.len_of(Axis(2));
+                let shape = (
+                    batch.keys.len(),
+                    batch.grid.slices(),
+                    batch.grid.points_per_slice(),
+                    nsta,
+                    nsta,
+                );
+                let mut target = match reuse.take() {
+                    Some(mut buffer)
+                        if buffer.shape() == [shape.0, shape.1, shape.2, shape.3, shape.4] =>
+                    {
+                        buffer.fill(C::new(0.0, 0.0));
+                        buffer
+                    }
+                    _ => Array5::zeros(shape),
+                };
+                let outcome = pairing.and_then(|paired| {
+                    batch.inverse_into(cache, drive.omega0_ev, paired, target.view_mut())
+                });
+                if outcome.is_ok() {
                     if std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|v| v != "0") {
                         eprintln!(
                             "batch keys={} inverse_wall={:.2}s",
@@ -65,7 +87,7 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
                     }
                     let h0 = cache.harmonic_blocks(0);
                     let stages = std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|v| v != "0");
-                    for (&key, volume) in batch.keys.iter().zip(volumes.outer_iter_mut()) {
+                    for (&key, volume) in batch.keys.iter().zip(target.outer_iter_mut()) {
                         let t0 = std::time::Instant::now();
                         let output = (|| {
                             let mut accumulator = model.effective_accumulator(key.0, key.1)?;
@@ -92,6 +114,7 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
                         visit(key, output)?;
                         emitted += 1;
                     }
+                    reuse = Some(target);
                 }
             }
         }
@@ -106,6 +129,31 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
         requests = &requests[batch_len..];
     }
     Ok(())
+}
+
+// Reused staging for the transformed slices: every plane is overwritten, so
+// only the allocation survives between requests.
+thread_local! {
+    static HARMONICS: RefCell<Vec<Vec<C>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_harmonics(elements: usize) -> Vec<C> {
+    let mut buffer = HARMONICS
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    if buffer.len() < elements {
+        buffer.resize(elements, C::new(0.0, 0.0));
+    }
+    buffer
+}
+
+fn return_harmonics(buffer: Vec<C>) {
+    HARMONICS.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.is_empty() {
+            pool.push(buffer);
+        }
+    });
 }
 
 enum Plans {
@@ -334,6 +382,29 @@ impl Batch<'_> {
         omega: f64,
         exact: bool,
     ) -> Result<Array5<C>> {
+        let nsta = cache.blocks.len_of(Axis(2));
+        let shape = (
+            self.keys.len(),
+            self.grid.slices(),
+            self.grid.points_per_slice(),
+            nsta,
+            nsta,
+        );
+        let mut out = Array5::zeros(shape);
+        self.inverse_into(cache, omega, exact, out.view_mut())?;
+        Ok(out)
+    }
+
+    /// Same work as [`Self::inverse`] but writes into caller-owned storage, so
+    /// a long sweep reuses one correction volume instead of faulting in a fresh
+    /// tens-of-gigabytes mapping for every request.
+    fn inverse_into(
+        &mut self,
+        cache: &FloquetHarmonicCache,
+        omega: f64,
+        exact: bool,
+        mut volumes: ArrayViewMut5<'_, C>,
+    ) -> Result<()> {
         let grid = &self.grid;
         let used_h = self.h;
         // Reconstructing H_-m from H_m† can break exact equalities used by
@@ -359,7 +430,16 @@ impl Batch<'_> {
         let block = (nsta * nsta) * size_of::<C>();
         let flat_bytes = (slices as u128) * (slots as u128) * (lanes as u128) * block as u128;
         if flat_bytes <= super::kspace_memory_limit() {
-            return self.inverse_flat(cache, omega, paired, slices, lanes, slots, nsta);
+            return self.inverse_flat(
+                cache,
+                omega,
+                paired,
+                slices,
+                lanes,
+                slots,
+                nsta,
+                volumes.view_mut(),
+            );
         }
         let run = |first: usize,
                    mut part: ArrayViewMut5<'_, C>,
@@ -410,7 +490,6 @@ impl Batch<'_> {
             Ok(())
         };
         // Request-major volumes keep the final-axis inverse standard layout.
-        let mut volumes = Array5::zeros((self.keys.len(), slices, lanes, nsta, nsta));
         match self.schedule {
             Schedule::Slabs(concurrent) => {
                 let mut rest = volumes.view_mut();
@@ -433,7 +512,7 @@ impl Batch<'_> {
                 run(0, volumes.view_mut(), &mut tables)?;
             }
         }
-        Ok(volumes)
+        Ok(())
     }
 
     // Transform every slice, solve every k point, invert every slice: three
@@ -449,12 +528,19 @@ impl Batch<'_> {
         lanes: usize,
         slots: usize,
         nsta: usize,
-    ) -> Result<Array5<C>> {
+        mut volumes: ndarray::ArrayViewMut5<'_, C>,
+    ) -> Result<()> {
         let grid = &self.grid;
         let used_h = self.h;
         let stages = std::env::var("RUSTB_FLOQUET_STAGES").is_ok_and(|v| v != "0");
         let start = std::time::Instant::now();
-        let mut harmonics = Array5::<C>::zeros((slices, slots, lanes, nsta, nsta));
+        let elements = slices * slots * lanes * nsta * nsta;
+        let mut buffer = take_harmonics(elements);
+        let mut harmonics = ArrayViewMut5::<C>::from_shape(
+            (slices, slots, lanes, nsta, nsta),
+            &mut buffer[..elements],
+        )
+        .map_err(|_| TbError::Other("harmonic slab shape does not fit its buffer".into()))?;
         {
             // One task per (slice, harmonic): a thin streaming axis still
             // exposes slices * slots independent transforms.
@@ -483,7 +569,6 @@ impl Batch<'_> {
             })?;
         }
         let after_transform = start.elapsed().as_secs_f64();
-        let mut volumes = Array5::zeros((self.keys.len(), slices, lanes, nsta, nsta));
         let threads = rayon::current_num_threads().max(1);
         let per_slice = threads.div_ceil(slices).clamp(1, lanes.max(1));
         let mut tasks = Vec::with_capacity(slices * per_slice);
@@ -545,7 +630,9 @@ impl Batch<'_> {
                 start.elapsed().as_secs_f64() - after_solve
             );
         }
-        Ok(volumes)
+        drop(harmonics);
+        return_harmonics(buffer);
+        Ok(())
     }
 }
 
