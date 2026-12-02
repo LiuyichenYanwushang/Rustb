@@ -1004,10 +1004,12 @@ direct k-space oracle (`floquet_effective_ham_onek_lattice`) covers orders
 0–3 and rejects higher orders instead of returning a lower-order expansion.
 The higher-order recurrence has an independent `exp(S)` series oracle.
 
-**FFT workspace and threading:** with OpenBLAS and MKL, assign disjoint ranges
-of k slices to workers within the 64 GiB working-set cap. Reuse harmonic
-buffers across each range. Inside a slice both the FFTs and the recurrence
-over points are serial. For a single request, one full-grid correction feeds
+**FFT workspace and threading:** with OpenBLAS and MKL, prefer disjoint slice
+ranges. If slices underfill the pool, the Bernoulli solver can instead stream
+one slice at a time and split its independent k points into contiguous ranges.
+Keep one copy of that harmonic slice and budget one table per point range;
+fall back to fewer tables before rejecting a request. Never nest the two
+schedules or parallelize the in-slice FFTs. For a single request, one full-grid correction feeds
 the inverse along the last physical axis, parallel across independent columns,
 before gathering real-space support. Pin BLAS to one thread
 (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`) to avoid oversubscription.

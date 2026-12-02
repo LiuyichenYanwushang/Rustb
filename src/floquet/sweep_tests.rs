@@ -130,6 +130,44 @@ fn sweep_matches_standalone_without_position() {
 }
 
 #[test]
+fn thin_xy_slab_single_and_sweep_match_across_thread_counts() {
+    let mut model = Model::<false, 3>::tb_model(
+        Array2::eye(3),
+        array![[0.0, 0.0, 0.0], [0.23, 0.31, 0.17]],
+        None,
+    )
+    .unwrap();
+    model.set_onsite(&array![0.33, -0.27], None);
+    model.set_hop(0.37, 0, 1, &array![0, 0, 0], None);
+    model.set_hop(C::new(-0.64, 0.18), 0, 1, &array![1, 0, 0], None);
+    model.set_hop(C::new(0.43, 0.28), 1, 0, &array![0, 1, 0], None);
+    model.set_hop(C::new(-0.12, 0.09), 1, 1, &array![2, 1, 0], None);
+    let drive =
+        FloquetDrive::with_modes(4.7, vec![LightMode::new(1, array![C::ONE, C::I, C::ONE])]);
+
+    // Unequal x/y extents and R_z = 0: the highest order has 18 × 9 × 1 points.
+    // One mixed-order prefix, two independent order-two plans, then a singleton.
+    let requests = [(1, 1), (3, 1), (2, 1), (3, 1), (2, 2), (2, 1), (3, 2)];
+    assert_matches_standalone(&model, &drive, &requests);
+
+    let options = FloquetEffectiveOptions::new()
+        .with_order(3)
+        .with_harmonic_max(2);
+    let [serial, parallel] = [1, 4].map(|n| {
+        let pool = ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        pool.install(|| model.floquet_effective_model(&drive, Some(&options)))
+            .unwrap()
+    });
+    assert_eq!(parallel.hamR, serial.hamR);
+    assert!(
+        (&parallel.ham - &serial.ham)
+            .iter()
+            .all(|z| z.norm() < 2e-11)
+    );
+    super::kspace_tests::assert_matches_oracle("thin xy slab", &model, &parallel, &drive, 3, 2);
+}
+
+#[test]
 fn sweep_matches_standalone_with_position_only_rows() {
     let mut model = model::<HasRMatrix>();
     model.set_hop(0.0, 0, 1, &array![1, 1], None);

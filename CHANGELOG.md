@@ -144,6 +144,9 @@
   at fixed cutoff can extract partial sums from one highest-order recurrence;
   other compatible requests can share forward FFT slices. Each output retains
   its own hopping support.
+- Parallelize independent Floquet k points when the last spatial axis exposes
+  too few slices for MKL/OpenBLAS workers. Reuse a single transformed slice
+  and a budgeted scratch table per k range; keep Netlib matrix products serial.
 - Export `CollinearModel<DIM, R>` at the crate root. Its owned constructor
   validates two `Model<false, DIM, R>` channels and requires exactly matching
   lattices and ordered atom lists, including orbital IDs and optional moments,
