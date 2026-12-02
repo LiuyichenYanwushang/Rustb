@@ -1,6 +1,5 @@
-//! Public recursive-model checks. The direct-k comparison bypasses the spatial
-//! FFT and samples the physical time dependence independently of the link cache.
-//! The kernel's separate BCH/Sambe tests check the recurrence itself.
+//! Public effective-model checks against literal low-order matrices and a
+//! formal exponential expansion of independently sampled time harmonics.
 
 use super::{FloquetDrive, FloquetEffectiveOptions, LightMode};
 use crate::{
@@ -120,11 +119,24 @@ fn time_harmonics<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     out
 }
 
+fn formal_model(harmonics: &Array3<C>, order: usize, omega: f64) -> Array2<C> {
+    let coefficients = super::kspace::formal_effective(harmonics, order);
+    let mut sum = coefficients[0].clone();
+    for (n, coefficient) in coefficients.iter().enumerate().skip(1) {
+        sum.scaled_add(C::from(omega.powi(-(n as i32))), coefficient);
+    }
+    sum
+}
+
 fn distance(a: &Array2<C>, b: &Array2<C>) -> f64 {
     assert_eq!(a.dim(), b.dim());
     a.iter()
         .zip(b)
-        .map(|(a, b)| (*a - *b).norm())
+        .map(|(a, b)| {
+            let delta = (*a - *b).norm();
+            assert!(delta.is_finite(), "nonfinite matrix entries: {a} vs {b}");
+            delta
+        })
         .fold(0.0, f64::max)
 }
 
@@ -214,11 +226,11 @@ fn recursive_degree_five_and_six_fft_matches_arbitrary_k_hamiltonians() {
     let model = fixture::<NoRMatrix>();
     let drive = drive();
     let mut previous = model
-        .floquet_effective_recursive_model(&drive, Some(&options(3, 2)))
+        .floquet_effective_model(&drive, Some(&options(3, 2)))
         .unwrap();
     for order in [4, 5] {
         let out = model
-            .floquet_effective_recursive_model(&drive, Some(&options(order, 2)))
+            .floquet_effective_model(&drive, Some(&options(order, 2)))
             .unwrap();
         assert_structure(&model, &out, order + 1);
         let edge = out
@@ -247,14 +259,7 @@ fn recursive_degree_five_and_six_fft_matches_arbitrary_k_hamiltonians() {
             array![0.411, 0.137],
         ] {
             let harmonics = time_harmonics(&model, &drive, &k, 2);
-            let expected = harmonics.index_axis(Axis(0), 2).to_owned()
-                + super::kspace::recursive_correction_onek(
-                    harmonics.view(),
-                    order,
-                    2,
-                    drive.omega0_ev,
-                )
-                .unwrap();
+            let expected = formal_model(&harmonics, order, drive.omega0_ev);
             let actual = out.gen_ham(&k, Gauge::Lattice);
             assert!(
                 distance(&actual, &expected) < 3e-11,
@@ -283,16 +288,22 @@ fn recursive_full_position_coupling_retains_unequal_spin_centres_and_bare_positi
     model.rmatrix[[r, 1, 0, 1]] = C::new(0.13, 0.04);
     model.rmatrix[[s, 1, 1, 0]] = C::new(0.13, -0.04);
     let drive = drive();
-    let out = model
-        .floquet_effective_recursive_model(&drive, Some(&options(5, 2)))
-        .unwrap();
-    assert_structure(&model, &out, 6);
-    for k in [array![0.173, -0.291], array![-0.317, 0.223]] {
+    let samples = [array![0.173, -0.291], array![-0.317, 0.223]].map(|k| {
         let harmonics = time_harmonics(&model, &drive, &k, 2);
-        let expected = harmonics.index_axis(Axis(0), 2).to_owned()
-            + super::kspace::recursive_correction_onek(harmonics.view(), 5, 2, drive.omega0_ev)
-                .unwrap();
-        assert!(distance(&out.gen_ham(&k, Gauge::Lattice), &expected) < 3e-11);
+        (k, harmonics)
+    });
+    for order in [2, 5] {
+        let out = model
+            .floquet_effective_model(&drive, Some(&options(order, 2)))
+            .unwrap();
+        assert_structure(&model, &out, order + 1);
+        for (k, harmonics) in &samples {
+            let expected = formal_model(harmonics, order, drive.omega0_ev);
+            assert!(
+                distance(&out.gen_ham(k, Gauge::Lattice), &expected) < 3e-11,
+                "order {order}, k={k:?}"
+            );
+        }
     }
 }
 
@@ -319,7 +330,7 @@ fn recursive_static_cancelled_zero_cutoff_and_scalar_limits() {
             .floquet_effective_model(&drive, Some(&options(0, 0)))
             .unwrap();
         let out = model
-            .floquet_effective_recursive_model(&drive, Some(&options(5, 2)))
+            .floquet_effective_model(&drive, Some(&options(5, 2)))
             .unwrap();
         assert_structure(&model, &out, 6);
         assert_zero_padded(&baseline, &out);
@@ -331,7 +342,7 @@ fn recursive_static_cancelled_zero_cutoff_and_scalar_limits() {
         .unwrap();
     for (order, h) in [(0, 2), (12, 0)] {
         let out = model
-            .floquet_effective_recursive_model(&drive, Some(&options(order, h)))
+            .floquet_effective_model(&drive, Some(&options(order, h)))
             .unwrap();
         assert_eq!(out.hamR, average.hamR);
         assert_eq!(out.ham, average.ham);
@@ -345,63 +356,197 @@ fn recursive_static_cancelled_zero_cutoff_and_scalar_limits() {
         .floquet_effective_model(&drive, Some(&options(0, 0)))
         .unwrap();
     let out = scalar
-        .floquet_effective_recursive_model(&drive, Some(&options(5, 2)))
+        .floquet_effective_model(&drive, Some(&options(5, 2)))
         .unwrap();
     assert_structure(&scalar, &out, 6);
     assert_zero_padded(&average, &out);
 }
 
 #[test]
-fn recursive_and_optimized_paths_share_the_input_cutoff() {
+fn static_output_adds_a_zero_origin_without_shifting_the_hoppings() {
+    let mut model =
+        Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.25]], None).unwrap();
+    model.set_hop(C::new(0.4, -0.7), 0, 1, &array![1], None);
+    let plus = find_R(&model.hamR, &array![1]).unwrap();
+    let minus = find_R(&model.hamR, &array![-1]).unwrap();
+    model.ham = model.ham.select(Axis(0), &[plus, minus]);
+    model.hamR = array![[1], [-1]];
+    let out = model
+        .floquet_effective_model(&FloquetDrive::new(2.0), None)
+        .unwrap();
+    assert_eq!(out.hamR, array![[0], [-2], [-1], [1], [2]]);
+    for (i, row) in out.hamR.outer_iter().enumerate() {
+        let block = out.ham.index_axis(Axis(0), i);
+        if let Some(source) = find_R(&model.hamR, &row.to_owned()) {
+            assert_eq!(block, model.ham.index_axis(Axis(0), source));
+        } else {
+            assert!(block.iter().all(|&z| z == C::ZERO));
+        }
+    }
+    let mean = model
+        .floquet_effective_model(&FloquetDrive::new(2.0), Some(&options(0, 2)))
+        .unwrap();
+    assert_eq!(mean.hamR, array![[0], [-1], [1]]);
+    assert_eq!(
+        mean.ham.index_axis(Axis(0), 1),
+        model.ham.index_axis(Axis(0), 1)
+    );
+    assert_eq!(
+        mean.ham.index_axis(Axis(0), 2),
+        model.ham.index_axis(Axis(0), 0)
+    );
+}
+
+#[test]
+fn recursive_order_two_scalar_ignores_overflow_in_unused_ac_harmonics() {
+    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+    model.set_hop(C::new(f64::MAX, f64::MAX), 0, 0, &array![1], None);
+    // a(t) = π/4 + 1.9 sin(t) − 0.9 sin(2t). On the +1 link,
+    // (1+i) C_1 ≈ 1.04813 overflows when scaled by MAX, but (1+i) C_0 ≈ 0.32940.
+    let drive = FloquetDrive::with_modes(
+        1.0,
+        vec![
+            LightMode::new(0, array![C::new(std::f64::consts::FRAC_PI_4, 0.0)]),
+            LightMode::new(1, array![C::new(0.0, 1.9)]),
+            LightMode::new(2, array![C::new(0.0, -0.9)]),
+        ],
+    );
+    let cache = model
+        .effective_harmonics_for_window(&drive, 1, true)
+        .unwrap();
+    let reverse = find_R(&model.hamR, &array![-1]).unwrap();
+    assert!(!cache.harmonic_blocks(-1)[[reverse, 0, 0]].is_finite());
+    let average = model
+        .floquet_effective_model(&drive, Some(&options(0, 0)))
+        .unwrap();
+    let out = model
+        .floquet_effective_model(&drive, Some(&options(2, 1)))
+        .unwrap();
+    assert_structure(&model, &out, 3);
+    assert_zero_padded(&average, &out);
+}
+
+#[test]
+fn fourth_order_mode_resolved_sums_independent_one_mode_expansions() {
     let model = fixture::<NoRMatrix>();
     let drive = drive();
-    let implicit = model
-        .floquet_effective_recursive_model(&drive, None)
+    let k = array![0.19, -0.27];
+    let bare = model.gen_ham(&k, Gauge::Lattice);
+    let mut expected = bare.clone();
+    let mut fourth = Array2::<C>::zeros(bare.dim());
+    for mode in &drive.modes {
+        let single = FloquetDrive::with_modes(drive.omega0_ev, vec![mode.clone()]);
+        let input = time_harmonics(&model, &single, &k, 2);
+        let coefficients = super::kspace::formal_effective(&input, 4);
+        expected -= &bare;
+        for (n, coefficient) in coefficients.iter().enumerate() {
+            expected.scaled_add(C::from(drive.omega0_ev.powi(-(n as i32))), coefficient);
+        }
+        fourth.scaled_add(C::from(drive.omega0_ev.powi(-4)), &coefficients[4]);
+    }
+    assert!(
+        fourth.iter().any(|z| z.norm() > 1e-7),
+        "fixture must distinguish orders three and four"
+    );
+    let resolved = model
+        .floquet_effective_mode_resolved_model(&drive, Some(&options(4, 2)))
         .unwrap();
-    let explicit = model
-        .floquet_effective_recursive_model(&drive, Some(&options(1, 2)))
-        .unwrap();
-    assert_eq!(implicit.hamR, explicit.hamR);
-    assert_eq!(implicit.ham, explicit.ham);
-    // Both entry points define harmonic_max as an input cutoff, so the two
-    // independent implementations must agree at every order and cutoff instead
-    // of only after h converges.
+    assert_structure(&model, &resolved, 5);
+    let error = distance(&resolved.gen_ham(&k, Gauge::Lattice), &expected);
+    assert!(error < 2e-10, "fourth-order mode sum: {error:e}");
+}
+
+#[test]
+fn fft_matches_literal_input_cutoffs() {
+    let model = fixture::<NoRMatrix>();
+    let drive = drive();
+    // A (2N+3)² periodic lattice cannot wrap any degree-(N+1) path onto
+    // another output displacement. At supercell Γ an individual matrix entry
+    // of the literal formula therefore gives a primitive hopping directly:
+    // no inverse transform or cancellation against the bare H_0 is needed.
     for order in 0..=3 {
-        for h in [1_isize, 2, 3] {
-            let optimized = model
+        let side = (2 * order + 3) as isize;
+        let cell = model
+            .make_supercell(&array![[side as f64, 0.0], [0.0, side as f64]])
+            .unwrap();
+        let copies = (side * side) as usize;
+        let index = |r: [isize; 2]| {
+            (0..copies)
+                .find(|&i| {
+                    (0..2).all(|a| {
+                        (cell.orb[[i, a]] * side as f64 - model.orb[[0, a]]).round() as isize
+                            == r[a].rem_euclid(side)
+                    })
+                })
+                .unwrap()
+        };
+        let origin = index([0, 0]);
+        for h in [1, 2, 3] {
+            let output = model
                 .floquet_effective_model(&drive, Some(&options(order, h)))
                 .unwrap();
-            let recursive = model
-                .floquet_effective_recursive_model(&drive, Some(&options(order, h)))
+            assert_structure(&model, &output, order + 1);
+            let window = if order == 0 { 0 } else { h };
+            let cache = cell
+                .effective_harmonics_for_window(&drive, window, true)
                 .unwrap();
-            assert_eq!(optimized.hamR, recursive.hamR, "order {order} h {h}");
-            // Per-block scale: a global maximum would hide a relative error on
-            // a small block of a model whose largest block is orders larger.
-            for index in 0..optimized.ham.len_of(Axis(0)) {
-                let a = optimized.ham.index_axis(Axis(0), index);
-                let b = recursive.ham.index_axis(Axis(0), index);
-                let scale = a
-                    .iter()
-                    .chain(b.iter())
-                    .map(|z| z.norm())
-                    .fold(0.0_f64, f64::max);
-                let worst = a
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(x, y)| (*x - *y).norm())
-                    .fold(0.0_f64, f64::max);
+            let literal = cell
+                .floquet_effective_ham_onek_lattice(
+                    &array![0.0, 0.0],
+                    &drive,
+                    order,
+                    h,
+                    true,
+                    &cache,
+                )
+                .unwrap();
+            for (r, block) in output.hamR.outer_iter().zip(output.ham.outer_iter()) {
+                let j = index([r[0], r[1]]);
+                let expected = Array2::from_shape_fn((2, 2), |(a, b)| {
+                    literal[[a * copies + origin, b * copies + j]]
+                });
+                let scale = expected.iter().map(|z| z.norm()).fold(0.0, f64::max);
+                let error = distance(&block.to_owned(), &expected);
                 assert!(
-                    worst <= 3e-12 * scale.max(f64::MIN_POSITIVE),
-                    "order {order} h {h} block {index}: {worst:e} (scale {scale:e})"
+                    error <= 3e-12 * scale.max(f64::MIN_POSITIVE),
+                    "order {order} h {h} R={r}: {error:e}, scale {scale:e}"
                 );
             }
         }
     }
-    assert!(
-        model
-            .floquet_effective_model(&drive, Some(&options(4, 2)))
-            .is_err()
-    );
+}
+
+#[test]
+fn recursive_order_two_rejects_unpaired_bare_hopping_without_position_matrix() {
+    let mut model = fixture::<NoRMatrix>();
+    let row = find_R(&model.hamR, &array![1, 0]).unwrap();
+    model.ham[[row, 0, 1]].re += 1.0; // Leave the conjugate at -R unchanged.
+    assert!(matches!(
+        model.floquet_effective_model(&drive(), Some(&options(2, 2))),
+        Err(crate::TbError::InvalidModelInvariant {
+            invariant: "hermitian_hamiltonian",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn recursive_order_two_keeps_an_inexact_bare_adjoint_pair() {
+    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.5]], None).unwrap();
+    model.set_hop(1.0, 0, 1, &array![0], None);
+    model.ham[[0, 1, 0]].re -= 5e-13; // Inside the physical-input tolerance, but not exact.
+    let drive = FloquetDrive::with_modes(1e-8, vec![LightMode::new(1, array![C::from(2.0)])]);
+    let out = model
+        .floquet_effective_model(&drive, Some(&options(2, 1)))
+        .unwrap();
+
+    // The cosine is even: H_-1 = H_1, so their commutator vanishes. The mean
+    // and all cubic products are off-diagonal. Forcing H_-1 = H_1† instead
+    // gives diagonal magnitude J_1(1)^2 * (1 - (1 - 5e-13)^2) / W ≈ 1.9e-5.
+    for i in 0..2 {
+        let diagonal = out.ham[[0, i, i]];
+        assert!(diagonal.norm() < 1e-7, "spurious diagonal {diagonal}");
+    }
 }
 
 #[test]
@@ -417,9 +562,7 @@ fn recursive_rejects_invalid_and_impossible_requests_without_large_allocations()
         options(1_000, 0),
     ] {
         assert!(
-            model
-                .floquet_effective_recursive_model(&drive, Some(&opts))
-                .is_err(),
+            model.floquet_effective_model(&drive, Some(&opts)).is_err(),
             "{opts:?}"
         );
     }
@@ -435,7 +578,7 @@ fn recursive_rejects_invalid_and_impossible_requests_without_large_allocations()
     ] {
         assert!(
             model
-                .floquet_effective_recursive_model(&bad, Some(&options(5, 2)))
+                .floquet_effective_model(&bad, Some(&options(5, 2)))
                 .is_err()
         );
     }
@@ -443,7 +586,7 @@ fn recursive_rejects_invalid_and_impossible_requests_without_large_allocations()
     unrepresentable.omega0_ev = f64::from_bits(1);
     assert!(
         model
-            .floquet_effective_recursive_model(&unrepresentable, Some(&options(5, 2)))
+            .floquet_effective_model(&unrepresentable, Some(&options(5, 2)))
             .is_err()
     );
     // Five input blocks, but a 2D FFT bounding grid far beyond 64 GiB.
@@ -455,7 +598,7 @@ fn recursive_rejects_invalid_and_impossible_requests_without_large_allocations()
         mode.a_complex.mapv_inplace(|z| z / 100_000.0);
     }
     let error = wide
-        .floquet_effective_recursive_model(&weak, Some(&options(5, 2)))
+        .floquet_effective_model(&weak, Some(&options(5, 2)))
         .unwrap_err()
         .to_string();
     assert!(
@@ -472,27 +615,35 @@ fn recursive_effective_cost_probe() {
     use std::{hint::black_box, time::Instant};
     let model = fixture::<NoRMatrix>();
     let drive = drive();
-    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
-        println!("2 states, {} input rows, one Rayon thread; pin BLAS to one thread", model.hamR.nrows());
-        println!("old order3 h=2 reads input ±6 with generator windows ±2/±4; recursive h=2 reads input ±2 (not identical truncations)");
-        for (recursive, order) in [(false, 3), (true, 3), (true, 4), (true, 5)] {
-            let solve = || if recursive {
-                model.floquet_effective_recursive_model(&drive, Some(&options(order, 2)))
-            } else {
-                model.floquet_effective_model(&drive, Some(&options(order, 2)))
-            }.unwrap();
-            let warm = solve();
-            let rows = warm.hamR.nrows();
-            black_box(warm);
-            let mut times = Vec::new();
-            for _ in 0..3 {
-                let start = Instant::now();
-                black_box(solve());
-                times.push(start.elapsed());
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            println!(
+                "2 states, {} input rows, one Rayon thread; pin BLAS to one thread",
+                model.hamR.nrows()
+            );
+            for order in [3, 4, 5] {
+                let solve = || {
+                    model
+                        .floquet_effective_model(&drive, Some(&options(order, 2)))
+                        .unwrap()
+                };
+                let warm = solve();
+                let rows = warm.hamR.nrows();
+                black_box(warm);
+                let mut times = Vec::new();
+                for _ in 0..3 {
+                    let start = Instant::now();
+                    black_box(solve());
+                    times.push(start.elapsed());
+                }
+                times.sort();
+                println!(
+                    "order={order} h=2 output_rows={rows} median_ms={:.3}",
+                    times[1].as_secs_f64() * 1e3
+                );
             }
-            times.sort();
-            println!("{} order={order} h=2 output_rows={rows} median_ms={:.3}",
-                if recursive { "recursive" } else { "optimized" }, times[1].as_secs_f64() * 1e3);
-        }
-    });
+        });
 }

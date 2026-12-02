@@ -1,17 +1,8 @@
 //! Streaming k-space evaluation of the Floquet effective Hamiltonian.
 //!
-//! The real-space path convolves hopping blocks pairwise, which costs
-//! O(N_R^2) matrix products. Every order-two van Vleck term is instead a
-//! polynomial of bounded degree in the harmonic blocks, so the same operator
-//! can be evaluated on a zero-aliasing k-point grid in O(N_k n^3) products and
-//! transformed back once. This module implements that engine.
-//!
-//! The engine assumes a Hermitian input model: H(R) = H(-R)^dagger, so every
-//! Peierls harmonic satisfies H_-n = H_n^dagger and H_0 = H_0^dagger (up to
-//! coefficient round-off). Both order-two families are evaluated on one
-//! representative of each conjugate pair and completed with its adjoint, which
-//! halves their matrix products. Hand-mutating the public ham blocks to break
-//! that relation is unsupported, exactly as for the real-space path.
+//! A finite-order van Vleck polynomial can be evaluated independently at each
+//! k point on a zero-aliasing spatial grid. The Bernoulli recurrence returns
+//! the correction; the driven time average is added in real space.
 //!
 //! The last resolved axis is sampled in concurrent slices within the memory
 //! budget. Each task owns its harmonic scratch and a disjoint slice of the
@@ -28,7 +19,6 @@ mod grid;
 mod recursive;
 mod sweep;
 mod transform;
-mod vanvleck;
 
 use grid::KspaceGrid;
 
@@ -40,112 +30,69 @@ pub(super) type C = Complex<f64>;
 pub(super) const KSPACE_MEMORY_HARD_LIMIT: u128 = 64 * 1024 * 1024 * 1024;
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
-    /// Assemble on the same translation rows (including r-only rows) and in
-    /// the same order used when building the cache. At order two the cache
-    /// includes +/-2N, although only m and m' in +/-N are summed.
-    pub(super) fn floquet_effective_model_kspace(
-        &self,
-        drive: &FloquetDrive,
-        harmonic_cache: &FloquetHarmonicCache,
-        order: usize,
-        harmonic_max: isize,
-        has_time_dependence: bool,
-    ) -> Result<Model<SPIN, DIM, R>> {
-        let (ham, ham_r) = self.floquet_effective_blocks_kspace(
-            drive,
-            harmonic_cache,
-            (order, harmonic_max),
-            has_time_dependence,
-            false,
-            None,
-            None,
-        )?;
-        self.floquet_effective_output(ham, ham_r)
+    fn effective_plan(&self, order: usize, h: isize) -> Result<recursive::Plan> {
+        check_effective_harmonic_max(h)?;
+        recursive::Plan::new(order, effective_cache_max(order, h), self.nsta())
     }
 
-    /// Mode-resolved correction; subtract bare H from H_0 before adding the
-    /// dynamic terms, so they are not rounded away against the bare model.
-    pub(super) fn floquet_effective_delta_kspace(
-        &self,
-        drive: &FloquetDrive,
-        harmonic_cache: &FloquetHarmonicCache,
-        order: usize,
-        harmonic_max: isize,
-        has_time_dependence: bool,
-    ) -> Result<(Array3<C>, Array2<isize>)> {
-        self.floquet_effective_blocks_kspace(
-            drive,
-            harmonic_cache,
-            (order, harmonic_max),
-            has_time_dependence,
-            true,
-            None,
-            None,
-        )
+    pub(super) fn validate_effective_request(&self, order: usize, h: isize) -> Result<()> {
+        self.effective_plan(order, h).map(drop)
     }
 
-    pub(super) fn floquet_effective_recursive_kspace(
+    fn workspace_for_cache(&self, bytes: u128, order: usize) -> Result<SweepWorkspace> {
+        Ok(SweepWorkspace {
+            requests: 1,
+            cache_bytes: recursive_retained_bytes(
+                bytes,
+                self.hamR.nrows(),
+                DIM,
+                order,
+                R::HAS_RMATRIX,
+            )?,
+            has_position: R::HAS_RMATRIX,
+        })
+    }
+
+    /// A mode-resolved caller subtracts bare H from the driven mean *before*
+    /// adding the recurrence's correction, to preserve small differences.
+    pub(super) fn floquet_effective_blocks(
         &self,
         drive: &FloquetDrive,
         options: &FloquetEffectiveOptions,
-    ) -> Result<Model<SPIN, DIM, R>> {
-        check_effective_harmonic_max(options.harmonic_max)?;
+        subtract_bare: bool,
+    ) -> Result<(Array3<C>, Array2<isize>)> {
         if options.target_hamR.is_some() {
             return Err(TbError::Other(
-                "the recursive Floquet model determines its own support; target_hamR is unsupported".into(),
+                "the Floquet model determines its own support; target_hamR is unsupported".into(),
             ));
         }
-        let plan = recursive::Plan::new(options.order, options.harmonic_max, self.nsta())?;
         let has_ac = drive_has_ac_components(drive);
-        let used_max = if has_ac && options.order > 0 {
-            options.harmonic_max
+        let used_max = if has_ac {
+            effective_cache_max(options.order, options.harmonic_max)
         } else {
             0
         };
-        let cache_bytes =
-            validate_effective_cache_layout(used_max, self.hamR.nrows(), self.nsta())? as u128;
-        let retained_bytes = recursive_retained_bytes(
-            cache_bytes,
-            self.hamR.nrows(),
-            DIM,
-            options.order,
-            R::HAS_RMATRIX,
-        )?;
+        let bytes = validate_effective_cache_layout(used_max, self.hamR.nrows(), self.nsta())?;
+        let plan = self.effective_plan(options.order, options.harmonic_max)?;
+        self.workspace_for_cache(bytes as u128, options.order)?;
         let cache = self.effective_harmonics_for_window(drive, used_max, has_ac)?;
-        let budget = SweepWorkspace {
-            requests: 1,
-            cache_bytes: retained_bytes,
-            has_position: R::HAS_RMATRIX,
-        };
-        let (ham, ham_r) = self.floquet_effective_blocks_kspace(
-            drive,
-            &cache,
-            (options.order, options.harmonic_max),
-            has_ac,
-            false,
-            Some(budget),
-            Some(&plan),
-        )?;
-        self.floquet_effective_output(ham, ham_r)
+        self.floquet_effective_blocks_kspace(drive, &cache, has_ac, subtract_bare, plan)
     }
 
     fn floquet_effective_blocks_kspace(
         &self,
         drive: &FloquetDrive,
         harmonic_cache: &FloquetHarmonicCache,
-        (order, harmonic_max): (usize, isize),
         has_time_dependence: bool,
         subtract_bare: bool,
-        sweep: Option<SweepWorkspace>,
-        recursion: Option<&recursive::Plan>,
+        mut plan: recursive::Plan,
     ) -> Result<(Array3<C>, Array2<isize>)> {
-        // Both paths treat harmonic_max as an input cutoff, so they read the
-        // same cache window.
-        let used_max = if !has_time_dependence || order == 0 {
-            0
-        } else {
-            effective_cache_max(order, harmonic_max)
-        };
+        let (order, harmonic_max) = plan.key();
+        let used_max = if has_time_dependence { harmonic_max } else { 0 };
+        let budget = self.workspace_for_cache(
+            harmonic_cache.blocks.len() as u128 * size_of::<C>() as u128,
+            order,
+        )?;
         self.validate_kspace_cache(harmonic_cache, used_max)?;
         let slots = (2 * used_max + 1) as usize;
         let nsta = self.nsta();
@@ -159,65 +106,53 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let has_corrections =
             nsta > 1 && first_active_harmonic(harmonic_cache, harmonic_max.min(used_max)).is_some();
         if !has_corrections {
-            let mut ham_r = if degree == 1 {
+            let support = if degree == 1 {
                 self.hamR.select(Axis(0), &rows)
             } else {
-                blocks::zero_padded_support::<DIM>(
-                    &self.hamR,
-                    degree,
-                    sweep.map(|sweep| {
-                        move |rows| sweep.check_static_support_growth(rows, nsta, DIM)
-                    }),
-                )?
+                blocks::zero_padded_support::<DIM>(&self.hamR, degree, |rows| {
+                    budget.check_static_support_growth(rows, nsta, DIM)
+                })?
             };
-            if let Some(sweep) = sweep {
-                let missing_origin = !ham_r.outer_iter().any(|row| row.iter().all(|&r| r == 0));
-                let output_rows = ham_r.nrows() + usize::from(missing_origin);
-                sweep.check_static_output(output_rows, nsta, DIM)?;
-            }
-            let mut ham = Array3::<C>::zeros((ham_r.nrows(), nsta, nsta));
-            let mut out = ham_r.outer_iter().zip(ham.outer_iter_mut()).peekable();
-            for &ir in &rows {
-                let row = self.hamR.row(ir);
-                while out
-                    .peek()
-                    .is_some_and(|(r, _)| r.iter().cmp(row.iter()).is_lt())
-                {
-                    out.next();
+            // Allocate directly in origin-first order. The input support need
+            // not contain the origin; never grow or reorder the dense output.
+            let origin = support.outer_iter().position(|r| r.iter().all(|&x| x == 0));
+            let output_rows = support.nrows() + usize::from(origin.is_none());
+            budget.check_static_output(output_rows, nsta, DIM)?;
+            let mut ham = Array3::<C>::zeros((output_rows, nsta, nsta));
+            let mut ham_r = Array2::zeros((output_rows, DIM));
+            let mut inputs = rows.iter().copied().peekable();
+            let mut next_row = 1;
+            for (index, row) in support.outer_iter().enumerate() {
+                let dst = if Some(index) == origin {
+                    0
+                } else {
+                    let dst = next_row;
+                    next_row += 1;
+                    dst
+                };
+                ham_r.row_mut(dst).assign(&row);
+                if let Some(ir) = inputs.next_if(|&ir| self.hamR.row(ir) == row) {
+                    let mut target = ham.index_axis_mut(Axis(0), dst);
+                    target.assign(&h0.index_axis(Axis(0), ir));
+                    if subtract_bare {
+                        target -= &self.ham.index_axis(Axis(0), ir);
+                    }
                 }
-                let (_, mut target) = out.next().ok_or_else(|| {
-                    TbError::Other("the static Floquet support lost an input row".into())
-                })?;
-                target.assign(&h0.index_axis(Axis(0), ir));
-                if subtract_bare {
-                    target -= &self.ham.index_axis(Axis(0), ir);
-                }
             }
-            drop(out);
-            place_origin_first(&mut ham, &mut ham_r)?;
+            if inputs.next().is_some() {
+                return Err(TbError::Other(
+                    "the static Floquet support lost an input row".into(),
+                ));
+            }
+            drop(support);
             enforce_real_space_hermiticity(&mut ham, &ham_r)?;
             return Ok((ham, ham_r));
         }
+        plan.paired_fft =
+            order == 2 && self.paired_order_two_fft(harmonic_cache, used_max, &rows)?;
         let grid = KspaceGrid::for_polynomial(&self.hamR, DIM, degree)?;
-        let concurrent_slabs = if let Some(plan) = recursion {
-            let (slabs, bytes) =
-                workspace_slab_limit(&grid, slots, nsta, plan.scratch_blocks, 0, sweep);
-            if slabs == 0 {
-                return Err(TbError::Other(format!(
-                    "recursive Floquet FFT needs about {:.1} GiB with one slab; reduce order, harmonic_max, or spatial support",
-                    bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                )));
-            }
-            slabs
-        } else {
-            workspace_concurrency(
-                &grid,
-                slots,
-                nsta,
-                Some(if order == 3 { harmonic_max as usize } else { 0 }),
-                sweep,
-            )?
-        };
+        let concurrent_slabs =
+            workspace_concurrency(&grid, slots, nsta, plan.scratch_blocks, Some(budget))?;
         let mut accumulator = self.effective_accumulator(order, harmonic_max)?;
         inverse_polynomial(
             &grid,
@@ -225,7 +160,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             slots,
             concurrent_slabs,
             &mut accumulator,
-            |kz, mut harmonics, assembled| {
+            |kz, mut harmonics, assembled, table| {
                 transform::slice_harmonics_into(
                     harmonic_cache,
                     used_max,
@@ -233,20 +168,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     &grid,
                     kz,
                     harmonics.view_mut(),
+                    plan.paired_fft,
                 )?;
-                if let Some(plan) = recursion {
-                    plan.assemble(harmonics.view(), drive.omega0_ev, assembled)
-                } else {
-                    vanvleck::assemble_pointwise(
-                        harmonics.view(),
-                        harmonic_max,
-                        order,
-                        true,
-                        true,
-                        drive.omega0_ev,
-                        assembled,
-                    )
-                }
+                plan.assemble_slab(harmonics.view(), drive.omega0_ev, assembled, table)
             },
         )?;
         self.finish_effective_correction(accumulator, &rows, h0, subtract_bare)
@@ -278,6 +202,33 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             ));
         }
         Ok(())
+    }
+
+    fn paired_order_two_fft(
+        &self,
+        cache: &FloquetHarmonicCache,
+        h: isize,
+        rows: &[usize],
+    ) -> Result<bool> {
+        // The position cache is paired by construction. In the scalar-link
+        // cache, reversed rows on the sorted, validated support are −R.
+        if R::HAS_RMATRIX {
+            return Ok(true);
+        }
+        let mut exact = true;
+        for (&ir, &jr) in rows
+            .iter()
+            .zip(rows.iter().rev())
+            .take(rows.len().div_ceil(2))
+        {
+            exact &= self.floquet_hopping_pair_exact(ir, Some(jr))?;
+        }
+        if exact && (1..=h).any(|m| cache.harmonic_blocks(-m).iter().any(|z| !z.is_finite())) {
+            return Err(TbError::Other(
+                "non-finite recursive Floquet harmonic".into(),
+            ));
+        }
+        Ok(exact)
     }
 
     fn sorted_effective_rows(&self) -> Vec<usize> {
@@ -387,7 +338,7 @@ pub(super) fn kspace_anticommutator(
     }
     let dim = ham_r.ncols();
     let grid = KspaceGrid::for_polynomial(ham_r, dim, 2)?;
-    let concurrent_slabs = workspace_concurrency(&grid, 2, nsta, None, None)?;
+    let concurrent_slabs = workspace_concurrency(&grid, 2, nsta, 0, None)?;
     let (support_box, support) = blocks::quadratic_support(ham_r, dim)?;
     let mut accumulator = blocks::DenseBlocks::new(support_box, support, nsta, dim)?;
     inverse_polynomial(
@@ -396,7 +347,7 @@ pub(super) fn kspace_anticommutator(
         2,
         concurrent_slabs,
         &mut accumulator,
-        |kz, scratch, mut assembled| {
+        |kz, scratch, mut assembled, _: &mut ()| {
             let (mut left, mut right) = scratch.split_at(Axis(0), 1);
             let mut left = left.index_axis_mut(Axis(0), 0);
             let mut right = right.index_axis_mut(Axis(0), 0);
@@ -421,7 +372,7 @@ pub(super) fn kspace_anticommutator(
 /// Allocation-free preflight: sorting and the grid/support clone precede the
 /// full static/FFT budget checks. Reserve them before constructing the cache.
 /// The position remapping index and Bernoulli vector also remain live later.
-fn recursive_retained_bytes(
+pub(super) fn recursive_retained_bytes(
     cache_bytes: u128,
     input_rows: usize,
     dim: usize,
@@ -455,28 +406,15 @@ fn workspace_concurrency(
     grid: &KspaceGrid,
     slots: usize,
     nsta: usize,
-    van_vleck: Option<usize>,
+    scratch_blocks: u128,
     sweep: Option<SweepWorkspace>,
 ) -> Result<usize> {
-    // Include the two products and the two scaled inputs of the extreme-range
-    // second-order retry, even when cubic normalization scratch is live.
-    let scratch_blocks = match van_vleck {
-        None => 0,
-        Some(0) => 7,
-        Some(h) => 8 * h as u128 + 13,
-    };
-    let views = if van_vleck.is_some() {
-        size_of::<ArrayViewMut2<'_, C>>() as u128
-    } else {
-        0
-    };
-    let (slabs, one_slab_bytes) =
-        workspace_slab_limit(grid, slots, nsta, scratch_blocks, views, sweep);
+    let (slabs, one_slab_bytes) = workspace_slab_limit(grid, slots, nsta, scratch_blocks, sweep);
     if slabs > 0 {
         return Ok(slabs);
     }
     Err(TbError::Other(format!(
-        "the k-space convolution needs about {:.1} GiB with one slab; reduce the support, harmonic cutoff, or order",
+        "the k-space FFT exceeds the memory budget: needs about {:.1} GiB with one slab; reduce the support, harmonic cutoff, or order",
         one_slab_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     )))
 }
@@ -510,9 +448,10 @@ impl SweepWorkspace {
         let ham = rows.saturating_mul(block);
         let metadata =
             rows * (dim as u128 * size_of::<isize>() as u128 + size_of::<usize>() as u128);
-        // Origin-first reordering can temporarily copy the full Hamiltonian.
+        // While filling the origin-first output we also hold its sorted row
+        // labels. No second Hamiltonian is needed for reordering.
+        let sorted_rows = rows * dim as u128 * size_of::<isize>() as u128;
         // A nonzero conjugate pair can use five temporary matrices.
-        let reorder = ham.saturating_add(metadata);
         let hermiticity = block
             .saturating_mul(if rows > 1 { 5 } else { 3 })
             .saturating_add(rows * (size_of::<usize>() + size_of::<bool>()) as u128);
@@ -525,7 +464,7 @@ impl SweepWorkspace {
             .cache_bytes
             .saturating_add(ham)
             .saturating_add(metadata)
-            .saturating_add(reorder.max(hermiticity).max(position));
+            .saturating_add(sorted_rows.max(hermiticity).max(position));
         if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
             return Err(TbError::Other(format!(
                 "the Floquet sweep needs about {:.1} GiB for its harmonic cache and static output; reduce the support or harmonic cutoff",
@@ -542,7 +481,6 @@ fn workspace_slab_limit(
     slots: usize,
     nsta: usize,
     scratch_blocks: u128,
-    views_per_point: u128,
     sweep: Option<SweepWorkspace>,
 ) -> (usize, u128) {
     let requests = sweep.map_or(1, |batch| batch.requests as u128);
@@ -578,20 +516,12 @@ fn workspace_slab_limit(
     // Reference Netlib uses process globals. Do not overlap its matrix products
     // across slabs, although the transforms themselves can still use Rayon.
     let max_slabs = (grid.slices() as u128).min(if netlib { 1 } else { threads });
-    // Both solvers write straight to their correction grids. Each sweep slab
-    // additionally holds its pointwise kernel's sorted request descriptors.
-    let descriptors = if requests > 1 {
-        requests * size_of::<(isize, usize, usize)>() as u128
-    } else {
-        0
-    };
+    // Each slab holds its harmonics and at most one recursion table, regardless
+    // of the number of points in the slab or requests in the batch.
     let per_slab = lanes
-        .saturating_mul(
-            (slots as u128)
-                .saturating_mul(block_bytes)
-                .saturating_add(views_per_point),
-        )
-        .saturating_add(descriptors);
+        .saturating_mul(slots as u128)
+        .saturating_add(scratch_blocks)
+        .saturating_mul(block_bytes);
     let in_slice_axis = (0..grid.slice_axes())
         .map(|d| grid.axis_len(d))
         .max()
@@ -608,23 +538,10 @@ fn workspace_slab_limit(
         0
     };
     let estimate = |slabs: u128| {
-        let points_in_flight = lanes * slabs;
-        let workers = if netlib {
-            1
-        } else {
-            threads.min(points_in_flight)
-        };
-        let front_fft = (threads + 2 * slabs)
+        let front_fft = (3 * slabs)
             .saturating_mul(in_slice_axis)
             .saturating_mul(fft_bytes);
-        let assemble = per_slab
-            .saturating_mul(slabs)
-            .saturating_add(
-                workers
-                    .saturating_mul(scratch_blocks)
-                    .saturating_mul(block_bytes),
-            )
-            .saturating_add(front_fft);
+        let assemble = per_slab.saturating_mul(slabs).saturating_add(front_fft);
         base.saturating_add(assemble.max(inverse).max(position))
     };
     let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
@@ -638,13 +555,13 @@ fn workspace_slab_limit(
 
 /// Give each task a disjoint part of the output grid and one reusable buffer
 /// for the input harmonic slab. The full harmonic volume is never stored.
-fn inverse_polynomial(
+fn inverse_polynomial<S: Default>(
     grid: &KspaceGrid,
     nsta: usize,
     scratch_slots: usize,
     concurrent_slabs: usize,
     accumulator: &mut blocks::DenseBlocks,
-    assemble: impl Fn(usize, ArrayViewMut4<'_, C>, ArrayViewMut3<'_, C>) -> Result<()> + Sync,
+    assemble: impl Fn(usize, ArrayViewMut4<'_, C>, ArrayViewMut3<'_, C>, &mut S) -> Result<()> + Sync,
 ) -> Result<()> {
     let slices = grid.slices();
     let lanes = grid.points_per_slice();
@@ -663,8 +580,9 @@ fn inverse_polynomial(
         .into_par_iter()
         .try_for_each(|(first, mut part)| -> Result<()> {
             let mut scratch = Array4::zeros((scratch_slots, lanes, nsta, nsta));
+            let mut state = S::default();
             for (i, mut slab) in part.outer_iter_mut().enumerate() {
-                assemble(first + i, scratch.view_mut(), slab.view_mut())?;
+                assemble(first + i, scratch.view_mut(), slab.view_mut(), &mut state)?;
                 transform::inverse_slice_inplace(slab, grid)?;
             }
             Ok(())
@@ -739,17 +657,26 @@ fn recursive_preflight_reserves_indices_before_allocating_the_cache() {
 }
 
 #[cfg(test)]
-pub(super) fn recursive_correction_onek(
-    harmonics: ArrayView3<'_, C>,
-    order: usize,
-    h: isize,
-    omega: f64,
-) -> Result<Array2<C>> {
-    let d = harmonics.shape()[1];
-    let plan = recursive::Plan::new(order, h, d)?;
-    let mut out = Array3::zeros((1, d, d));
-    plan.assemble(harmonics.insert_axis(Axis(1)), omega, out.view_mut())?;
-    Ok(out.index_axis_move(Axis(0), 0))
+pub(super) use recursive::checks::formal_effective;
+
+#[cfg(test)]
+#[test]
+fn recursive_paired_fft_does_not_hide_a_nonfinite_negative_cache_entry() {
+    let mut model =
+        Model::<false, 1>::tb_model(ndarray::array![[1.0]], ndarray::array![[0.0], [0.5]], None)
+            .unwrap();
+    model.set_hop(1.0, 0, 1, &ndarray::array![0], None);
+    let drive = FloquetDrive::with_modes(
+        2.0,
+        vec![LightMode::new(1, ndarray::array![C::new(0.2, 0.0)])],
+    );
+    let mut cache = model
+        .effective_harmonics_for_window(&drive, 1, true)
+        .unwrap();
+    cache.blocks[[0, 0, 1, 0]].re = f64::INFINITY; // Only the skipped -1 side is corrupted.
+    let plan = recursive::Plan::new(2, 1, model.nsta()).unwrap();
+    let result = model.floquet_effective_blocks_kspace(&drive, &cache, true, false, plan);
+    assert!(result.is_err());
 }
 
 #[cfg(test)]
@@ -771,22 +698,29 @@ fn independent_slabs_overlap_on_the_rayon_pool() {
         .build()
         .unwrap();
     pool.install(|| {
-        let slabs = workspace_concurrency(&grid, 1, 1, None, None).unwrap();
+        let slabs = workspace_concurrency(&grid, 1, 1, 0, None).unwrap();
         assert_eq!(slabs, 2);
-        inverse_polynomial(&grid, 1, 1, slabs, &mut accumulator, |k, _, mut out| {
-            if k == 0 || k == grid.slices().div_ceil(2) {
-                let mut count = gate.0.lock().unwrap();
-                *count += 1;
-                gate.1.notify_all();
-                let (count, _) = gate
-                    .1
-                    .wait_timeout_while(count, Duration::from_secs(5), |n| *n < 2)
-                    .unwrap();
-                assert_eq!(*count, 2, "two slices should run concurrently");
-            }
-            out.fill(C::new(2.0, 0.0));
-            Ok(())
-        })
+        inverse_polynomial(
+            &grid,
+            1,
+            1,
+            slabs,
+            &mut accumulator,
+            |k, _, mut out, _: &mut ()| {
+                if k == 0 || k == grid.slices().div_ceil(2) {
+                    let mut count = gate.0.lock().unwrap();
+                    *count += 1;
+                    gate.1.notify_all();
+                    let (count, _) = gate
+                        .1
+                        .wait_timeout_while(count, Duration::from_secs(5), |n| *n < 2)
+                        .unwrap();
+                    assert_eq!(*count, 2, "two slices should run concurrently");
+                }
+                out.fill(C::new(2.0, 0.0));
+                Ok(())
+            },
+        )
         .unwrap();
     });
     let (out, _) = accumulator.finish().unwrap();
@@ -795,23 +729,20 @@ fn independent_slabs_overlap_on_the_rayon_pool() {
 
 #[cfg(test)]
 #[test]
-fn cubic_workspace_counts_parallel_generator_buffers() {
-    if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
-        return;
-    }
+fn one_slice_owns_one_table_regardless_of_pool_size() {
     let input = ndarray::array![[0, 0], [-2, 0], [2, 0]];
     let grid = KspaceGrid::for_polynomial(&input, 2, 4).unwrap();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(16)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        assert_eq!(
-            workspace_concurrency(&grid, 193, 1_000, Some(0), None).unwrap(),
-            1
-        );
-        assert!(workspace_concurrency(&grid, 193, 1_000, Some(32), None).is_err());
-    });
+    assert_eq!(grid.slices(), 1);
+    let plan = recursive::Plan::new(3, 32, 800).unwrap();
+    let estimate = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| workspace_slab_limit(&grid, 65, 800, plan.scratch_blocks, None))
+    };
+    assert_eq!(estimate(1).0, 1);
+    assert_eq!(estimate(1), estimate(16));
 }
 
 #[cfg(test)]
@@ -820,15 +751,20 @@ fn workspace_counts_output_metadata_for_small_matrices() {
     // Test the bounding grid without constructing hundreds of millions of rows.
     let input = ndarray::array![[0, 0], [5_625, 5_625], [-5_625, -5_625]];
     let grid = KspaceGrid::for_polynomial(&input, 2, 2).unwrap();
-    assert!(workspace_concurrency(&grid, 3, 2, None, None).is_err());
+    assert!(workspace_concurrency(&grid, 3, 2, 0, None).is_err());
 }
 
 #[cfg(test)]
 #[test]
-fn workspace_counts_simultaneous_retry_matrices() {
-    let input = ndarray::array![[0]];
-    let grid = KspaceGrid::for_polynomial(&input, 1, 3).unwrap();
-    assert!(workspace_concurrency(&grid, 5, 18_000, Some(0), None).is_err());
+fn workspace_counts_recursive_scratch_alongside_harmonics() {
+    let grid = KspaceGrid::for_polynomial(&ndarray::array![[0]], 1, 3).unwrap();
+    let plan = recursive::Plan::new(2, 1, 8_000).unwrap();
+    let (_, base) = workspace_slab_limit(&grid, 3, 8_000, 0, None);
+    let (_, total) = workspace_slab_limit(&grid, 3, 8_000, plan.scratch_blocks, None);
+    assert_eq!(
+        total - base,
+        plan.scratch_blocks * 8_000u128.pow(2) * size_of::<C>() as u128
+    );
 }
 
 #[cfg(test)]
@@ -840,12 +776,12 @@ fn workspace_counts_only_live_fft_and_pointwise_workers() {
         .unwrap();
     pool.install(|| {
         let grid = KspaceGrid::for_polynomial(&ndarray::array![[0], [12], [-12]], 1, 2).unwrap();
-        assert!(workspace_concurrency(&grid, 2, 4_000, None, None).is_ok());
+        assert!(workspace_concurrency(&grid, 2, 4_000, 0, None).is_ok());
         let grid =
             KspaceGrid::for_polynomial(&ndarray::array![[0], [2_000_000], [-2_000_000]], 1, 2)
                 .unwrap();
         // One matrix element permits just one final-axis FFT lane.
-        assert!(workspace_concurrency(&grid, 2, 1, None, None).is_ok());
+        assert!(workspace_concurrency(&grid, 2, 1, 0, None).is_ok());
     });
 }
 

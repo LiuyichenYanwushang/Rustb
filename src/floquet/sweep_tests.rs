@@ -6,7 +6,7 @@ use ndarray::{Array2, ArrayView2, Axis, array, s};
 use num_complex::Complex64 as C;
 use rayon::ThreadPoolBuilder;
 
-const REQUESTS: [(usize, isize); 11] = [
+const REQUESTS: &[(usize, isize)] = &[
     (1, 4),
     (2, 2),
     (2, 1),
@@ -17,6 +17,10 @@ const REQUESTS: [(usize, isize); 11] = [
     (3, 0),
     (2, 1),
     (3, 2),
+    (4, 1),
+    (4, 3),
+    (4, 1),
+    (5, 0),
     (0, isize::MAX), // The time average must not inflate the shared window.
 ];
 
@@ -45,8 +49,8 @@ fn drive() -> FloquetDrive {
 }
 
 fn assert_mixed_window_changes<R: RMatrixData>(model: &Model<false, 2, R>, drive: &FloquetDrive) {
-    // At h=1, both mixed second-order terms require H_{±2}. Check that
-    // omitting them changes this fixture, using the public Sambe blocks.
+    // The m′=−m=±1 terms involve H_{±2} and must be absent at h=1.
+    // Use the public Sambe blocks to show their inclusion would be detectable.
     let sambe = model
         .floquet_model(drive, &FloquetTruncation::new(1))
         .unwrap();
@@ -58,7 +62,7 @@ fn assert_mixed_window_changes<R: RMatrixData>(model: &Model<false, 2, R>, drive
     assert!(mixed.iter().any(|z| z.norm() > 1e-3));
 }
 
-fn assert_matches_independent<const DIM: usize, R: RMatrixData + Send>(
+fn assert_matches_standalone<const DIM: usize, R: RMatrixData + Send>(
     model: &Model<false, DIM, R>,
     drive: &FloquetDrive,
     requests: &[(usize, isize)],
@@ -118,15 +122,15 @@ fn assert_matches_independent<const DIM: usize, R: RMatrixData + Send>(
 }
 
 #[test]
-fn sweep_matches_independent_without_position() {
+fn sweep_matches_standalone_without_position() {
     let model = model::<NoRMatrix>();
     let drive = drive();
     assert_mixed_window_changes(&model, &drive);
-    assert_matches_independent(&model, &drive, &REQUESTS);
+    assert_matches_standalone(&model, &drive, REQUESTS);
 }
 
 #[test]
-fn sweep_matches_independent_with_position_only_rows() {
+fn sweep_matches_standalone_with_position_only_rows() {
     let mut model = model::<HasRMatrix>();
     model.set_hop(0.0, 0, 1, &array![1, 1], None);
     let plus = find_R(&model.hamR, &array![1, 1]).unwrap();
@@ -143,11 +147,11 @@ fn sweep_matches_independent_with_position_only_rows() {
     );
     let drive = drive();
     assert_mixed_window_changes(&model, &drive);
-    assert_matches_independent(&model, &drive, &REQUESTS);
+    assert_matches_standalone(&model, &drive, REQUESTS);
 }
 
 #[test]
-fn sweep_batches_cubic_windows_with_high_position_harmonic() {
+fn sweep_batches_wide_and_narrow_windows_with_high_position_harmonic() {
     let mut model = Model::<false, 3, HasRMatrix>::tb_model(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [0.23, 0.0, 0.31]],
@@ -170,13 +174,14 @@ fn sweep_batches_cubic_windows_with_high_position_harmonic() {
             LightMode::new(6, array![C::ZERO, C::ZERO, C::new(0.22, 0.33)]),
         ],
     );
-    // h=2 needs H_6 even though 6 is outside both generator windows.
+    // The position-only row has an appreciable H_6: the h=6 run uses it,
+    // but the narrower recursions sharing the same FFT must not read it.
     let sambe = model
         .floquet_model(&drive, &FloquetTruncation::new(3))
         .unwrap();
     let row = find_R(&sambe.hamR, &array![1, 0, 1]).unwrap();
     assert!(sambe.ham[[row, 0, 13]].norm() > 0.1);
-    assert_matches_independent(&model, &drive, &[(3, 4), (3, 2), (3, 3)]);
+    assert_matches_standalone(&model, &drive, &[(3, 6), (3, 2), (3, 4), (3, 2)]);
 }
 
 #[test]
@@ -194,7 +199,7 @@ fn sweep_keeps_forbidden_low_harmonics_exactly_zero() {
     let options = FloquetEffectiveOptions::new()
         .with_order(2)
         .with_harmonic_max(1);
-    let independent = model
+    let standalone = model
         .floquet_effective_model(&drive, Some(&options))
         .unwrap();
 
@@ -205,12 +210,12 @@ fn sweep_keeps_forbidden_low_harmonics_exactly_zero() {
     model
         .floquet_effective_sweep(&drive, &[(2, 1), (1, 2048)], |key, actual| {
             if key == (2, 1) {
-                assert_eq!(actual.hamR, independent.hamR);
+                assert_eq!(actual.hamR, standalone.hamR);
                 for i in 0..2 {
                     assert_eq!(actual.ham[[0, i, i]], model.ham[[0, i, i]]);
-                    assert_eq!(actual.ham[[0, i, i]], independent.ham[[0, i, i]]);
+                    assert_eq!(actual.ham[[0, i, i]], standalone.ham[[0, i, i]]);
                     assert!(
-                        (actual.ham[[0, i, 1 - i]] - independent.ham[[0, i, 1 - i]]).norm() < 2e-11
+                        (actual.ham[[0, i, 1 - i]] - standalone.ham[[0, i, 1 - i]]).norm() < 2e-11
                     );
                 }
                 checked = true;
@@ -222,10 +227,72 @@ fn sweep_keeps_forbidden_low_harmonics_exactly_zero() {
 }
 
 #[test]
+fn sweep_replays_the_completed_prefix_before_a_later_recursion_overflows() {
+    // With onsite support all these orders use the same grid and both-sided
+    // FFT. First-order products fit in f64; higher nested products do not.
+    let mut model = Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
+    model.set_onsite(&array![1.0, -1.0], None);
+    model.set_hop(1.0, 0, 1, &array![0], None);
+    let drive = FloquetDrive::with_modes(1e-110, vec![LightMode::new(1, array![C::ONE])]);
+    let requests = [(1, 2), (1, 1), (4, 2), (1, 2)];
+    let solve = |(order, h)| {
+        model.floquet_effective_model(
+            &drive,
+            Some(
+                &FloquetEffectiveOptions::new()
+                    .with_order(order)
+                    .with_harmonic_max(h),
+            ),
+        )
+    };
+    assert!(solve(requests[0]).is_ok() && solve(requests[1]).is_ok());
+    let numerical_error = solve(requests[2]).unwrap_err().to_string();
+    for stop_in_callback in [false, true] {
+        let mut seen = Vec::new();
+        let err = model
+            .floquet_effective_sweep(&drive, &requests, |key, _| {
+                seen.push(key);
+                if stop_in_callback && seen.len() == 2 {
+                    Err(TbError::Other("prefix callback".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(seen, &requests[..2]);
+        if stop_in_callback {
+            assert!(matches!(err, TbError::Other(s) if s == "prefix callback"));
+        } else {
+            assert_eq!(err.to_string(), numerical_error);
+        }
+    }
+}
+
+#[test]
+fn sweep_order_two_does_not_hide_a_nonfinite_skipped_cache_harmonic() {
+    let model = model::<NoRMatrix>();
+    let drive = drive();
+    let mut cache = model
+        .effective_harmonics_for_window(&drive, 2, true)
+        .unwrap();
+    // Only H_-2 is invalid. A paired transform would overwrite it with H_2†;
+    // the check must stop the h=2 request, but not the preceding h=1 requests.
+    cache.blocks[[0, 0, 1, 0]].re = f64::INFINITY;
+    let requests = [(2, 1), (2, 1), (2, 2), (2, 1)];
+    let mut seen = Vec::new();
+    let result = model.floquet_effective_sweep_kspace(&drive, &cache, true, &requests, |key, _| {
+        seen.push(key);
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(seen, &requests[..2]);
+}
+
+#[test]
 fn sweep_stops_on_callback_error() {
     let mut seen = Vec::new();
     let message = "stop from sweep callback";
-    let result = model::<NoRMatrix>().floquet_effective_sweep(&drive(), &REQUESTS, |key, _| {
+    let result = model::<NoRMatrix>().floquet_effective_sweep(&drive(), REQUESTS, |key, _| {
         seen.push(key);
         if seen.len() == 2 {
             Err(TbError::Other(message.into()))
@@ -280,7 +347,7 @@ fn sweep_rejects_large_static_sumset_before_building_it() {
 fn sweep_validates_requests_before_callbacks_and_skips_empty() {
     let model = model::<NoRMatrix>();
     let drive = drive();
-    for invalid in [(0, -1), (4, 0), (3, isize::MAX), (1, isize::MAX)] {
+    for invalid in [(0, -1), (usize::MAX, 0), (3, isize::MAX), (1, isize::MAX)] {
         let result = model.floquet_effective_sweep(&drive, &[(0, 0), invalid], |key, _| {
             panic!("callback ran for {key:?} despite invalid request {invalid:?}")
         });

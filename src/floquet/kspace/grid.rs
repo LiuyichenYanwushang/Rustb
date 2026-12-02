@@ -22,13 +22,27 @@ impl KspaceGrid {
     /// Build the smallest smooth zero-aliasing grid for a polynomial degree.
     ///
     /// The support holds one translation per row; degree is the polynomial
-    /// degree whose support must be resolved (2 for O(1/W), 3 for O(1/W^2),
-    /// 4 for the cubic O(1/W^3) coefficient).
+    /// degree whose support must be resolved (order + 1 for a driven model).
     pub(super) fn for_polynomial(
         support: &Array2<isize>,
         dim: usize,
         degree: usize,
     ) -> Result<Self> {
+        Ok(Self {
+            shape: Self::shape_for_polynomial(support, dim, degree)?,
+            dim,
+            // Copy only logical rows, not an owned slice's unused backing Vec:
+            // the workspace preflight budgets the logical support size.
+            support: support.to_owned(),
+        })
+    }
+
+    /// Compare sweep grids without copying the translation rows for each probe.
+    pub(super) fn shape_for_polynomial(
+        support: &Array2<isize>,
+        dim: usize,
+        degree: usize,
+    ) -> Result<[usize; 3]> {
         if !(1..=3).contains(&dim) || support.ncols() != dim {
             return Err(TbError::Other(format!(
                 "k-space grid needs 1..=3 translation components, got {} for dim {dim}",
@@ -40,12 +54,15 @@ impl KspaceGrid {
                 "k-space grid requires a positive polynomial degree".into(),
             ));
         }
+        let twice_degree = degree
+            .checked_mul(2)
+            .ok_or_else(|| TbError::Other("k-space grid degree overflows usize".into()))?;
         let mut shape = [1_usize; 3];
         for axis in 0..dim {
             let column = support.column(axis);
             let radius = column.iter().map(|r| r.unsigned_abs()).max().unwrap_or(0);
             let span = radius
-                .checked_mul(2 * degree)
+                .checked_mul(twice_degree)
                 .and_then(|value| value.checked_add(1))
                 .filter(|&value| (value as u128) <= super::KSPACE_MEMORY_HARD_LIMIT / 64)
                 .ok_or_else(|| {
@@ -57,13 +74,7 @@ impl KspaceGrid {
             .into_iter()
             .try_fold(1_usize, usize::checked_mul)
             .ok_or_else(|| TbError::Other("k-space grid point count overflows usize".into()))?;
-        Ok(Self {
-            shape,
-            dim,
-            // Copy only logical rows, not an owned slice's unused backing Vec:
-            // the workspace preflight budgets the logical support size.
-            support: support.to_owned(),
-        })
+        Ok(shape)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -187,7 +198,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_grid_axis_larger_than_the_working_set_limit() {
+    fn rejects_an_unrepresentable_degree_or_axis() {
+        assert!(KspaceGrid::shape_for_polynomial(&array![[0]], 1, usize::MAX).is_err());
         assert!(KspaceGrid::for_polynomial(&array![[isize::MAX / 8]], 1, 2).is_err());
     }
 

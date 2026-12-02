@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ndarray_lapack::eigvalsh_v;
-use ndarray::{Array4, ArrayView2, array};
+use ndarray::{ArrayView2, array};
 use ndarray_linalg::UPLO;
 
 /// Dense noncommuting blocks for one input cutoff: `H_0` is Hermitian and
@@ -159,7 +159,7 @@ fn transformed_coefficient(
     transformed.pop().unwrap()
 }
 
-fn formal_effective(harmonics: &Array3<C>, order: usize) -> Vec<Array2<C>> {
+pub(in crate::floquet) fn formal_effective(harmonics: &Array3<C>, order: usize) -> Vec<Array2<C>> {
     let (slots, d, _) = harmonics.dim();
     let h = slots / 2;
     let mut generators = zero_polynomial(order + 1, h, d);
@@ -182,48 +182,31 @@ fn formal_effective(harmonics: &Array3<C>, order: usize) -> Vec<Array2<C>> {
     effective
 }
 
-fn check_coefficients_through_six(harmonics: &Array3<C>) -> Vec<Array2<C>> {
-    let expected = formal_effective(harmonics, 6);
-    let plan = Plan::new(6, (harmonics.dim().0 / 2) as isize, 3).unwrap();
-    let mut scratch = Scratch::new(&plan, 3);
-    let mut out = Array2::zeros((3, 3));
+fn check_coefficients(harmonics: &Array3<C>, max_order: usize) -> Vec<Array2<C>> {
+    let expected = formal_effective(harmonics, max_order);
     let omega: f64 = 3.25;
-    scratch
-        .solve(&plan, harmonics.view(), omega, &mut out.view_mut())
-        .unwrap();
-    for (n, reference) in expected.iter().enumerate() {
-        // Scratch E_n is homogeneous of degree n+1 in H/W. Compare the
-        // entire unscaled coefficient, not a tiny cumulative remainder.
-        let coefficient = if n < scratch.effective.len() {
-            scratch.effective[n].data.index_axis(Axis(0), 0)
-        } else {
-            scratch.mean.index_axis(Axis(0), 0)
-        };
-        let actual = coefficient.mapv(|z| z * omega.powi(n as i32 + 1));
-        let error = matrix_error(actual.view(), reference.view());
-        assert!(
-            reference.iter().map(|z| z.norm()).fold(0.0, f64::max) > 1e-3,
-            "fixture lost its nonzero order-{n} coefficient"
-        );
-        assert!(error < 2e-12, "order {n}: full coefficient error {error:e}");
-    }
-    for order in 1..=6 {
-        let terminal_plan = Plan::new(order, (harmonics.dim().0 / 2) as isize, 3).unwrap();
-        let mut terminal = Scratch::new(&terminal_plan, 3);
-        terminal
-            .solve(&terminal_plan, harmonics.view(), omega, &mut out.view_mut())
+    let mut out = Array2::zeros((3, 3));
+    for order in 1..=max_order {
+        let plan = Plan::new(order, (harmonics.dim().0 / 2) as isize, 3).unwrap();
+        let mut scratch = Scratch::new(&plan, 3);
+        scratch
+            .solve(&plan, harmonics.view(), 1.0, &mut out.view_mut())
             .unwrap();
-        // Each requested N takes the mean-only terminal path, unlike E_n<N
-        // cached above. Check its full coefficient before any W^-N suppression.
-        let coefficient = terminal
-            .mean
-            .index_axis(Axis(0), 0)
-            .mapv(|z| z * omega.powi(order as i32 + 1));
-        let error = matrix_error(coefficient.view(), expected[order].view());
-        assert!(
-            error < 2e-12,
-            "order {order}: terminal coefficient error {error:e}"
-        );
+        // At W=1, each stored coefficient is unscaled. Check the penultimate E_(N-1) separately from the terminal mean E_N:
+        // an error in their regrouping must not hide in the summed correction.
+        for (n, reference) in expected.iter().take(order + 1).enumerate() {
+            let coefficient = if n == order {
+                scratch.mean.index_axis(Axis(0), 0)
+            } else {
+                scratch.effective[n].data.index_axis(Axis(0), 0)
+            };
+            let error = matrix_error(coefficient, reference.view());
+            assert!(
+                reference.iter().any(|z| z.norm() > 1e-3),
+                "fixture lost its nonzero order-{n} coefficient"
+            );
+            assert!(error < 2e-12, "N={order}, E_{n}: error {error:e}");
+        }
         let mut sum = Array2::zeros((3, 3));
         for (n, coefficient) in expected.iter().enumerate().take(order + 1).skip(1) {
             sum.scaled_add(C::new(omega.powi(-(n as i32)), 0.0), coefficient);
@@ -240,10 +223,10 @@ fn check_coefficients_through_six(harmonics: &Array3<C>) -> Vec<Array2<C>> {
 }
 
 #[test]
-fn hermitian_coefficients_through_six_match_formal_exponentials() {
+fn hermitian_coefficients_through_seven_match_formal_exponentials() {
     let harmonics = fixture();
     assert!(exact_hermitian_series(harmonics.view()));
-    let expected = check_coefficients_through_six(&harmonics);
+    let expected = check_coefficients(&harmonics, 7);
     // Guard the fixture itself: order six must genuinely require B_6/6!,
     // rather than accidentally passing a recurrence truncated after B_4.
     let mut out = Array2::zeros((3, 3));
@@ -264,18 +247,18 @@ fn hermitian_coefficients_through_six_match_formal_exponentials() {
 fn coefficients_through_six_match_formal_exponentials_at_several_cutoffs() {
     // The terminal mean-only window is exactly tight, so the pruned tables must
     // also reproduce the formal series at cutoffs other than the 5-slot fixture.
-    for h in [1_usize, 2, 3] {
+    for h in [1, 3] {
         let harmonics = fixture_at(h);
         assert!(exact_hermitian_series(harmonics.view()), "h = {h}");
-        check_coefficients_through_six(&harmonics);
+        check_coefficients(&harmonics, 6);
     }
 }
 
 #[test]
-fn nonhermitian_coefficients_through_six_match_formal_exponentials() {
+fn nonhermitian_coefficients_match_formal_exponentials() {
     // Break the negative-harmonic adjoint relation and the static block
     // separately, then together. All must use the unprojected generic path.
-    for (negative, static_block) in [(true, false), (false, true), (true, true)] {
+    for (negative, static_block, order) in [(true, false, 6), (false, true, 6), (true, true, 7)] {
         let mut harmonics = fixture();
         if negative {
             harmonics[[0, 0, 1]] += C::new(0.041, -0.027);
@@ -285,37 +268,21 @@ fn nonhermitian_coefficients_through_six_match_formal_exponentials() {
             harmonics[[2, 0, 0]] += C::new(0.0, 0.019);
         }
         assert!(!exact_hermitian_series(harmonics.view()));
-        check_coefficients_through_six(&harmonics);
+        check_coefficients(&harmonics, order);
     }
 }
 
 #[test]
-fn finite_input_orders_one_to_three_match_specialized_kernel() {
+fn signed_frequency_weights_match_formal_exponentials() {
     let harmonics = fixture();
-    let h = 2;
-    for order in 1..=3 {
-        // The optimized assembly needs exactly the +-h input slice, which is
-        // what the recurrence reads as well.
-        for omega in [3.25, -5.0] {
+    let coefficients = formal_effective(&harmonics, 3);
+    for omega in [3.25_f64, -5.0] {
+        let mut expected = Array2::zeros((3, 3));
+        for (order, coefficient) in coefficients.iter().enumerate().skip(1) {
+            expected.scaled_add(C::from(omega.powi(-(order as i32))), coefficient);
             let actual = correction(&harmonics, order, omega);
-            for reuse_adjoint in [false, true] {
-                let mut expected = Array3::zeros((1, 3, 3));
-                super::super::vanvleck::assemble_pointwise(
-                    harmonics.view().insert_axis(Axis(1)),
-                    h as isize,
-                    order,
-                    true,
-                    reuse_adjoint,
-                    omega,
-                    expected.view_mut(),
-                )
-                .unwrap();
-                let error = matrix_error(actual.view(), expected.index_axis(Axis(0), 0));
-                assert!(
-                    error < 2e-13,
-                    "order {order}, W={omega}, adjoint={reuse_adjoint}: {error:e}"
-                );
-            }
+            let error = matrix_error(actual.view(), expected.view());
+            assert!(error < 2e-13, "order {order}, W={omega}: {error:e}");
         }
     }
 }

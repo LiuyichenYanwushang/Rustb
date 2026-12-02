@@ -249,8 +249,8 @@ fn dense_sparse_dense_points_reuse_scratch_in_serial_and_rayon_pools() {
         })
         .collect();
     let d = 3;
-    // Four-thread assembly gives three points per chunk, so every scratch sees
-    // dense -> sparse -> dense, not merely the single-thread fallback.
+    // Within one slab the same scratch sees dense -> sparse -> dense, even
+    // when the caller is running in a multi-thread pool.
     let points = 33;
     for h in 0..=2 {
         let mut input = Array4::zeros((2 * h + 1, points, d, d));
@@ -317,6 +317,69 @@ fn dense_sparse_dense_points_reuse_scratch_in_serial_and_rayon_pools() {
                 );
             }
         }
+    }
+}
+
+// MKL_NUM_THREADS=1 cargo test --release --features intel-mkl-system --lib \
+//     recursive_per_k_timing -- --ignored --nocapture
+// Override RUSTB_RECURSIVE_{ORDER,D,H,SAMPLES}; ORDER=6 defaults to D=20.
+#[cfg(all(
+    not(debug_assertions),
+    any(feature = "intel-mkl-system", feature = "intel-mkl-static")
+))]
+#[test]
+#[ignore = "manual per-k timing; pin MKL_NUM_THREADS=1"]
+fn recursive_per_k_timing() {
+    use std::{hint::black_box, time::Instant};
+
+    let setting = |key: &str, default: usize| {
+        std::env::var_os(format!("RUSTB_RECURSIVE_{key}")).map_or(default, |s| {
+            s.to_str().unwrap().parse::<usize>().expect(key)
+        })
+    };
+    let order = setting("ORDER", 3);
+    let d = setting("D", if order == 6 { 20 } else { 80 });
+    let h = setting("H", 2);
+    let samples = setting("SAMPLES", 7);
+    assert!(order > 0 && d > 0 && h > 0 && samples > 0);
+    let plan = Plan::new(order, h.try_into().unwrap(), d).unwrap();
+    let mut input = dense_series(h, d, 3);
+    impose_parity(&mut input, 1.0);
+    let mut scratch = Scratch::new(&plan, d);
+    let mut out = Array2::zeros((d, d));
+    for mode in ["exact", "generic"] {
+        if mode == "generic" {
+            // One ULP disables adjoint reuse without changing the workload shape.
+            let x = &mut input.data[[0, 0, 0]].re;
+            *x = x.next_up();
+        }
+        assert_eq!(exact_hermitian_series(input.data.view()), mode == "exact");
+        let mut timings = Vec::with_capacity(samples);
+        let mut checksum = 0.0;
+        for rep in 0..=samples {
+            let start = Instant::now();
+            scratch
+                .solve(
+                    &plan,
+                    black_box(input.data.view()),
+                    4.25,
+                    &mut out.view_mut(),
+                )
+                .unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            checksum = black_box(&out).iter().map(|z| z.norm_sqr()).sum::<f64>();
+            assert!(checksum.is_finite());
+            if rep == 0 {
+                eprintln!("{mode} warm-up: {ms:.3} ms (excluded)");
+            } else {
+                timings.push(ms);
+            }
+        }
+        timings.sort_unstable_by(f64::total_cmp);
+        let median = (timings[(samples - 1) / 2] + timings[samples / 2]) / 2.0;
+        eprintln!(
+            "{mode} order={order} d={d} h={h} samples={samples} median={median:.3} ms/k checksum={checksum:.16e}"
+        );
     }
 }
 

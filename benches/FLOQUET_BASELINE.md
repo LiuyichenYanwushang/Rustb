@@ -1,6 +1,7 @@
 # Floquet effective-model baseline (source base a40bfc4)
 
-Status: **complete, measured**. This benchmark change makes no production Floquet or public-API changes
+Historical baseline, **complete and measured** at the source base above, not a
+measurement of the current finite-order kernel. This benchmark change makes no production Floquet or public-API changes
 (`production_floquet_source_changes: false` in [summary.json](target/floquet-baseline-a40bfc4/summary.json.gz)).
 Round archives and representative logs are linked below; per-probe logs follow the documented naming pattern. The results section is
 the mechanically generated table text inserted verbatim.

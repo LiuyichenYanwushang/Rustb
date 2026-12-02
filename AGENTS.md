@@ -370,9 +370,8 @@ pub struct Model<
   storage-free. Do not invent SOC/spin-flips or add a reverse conversion API.
   `make_supercell(&Array2<f64>)` expands both channels with one integer matrix
   and revalidates the shared structural invariant; channel-local hopping and
-  spin-centre data expand independently. `floquet_effective_recursive_model`
-  mirrors the optimized `floquet_effective_model` entry for the experimental
-  Bernoulli recursion, applying it per channel.
+  spin-centre data expand independently. `floquet_effective_model` applies
+  the same finite-order electronic van Vleck expansion to each channel.
 - **`Gauge`**: `Atom` (orbital positions in phase) or `Lattice` (only R vectors).
 - **`RMatrixData`**: Trait — `HasRMatrix` (Deref to Array4) or `NoRMatrix` (ZST, literally no field).
 - **`SpinDirection`**: `X/Y/Z` Pauli matrices; `Option<SpinDirection>::None`
@@ -720,7 +719,7 @@ a(r,t)=\operatorname{Re}\sum_{n>0}a_n e^{+iq\cdot r-in\Omega_0t}.
 Modes with the same temporal harmonic are summed coherently before the
 correction is evaluated.  The method first computes the existing `q = 0`
 baseline—unexpanded in field amplitude and van Vleck through the
-requested inverse-frequency order 0–3—and, when `order >= 1`, adds
+requested finite inverse-frequency order—and, when `order >= 1`, adds
 
 ```math
 \delta_qH_{\rm eff}
@@ -749,9 +748,9 @@ state's own centre `orb[j]`, so spinful models retain independent up/down
 Wannier centres.
 
 The added term is controlled only through `O(A^2 q/W)` and `O(W^-1)` and
-requires both `|a_n · d| << 1` and `|q · d| << 1` on relevant bonds. Orders 2
-and 3 retain the `q = 0` baseline through `O(W^-2)` and `O(W^-3)`, respectively,
-but do not change the linear-`q` term. Here `n_max` is the effective
+requires both `|a_n · d| << 1` and `|q · d| << 1` on relevant bonds. Orders
+above one extend only the `q = 0` baseline, not the linear-`q` term.
+Here `n_max` is the effective
 `harmonic_max`; higher harmonics are omitted from the correction,
 and active nonpositive harmonics are rejected when nonzero `q` and
 `order >= 1` request it.  With `order = 0` no linear-`q` term is added, while
@@ -808,9 +807,10 @@ to `[-W/2, W/2)` with `fold_quasienergy`.
 
 ### van Vleck and spatial convolution
 
-The optimized coherent and mode-resolved effective models keep the same basis
-size and separately truncate van Vleck at order 0–3 in `1/W`. Their time
-average is `H^(0)`. First order is `[H^(-n), H^(n)]/(nW)` summed over
+The coherent model and each mode-resolved contribution keep the input basis
+size and use the finite-order Bernoulli expansion. For one coherent drive the
+order-zero model is the time average `H^(0)`. First order adds
+`[H^(-n), H^(n)]/(nW)` summed over
 `1 <= n <= harmonic_max`. Second order adds
 `[H^(-m), [H^(0), H^(m)]]/(2m²W²)` and
 `[H^(-m'), [H^(m'-m), H^(m)]]/(3mm'W²)`. Every effective-model path defines
@@ -821,9 +821,9 @@ mixed term additionally needs `|m'-m| <= h`, so no term reads an input
 harmonic outside the window and the harmonic cache spans `±h` only. The cutoff
 does not alter `H^(0)`.
 
-`FloquetEffectiveOptions::with_order(3)` adds `K_3/W^3`, the full cubic
-coefficient in the zero-average van Vleck gauge with the following harmonic
-windows. Set `h = harmonic_max` and `V = H(t) - H^(0)`:
+The following closed expression for the cubic coefficient `K_3/W^3` in the
+zero-average van Vleck gauge is a low-order reference, not a production
+backend. Set `h = harmonic_max` and `V = H(t) - H^(0)`:
 
 ```math
 A_m = \frac{H^{(m)}}{m}\quad (0<|m|\le h),
@@ -849,20 +849,18 @@ converge the input truncation itself.
 
 The sole production convolution uses a zero-aliasing spatial FFT for all
 van Vleck terms and the linear-`q` anticommutator; there is no pairwise
-convolution fallback. The origin-first output support can reach double sums
-at order 1, triple sums at order 2, and fourfold Minkowski sums at order 3
-because the `W^-3` coefficient is degree four in the input Hamiltonian
-blocks. The time-grid fallback is only for the link Fourier coefficients,
+spatial convolution fallback. For `h > 0`, output support can reach
+`order + 1`-fold Minkowski sums of the input translations. The time-grid
+fallback is only for the link Fourier coefficients,
 not the spatial FFT.
 
-For `Model::floquet_effective_sweep`, prepare harmonics through the largest
-`h` among the requested `(order, h)` pairs, with `h = harmonic_max`.
+For `Model::floquet_effective_sweep`, prepare input harmonics through the
+widest required cutoff `h` (order zero needs only the mean).
 If the widest window uses the temporal DFT fallback, recompute narrow
 windows with their individual coefficient policy to avoid amplifying DFT
 roundoff. Group consecutive requests with the same FFT grid to share forward
-harmonic slices in memory-bounded batches. Within a batch, reuse low-order
-contractions and evaluate the cubic coefficient per distinct cubic cutoff.
-This uniform-drive sweep leaves the finite-`q` API and Sambe cutoff unchanged.
+harmonic slices in memory-bounded batches. Assemble each request at its own
+order and cutoff; do not reintroduce special low-order commutator sharing.
 
 For `CollinearModel`, apply `floquet_effective_model` independently to both
 channels. In the paired sweep, batch at most two requests and keep the FFT
@@ -879,21 +877,14 @@ negate all quasienergies. The two `W^-2` families have no overall sign flip.
 The linear-q sign follows the midpoint expansion of the `H_n: k→k+q`
 and `H_-n: k→k-q` paths.
 
-### Experimental recursive finite-order van Vleck
+### Finite-order van Vleck recurrence
 
-`Model::floquet_effective_recursive_model(&drive, Option<&FloquetEffectiveOptions>)`
-is a separate inherent method returning the same `Model<SPIN, DIM, R>` type
-and basis size for one coherent uniform drive. It reuses `options.order = N`
-without a fixed formula-order cap; finite orders remain subject to index,
-memory and `f64` guards. The optimized model, linear-`q`, mode-resolved and
-sweep APIs retain their unchanged order-0–3 contract.
-
-Here `harmonic_max = h` is an **input Hamiltonian** cutoff: keep `H_m` for
-`|m| <= h` and set all others to zero, without clipping generated generator
-or full commutator harmonics back to `±h`. The optimized path uses the same
-definition, so for `N <= 3` the two independent implementations agree at equal
-`(N, h)` up to roundoff. Converge `h` separately from `N`; neither is a Sambe
-sector cutoff.
+`Model::floquet_effective_model(&drive, Option<&FloquetEffectiveOptions>)`
+returns `Result<Model<SPIN, DIM, R>>` of the same basis size for one coherent
+uniform drive. For all electronic effective-model APIs, `options.order = N`
+has no fixed formula-order cap; finite orders remain subject to index,
+memory and `f64` guards. Converge input cutoff `h` separately from `N`;
+neither is the Sambe sector cutoff.
 
 Normalize the input as `H/W` and solve for a zero-mean anti-Hermitian `S`.
 With `E = H_eff/W`, `theta = Ω₀t` and `ad_S(X) = [S,X]`, the formal recurrence is
@@ -913,25 +904,25 @@ required even Bernoulli coefficient with `c_2 = 1/12` and
 nested-order commutator coefficients `T[r,n]` rather than enumerate ordered
 compositions. Only `P_0 Phi_N` (the final-order zero harmonic of the recurrence
 right-hand side) is needed: do not cache final-order `T[:,N]`, and keep
-penultimate `T[r,N-1]` with even `r` transient. Convert each nonterminal `Phi_n`
-to `S_(n+1)` in place. Retain the full generated harmonic ranges of every
-required dependency; this pruning does not change the input-cutoff semantics.
-Reuse one scratch table per worker thread across points and assembly calls,
-rebuilt only when `(order, harmonic_max, nsta)` changes, and cache only whether
-each operand block has a nonzero component using an early-exit scan. Deferred cleanup: move table
-ownership to the caller with `Plan::assemble(..., &mut Scratch)` to drop the
-thread-local cache; the parallel chunk path still needs one table per worker,
-and the slice loop plus tests would have to pass it explicitly.
+penultimate `T[r,N-1]` with even `r` transient. Convert earlier `Phi_n` to
+`S_(n+1)` in place. For `N >= 2`, reuse the last generator slot for the
+combined right operand of the terminal `S_1` commutator instead of forming
+`S_N`: `P_0[S_N,V] = P_0[S_1,Phi_(N-1)]`. Retain all generated harmonics
+that can reach the final mean; this pruning does not change the input cutoff.
+Reuse each worker's scratch table across points. Cache only whether each
+operand block has a nonzero component, using an early-exit scan.
 Retain exact zero-block and commutation equality shortcuts as algebraic/performance
 optimizations, not arithmetic-safety checks. The first commutator combines
-unordered harmonic pairs by antisymmetry before matrix multiplication. Enable
-adjoint reuse only for exact raw-input parity (`H_-m = H_m†`), never a
-tolerance-based input projection; preserve the general-complex fallback. Spatial
-FFT roundoff can prevent that exact parity and hence reuse.
+unordered harmonic pairs by antisymmetry before matrix multiplication. A
+physical order-two solve can use exactly paired bare hoppings (the validated
+full-position cache already constructs conjugate pairs): transform `m >= 0`,
+complete `H_-m(k) = H_m(k)†` at the same k and make `H_0(k)` self-adjoint.
+For other FFTs and raw harmonic arrays, retain the exact raw-input parity
+check and general-complex fallback; never project a raw array by tolerance.
 Harmonic convolutions remain full linear convolutions with no time FFT in the
 recursion (the link coefficient DFT fallback is separate). Cost grows with both
-order and harmonic support; do not claim order-independent `O(M²)`, a speedup
-over optimized order three, or convergence of the finite series.
+order and harmonic support; do not claim order-independent `O(M²)`, an
+unconditional speedup or convergence of the finite series.
 
 Reuse the zero-aliasing spatial FFT through polynomial degree `N + 1` for
 `h > 0`, preserving all corresponding Minkowski support layers. Retain input
@@ -950,7 +941,7 @@ minimum-product or per-coefficient finite/minimum guards inside the recurrence.
 Ordinary IEEE subnormal values and underflow are allowed; detection of intermediate
 underflow/overflow loss or cancellation is not guaranteed. A finite result is not
 an accuracy certificate: rescale extreme inputs and check cutoff/order convergence
-independently. These optimizations change no public API and require no new dependencies.
+independently.
 
 ### Graphene circular-light benchmarks (tests in [floquet/tests.rs](<src/floquet/tests.rs>))
 
@@ -975,7 +966,7 @@ closed form gives `C_n(e_l) = J_n(α)e^{i2πnl/3}`.
   not establish its physical sign.
 
 Second-order van Vleck is enabled by `FloquetEffectiveOptions::with_order(2)`
-and cross-validated against both the legacy k-space path and the finite Sambe
+and cross-validated against both a test-only k-space oracle and the finite Sambe
 quasienergy spectrum (the residual changes from `O(Ω⁻²)` to `O(Ω⁻³)`).
 
 ### Key API types
@@ -986,10 +977,9 @@ quasienergy spectrum (the residual changes from `O(Ω⁻²)` to `O(Ω⁻³)`).
 | `FloquetDrive` | `omega0_ev` + `Vec<LightMode>`; builder: `new()`, `with_modes()`, `add_mode()` |
 | `FloquetTruncation` | Finite Sambe only: `new(n_max)`, `n_sector()` = `2n_max+1` (fallible); no user sampling count |
 | `IncidentBasis` | Transverse polarization basis from incident direction |
-| `FloquetEffectiveOptions` | van Vleck controls: `with_order(n)` (optimized APIs: `0..=3`; recursive method: finite orders subject to guards) and `with_harmonic_max(h)` (input cutoff for every effective-model path); defaults are `order = 1`, `harmonic_max = 2` (`with_target_hamR(rs)` is crate-internal, legacy path only) |
+| `FloquetEffectiveOptions` | van Vleck controls: `with_order(n)` (finite order subject to guards) and `with_harmonic_max(h)` (input cutoff); defaults are `order = 1`, `harmonic_max = 2` |
 | `Floquet` trait | `floquet_model` only: build a real-space Sambe `Model`; use ordinary `Model` Hamiltonian/band solvers and `fold_quasienergy` afterwards |
-| `Model::floquet_effective_model` | Inherent method returning same-size effective Model through order 3 |
-| `Model::floquet_effective_recursive_model` | Experimental coherent finite-order Bernoulli recursion returning the same `Model<SPIN, DIM, R>` type; input cutoff only, full generated harmonics |
+| `Model::floquet_effective_model` | Inherent method returning the same-size coherent effective `Model` through the requested finite order |
 | `Model::floquet_effective_sweep` | One coherent uniform drive, explicit `(order, harmonic_max)` pairs; the callback borrows each full `Model` |
 | `Model::floquet_effective_q_model` | Same-size coherent weak-field correction through `O(A^2 q/W)` for one common Cartesian `q` |
 | `Model::floquet_effective_mode_resolved_model` | `H_0 + sum_alpha (H_eff[a_alpha] - H_0)` for mutually incoherent modes; no weights |
@@ -1008,20 +998,21 @@ support. The legacy test-only DFT reference covers orders 0–2 and accepts
 explicit `n_time` and `target_hamR` for cross-checks; the latter must be
 unique and closed under `R -> -R`. Neither option is public. The test-only
 direct k-space oracle (`floquet_effective_ham_onek_lattice`) covers orders
-0–3 and rejects higher orders instead of returning a lower-order expansion;
-the streaming FFT tests compare every optimized order through it.
+0–3 and rejects higher orders instead of returning a lower-order expansion.
+The higher-order recurrence has an independent `exp(S)` series oracle.
 
-**FFT workspace and threading:** OpenBLAS and MKL evaluate disjoint k slices
-in the same Rayon pool. The 64 GiB FFT working-set cap limits how many slices
-can be in flight. Keep harmonic buffers slice-local; for a single request,
-write the assembled correction into one full-grid buffer. Use a batched
-inverse FFT along the final axis, then gather the real-space support once.
-Pin BLAS to one thread
+**FFT workspace and threading:** with OpenBLAS and MKL, assign disjoint ranges
+of k slices to workers within the 64 GiB working-set cap. Reuse harmonic
+buffers across each range. Inside a slice both the FFTs and the recurrence
+over points are serial. For a single request, one full-grid correction feeds
+the inverse along the last physical axis, parallel across independent columns,
+before gathering real-space support. Pin BLAS to one thread
 (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`) to avoid oversubscription.
 With reference Netlib, evaluate one slice at a time and keep pointwise matrix
 products serial to avoid concurrent CBLAS calls; the final-axis FFT can still
-run in parallel. The static effective-model path and Sambe construction are
-unchanged. Support invariants (unique, negation-closed) are validated; builders
+run in parallel. The per-link coefficient build is also serial. Benchmark with
+the current probes rather than inferring a crossover from historical timings.
+Support invariants (unique, negation-closed) are validated; builders
 preserve the required Hermiticity `H(R) = H(-R)†`.
 
 ---

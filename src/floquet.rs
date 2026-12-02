@@ -30,7 +30,7 @@
 //! Taylor expansion and no commutativity assumption on $X$. For
 //! [`crate::NoRMatrix`] the remainder vanishes, giving plain Peierls coupling.
 //! Finite Sambe truncates only the photon sector; the separate van Vleck solver
-//! truncates in inverse frequency and in its outer harmonic window.
+//! truncates in inverse frequency and in its input Hamiltonian harmonics.
 //! Nonzero `q` with [`crate::HasRMatrix`] is not implemented.
 //!
 //! Output models carry undressed input position blocks, with zero blocks on
@@ -208,9 +208,9 @@
 //! +O(W^{-3}).
 //! ```
 //!
-//! This is the `order = 2` expansion. With `order = 3` the model also
-//! retains the cubic van Vleck term, which is of order $W^{-3}$. See
-//! [`Model::floquet_effective_model`] for the harmonic windows.
+//! This shows the expansion through `order = 2`. For higher finite orders,
+//! [`Model::floquet_effective_model`] continues the same van Vleck series
+//! using Bernoulli recursion, subject to index, memory, and arithmetic limits.
 //!
 //! The Fourier blocks `H^{(n)}(k)` follow the coupling selected by the input
 //! model's position data type. Each commutator term
@@ -303,8 +303,8 @@
 //! `LightMode::a_complex` is the complex amplitude of `eA/hbar` in inverse
 //! lattice-length units; its integer harmonic is measured relative to
 //! `FloquetDrive::omega0_ev`. The three effective-model methods take only
-//! [`FloquetEffectiveOptions`] (`order` in 0..=3, `harmonic_max`) and no photon
-//! truncation; [`FloquetTruncation`] controls the Sambe sector count only.
+//! [`FloquetEffectiveOptions`] (finite `order`, input cutoff `harmonic_max`) and
+//! no photon truncation; [`FloquetTruncation`] controls the Sambe sector count only.
 //! Every entry point returns an ordinary real-space model, so the usual
 //! Hamiltonian and band solvers apply. Eigenvalues are unfolded and
 //! gauge-independent; apply [`fold_quasienergy`] and re-sort when folded
@@ -600,48 +600,20 @@ impl IncidentBasis {
     }
 }
 
-/// Optional controls for building a same-size high-frequency Floquet
-/// effective model, shared by [`Model::floquet_effective_model`]
-/// and the crate-internal legacy Peierls reference.
-///
-/// `order` and `harmonic_max` control the high-frequency expansion on both paths.
-/// `target_hamR` (crate-internal) applies only to the legacy path, whose
-/// inverse Fourier transform
-///
-/// $$ t_{\mathrm{eff}}(\mathbf R) =
-/// \frac{1}{N_k}\sum_{\mathbf k}
-/// H_{\mathrm{eff}}(\mathbf k)
-/// e^{-i2\pi\mathbf k\cdot\mathbf R} $$
-///
-/// projects `H_eff(k)` onto the given hopping vectors.  If it is `None`,
-/// the original model's `hamR` is used, keeping the returned model on the
-/// same real-space hopping range as the input model; provide a larger
-/// `target_hamR` when the commutator terms are expected to generate
-/// longer-range effective hoppings.  Every vector must occur exactly once,
-/// and the set must be closed under `R -> -R`, so the inverse-transformed
-/// model can satisfy `H(-R) = H(R)^\dagger`.  The real-space path
-/// determines its own support automatically and rejects a supplied
-/// `target_hamR`.
+/// Inverse-frequency order and input harmonic cutoff for the same-size
+/// electronic effective Hamiltonian. [`Model::floquet_effective_model`]
+/// determines the real-space support automatically.
 #[derive(Clone, Debug)]
 pub struct FloquetEffectiveOptions {
-    /// van Vleck order: `0` is the time average. The optimized entry points
-    /// support `0..=3`; [`Model::floquet_effective_recursive_model`] also accepts
-    /// higher finite orders subject to its memory and arithmetic limits.
+    /// Finite van Vleck order (default `1`); `0` gives the driven time average.
+    /// Electronic models have no fixed order cap, but index, memory, and
+    /// floating-point limits apply. See [`Model::floquet_effective_model`].
     pub order: usize,
-    /// **Input** harmonic cutoff. Defaults to `2`, independently of any Sambe
-    /// photon cutoff.
-    ///
-    /// Every effective-model entry point keeps `H_m` for `|m| <= harmonic_max`
-    /// and sets the rest to zero, so at a finite cutoff the result is the exact
-    /// van Vleck series of that bandlimited `H(t)`. Generated harmonics are
-    /// never clipped back: at order 3 the generator windows still reach
-    /// `harmonic_max` for `A` and twice it for the generated `B`/`C` tables.
-    /// The mixed difference `m'-m` is bounded by the same cutoff.
-    ///
-    /// The cutoff does not affect the time average. The optimized order-0–3 and
-    /// recursive paths share this definition, so at equal `(order,
-    /// harmonic_max)` and `order <= 3` they agree up to round-off. Converge
-    /// `harmonic_max` for the input truncation itself.
+    /// **Input** harmonic cutoff (default `2`): keep `H_m` for
+    /// `|m| <= harmonic_max` and set the other input blocks to zero. Generated
+    /// harmonics are not clipped to this window. The cutoff does not affect
+    /// the time average; converge it independently of the expansion order.
+    /// This is not the Sambe photon cutoff.
     pub harmonic_max: isize,
     /// Optional target real-space hopping vectors for the legacy path's
     /// inverse Fourier transform.  Rejected by the real-space path.
@@ -665,8 +637,7 @@ impl FloquetEffectiveOptions {
         Self::default()
     }
 
-    /// Set the van Vleck order. Optimized entry points support `0..=3`;
-    /// [`Model::floquet_effective_recursive_model`] also supports higher finite orders.
+    /// Set the requested inverse-frequency order of the van Vleck expansion.
     pub fn with_order(mut self, order: usize) -> Self {
         self.order = order;
         self
@@ -823,8 +794,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// ```
     ///
     /// The returned model starts from the ordinary `q = 0` result of
-    /// [`Model::floquet_effective_model`] (including its requested Bessel and
-    /// van Vleck orders) and adds the weak-field correction
+    /// [`Model::floquet_effective_model`] through the requested finite van Vleck
+    /// order and, when `order >= 1`, adds the weak-field correction
     ///
     /// ```math
     /// \delta_q H_{\rm eff}
@@ -841,11 +812,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// displacement; no finite difference of band eigenvectors is used.
     ///
     /// This is a controlled `O(A^2 q / W)` spatial-dispersion correction, not
-    /// an exact finite-wavevector Sambe solver.  The `q = 0` baseline may be
-    /// retained through `O(W^-3)`, but the added `q` term itself is only
-    /// `O(W^-1)`.  The added term requires both `|a_n·d| << 1` and
-    /// `|q·d| << 1` on relevant bonds; the all-orders `q = 0` baseline does not
-    /// remove that weak-field requirement from the derivative itself.
+    /// an exact finite-wavevector Sambe solver. Increasing the inverse-frequency
+    /// order beyond one changes only the `q = 0` baseline. The added term
+    /// requires both `|a_n·d| << 1` and `|q·d| << 1` on relevant bonds,
+    /// even though the uniform baseline is unexpanded in field strength.
     /// It keeps the primitive-cell state count and introduces no photon-sector
     /// or optical-supercell bands.
     ///
@@ -860,15 +830,6 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         drive: &FloquetDrive,
         options: Option<&FloquetEffectiveOptions>,
         wavevector_cartesian: &Array1<f64>,
-    ) -> Result<Model<SPIN, DIM, R>> {
-        self.floquet_effective_q_linear_model(drive, wavevector_cartesian, options)
-    }
-
-    fn floquet_effective_q_linear_model(
-        &self,
-        drive: &FloquetDrive,
-        wavevector_cartesian: &Array1<f64>,
-        options: Option<&FloquetEffectiveOptions>,
     ) -> Result<Model<SPIN, DIM, R>> {
         if wavevector_cartesian.len() != DIM {
             return Err(TbError::DimensionMismatch {
@@ -892,21 +853,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 "floquet_effective_q_model does not support nonzero q with HasRMatrix".into(),
             ));
         }
-        let mut effective = self.floquet_effective_model(drive, options)?;
-
-        let default_options;
-        let options = match options {
-            Some(options) => options,
-            None => {
-                default_options = FloquetEffectiveOptions::default();
-                &default_options
-            }
-        };
+        let defaults = FloquetEffectiveOptions::default();
+        let options = options.unwrap_or(&defaults);
+        let mut effective = self.floquet_effective_model(drive, Some(options))?;
         if options.order == 0 {
             return Ok(effective);
         }
-        let harmonic_max = effective_harmonic_max(options)?;
-        let amplitudes = coherent_positive_harmonic_amplitudes::<DIM>(drive, harmonic_max)?;
+        let amplitudes = coherent_positive_harmonic_amplitudes::<DIM>(drive, options.harmonic_max)?;
         if amplitudes.is_empty() {
             return Ok(effective);
         }
@@ -1070,35 +1023,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         drive: &FloquetDrive,
         options: Option<&FloquetEffectiveOptions>,
     ) -> Result<Model<SPIN, DIM, R>> {
-        let default_options;
-        let options = match options {
-            Some(options) => options,
-            None => {
-                default_options = FloquetEffectiveOptions::default();
-                &default_options
-            }
-        };
+        let defaults = FloquetEffectiveOptions::default();
+        let options = options.unwrap_or(&defaults);
         validate_floquet_drive::<DIM>(drive)?;
-        if options.order > 3 {
-            return Err(TbError::Other(format!(
-                "FloquetEffectiveOptions.order must be 0, 1, 2, or 3, got {}",
-                options.order
-            )));
-        }
-        if let Some(target) = &options.target_hamR {
-            return Err(TbError::Other(format!(
-                "FloquetEffectiveOptions.target_hamR is not supported by the \
-                 real-space path: the effective support is determined \
-                 automatically (got {} target vectors)",
-                target.nrows()
-            )));
-        }
-        effective_harmonic_max(options)?;
-        if R::HAS_RMATRIX {
-            self.validate()?;
-            self.validate_floquet_position()?;
-        }
-        let nsta = self.nsta();
         let active_modes = drive
             .modes
             .iter()
@@ -1109,7 +1036,19 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             })
             .collect::<Vec<_>>();
         if active_modes.is_empty() {
+            // No one-mode solve will validate this request or its input.
+            self.validate_effective_request(options.order, options.harmonic_max)?;
+            if options.target_hamR.is_some() {
+                return Err(TbError::Other(
+                    "the Floquet model determines its own support; target_hamR is unsupported"
+                        .into(),
+                ));
+            }
             self.validate()?;
+            if R::HAS_RMATRIX {
+                self.validate_floquet_position()?;
+            }
+            validate_effective_support::<DIM>(&self.hamR)?;
             let mut ham = self.ham.clone();
             let mut ham_r = self.hamR.clone();
             place_origin_first(&mut ham, &mut ham_r)?;
@@ -1121,32 +1060,16 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             return self.floquet_effective_model(&single_drive, Some(options));
         }
 
-        // Accumulate the induced differences around H0. Multiplying H0 by
-        // (1 - N) first can overflow even when every correction is exactly zero.
+        // Sum the induced differences before adding bare H once: adding each
+        // mode to a large baseline separately would lose sub-ULP shifts.
         let mut blocks = RealSpaceBlockMap::new();
-        for (i_r, row) in self.hamR.outer_iter().enumerate() {
-            blocks.insert(row.to_vec(), self.ham.index_axis(Axis(0), i_r).to_owned());
-        }
-
-        let mut corrections = RealSpaceBlockMap::new();
         for mode_def in active_modes {
             let single_drive = FloquetDrive::with_modes(drive.omega0_ev, vec![mode_def.clone()]);
-            let (cache, harmonic_max, has_ac) = self.effective_harmonics(&single_drive, options)?;
-            let (delta, delta_r) = self.floquet_effective_delta_kspace(
-                &single_drive,
-                &cache,
-                options.order,
-                harmonic_max,
-                has_ac,
-            )?;
-            accumulate_scaled_real_space_blocks(&mut corrections, &delta, &delta_r, 1.0)?;
+            let (delta, delta_r) = self.floquet_effective_blocks(&single_drive, options, true)?;
+            accumulate_scaled_real_space_blocks(&mut blocks, &delta, &delta_r, 1.0)?;
         }
-
-        for (row, correction) in corrections {
-            *blocks
-                .entry(row)
-                .or_insert_with(|| Array2::zeros((nsta, nsta))) += &correction;
-        }
+        accumulate_scaled_real_space_blocks(&mut blocks, &self.ham, &self.hamR, 1.0)?;
+        let nsta = self.nsta();
         let mut ham_r = Array2::zeros((blocks.len(), DIM));
         let mut ham = Array3::zeros((blocks.len(), nsta, nsta));
         for (i_r, (row, block)) in blocks.into_iter().enumerate() {
@@ -1517,7 +1440,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             .unwrap_or_else(|| self.hamR.clone());
         validate_target_hamr::<DIM>(&target_ham_r)?;
 
-        let harmonic_max = effective_harmonic_max(options)?;
+        let harmonic_max = options.harmonic_max;
         let has_time_dependence = drive_has_ac_components(drive);
         let static_drive;
         let cache_drive = if has_time_dependence {
@@ -1589,9 +1512,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         Ok(model)
     }
 
-    /// van Vleck effective model through order three in inverse frequency.
+    /// Build the same-size van Vleck model for one coherent uniform drive.
     /// No photon cutoff, time-sampling count, or k-mesh is required.
     ///
+    /// The bare hoppings must satisfy `H(R) = H(-R)†`. Breaking that invariant
+    /// by hand is unsupported and is not guaranteed to be diagnosed.
     /// Both position data types use their full time-dependent coupling.
     /// The driven Fourier blocks are combined on a zero-aliasing FFT grid.
     /// Through order two the expansion is:
@@ -1615,81 +1540,33 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// \frac{[T_{-m'},[T_{m'-m},T_m]]}{3mm'W^2}.
     /// ```
     ///
-    /// `options.order = 0` returns the time average. Let `h = harmonic_max`
-    /// (default 2), an **input** cutoff: `H_m` is kept for `|m| <= h` and zero
-    /// otherwise. At order 2 the outer indices and the mixed difference `m'-m`
-    /// are all bounded by `h`. Order 3 adds the cubic van Vleck expression with
-    /// generator windows `±h` for `A` and `±2h` for the generated `B`/`C`
-    /// tables; those are generated, not read, so the result is the complete
-    /// cubic coefficient of the bandlimited input. Converge `h` for the input
-    /// truncation itself. The spatial support can reach fourfold sums.
-    /// The origin-first output support is determined automatically. The input
-    /// Atom/orbital labels, every state centre (including unequal spin partners),
-    /// and the bare position matrix are retained; position blocks on generated
-    /// rows are zero, not micromotion dressed.
+    /// `options.order = N` requests all terms through `1/W^N`; order zero
+    /// returns the driven time average. The zero-average anti-Hermitian
+    /// generator is solved order by order with normalized Bernoulli coefficients.
+    /// `harmonic_max = h` is an **input** cutoff: keep `H_m` for `|m| <= h` and
+    /// set all others to zero. The cutoff does not clip harmonics generated in
+    /// nested commutators. With `None`, `N = 1` and `h = 2`.
     ///
     /// This is an off-resonant approximation, not the enlarged Sambe model
-    /// returned by [`Floquet::floquet_model`]. The FFT assumes Hermitian
-    /// input hopping blocks as produced by the model builders.
+    /// returned by [`Floquet::floquet_model`]. Check `h` and `N` independently;
+    /// increasing `N` does not guarantee convergence. With full position
+    /// coupling the input harmonics themselves depend on `W`, so formal order
+    /// need not describe the asymptotic error at fixed drive.
     ///
-    /// OpenBLAS and MKL builds can process multiple FFT slices concurrently
-    /// within the memory budget. Only the correction is stored on the full
-    /// grid; each active slice has separate harmonic scratch. Set BLAS
-    /// threads to one when using multiple Rayon threads.
-    ///
-    /// # Errors
-    /// Returns an error for invalid input, unsupported frequency scales or
-    /// harmonic ranges, unresolved coefficients, an unrepresentable support,
-    /// or a k-space working set beyond the hard memory limit.
-    pub fn floquet_effective_model(
-        &self,
-        drive: &FloquetDrive,
-        options: Option<&FloquetEffectiveOptions>,
-    ) -> Result<Model<SPIN, DIM, R>> {
-        let defaults = FloquetEffectiveOptions::default();
-        let options = options.unwrap_or(&defaults);
-        let (harmonic_cache, harmonic_max, has_time_dependence) =
-            self.effective_harmonics(drive, options)?;
-        self.floquet_effective_model_kspace(
-            drive,
-            &harmonic_cache,
-            options.order,
-            harmonic_max,
-            has_time_dependence,
-        )
-    }
-
-    /// Experimental finite-order van Vleck model using Bernoulli recursion.
-    ///
-    /// Unlike [`Self::floquet_effective_model`], this accepts finite orders above
-    /// three. `harmonic_max = h` is the same **input** harmonic cutoff as in the
-    /// optimized path: the driven coefficients with `|m| <= h` are retained and
-    /// all others are zero, while harmonics generated inside the recurrence are
-    /// kept in full, never clipped back to `h`. For `order <= 3` the two
-    /// independent implementations therefore agree at the same `(order, h)` up
-    /// to round-off. Converge `h` independently of `order`; neither is a Sambe
-    /// sector cutoff.
-    ///
-    /// The zero-average anti-Hermitian generator is solved order by order with
-    /// normalized Bernoulli coefficients. Reused commutator tables avoid an
-    /// explicit enumeration of nested harmonic sums. Only the finite requested
-    /// order is evaluated: this does not sum an infinite series or guarantee
-    /// convergence as the order increases. The existing optimized method is
-    /// normally preferable through order three.
-    ///
-    /// The spatial FFT resolves every Minkowski layer through `order + 1` when
-    /// `h > 0`. Metadata, state centres, and the bare position operator are
-    /// preserved just as in [`Self::floquet_effective_model`]; no observable
-    /// micromotion dressing is returned. With full position coupling the input
-    /// coefficients themselves depend on `W`, so formal inverse-frequency
-    /// order is not automatically an asymptotic error estimate at fixed drive.
+    /// For `h > 0` the spatial FFT resolves sums of up to `N + 1` input
+    /// translations. The origin-first output retains the input atoms, orbital
+    /// labels, state centres (including unequal spin partners), and undressed
+    /// position blocks; newly generated position rows are zero. At order two,
+    /// exactly paired hoppings allow a one-sided FFT of the harmonic blocks.
+    /// OpenBLAS and MKL builds can evaluate disjoint slices concurrently;
+    /// use single-threaded BLAS with multiple Rayon threads.
     ///
     /// # Example
     /// ```no_run
     /// # use Rustb::*;
     /// # fn high_order(model: &Model<false, 2>, drive: &FloquetDrive) -> Result<()> {
     /// let options = FloquetEffectiveOptions::new().with_order(5).with_harmonic_max(3);
-    /// let effective = model.floquet_effective_recursive_model(drive, Some(&options))?;
+    /// let effective = model.floquet_effective_model(drive, Some(&options))?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1705,13 +1582,15 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// detection of intermediate underflow/overflow loss or cancellation is not
     /// guaranteed. A finite result is not an accuracy certificate: rescale
     /// extreme inputs and check cutoff/order convergence independently.
-    pub fn floquet_effective_recursive_model(
+    pub fn floquet_effective_model(
         &self,
         drive: &FloquetDrive,
         options: Option<&FloquetEffectiveOptions>,
     ) -> Result<Model<SPIN, DIM, R>> {
         let defaults = FloquetEffectiveOptions::default();
-        self.floquet_effective_recursive_kspace(drive, options.unwrap_or(&defaults))
+        let (ham, ham_r) =
+            self.floquet_effective_blocks(drive, options.unwrap_or(&defaults), false)?;
+        self.floquet_effective_output(ham, ham_r)
     }
 
     /// Scan pairs of van Vleck `(order, harmonic_max)` for the same uniform drive.
@@ -1721,16 +1600,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// is no requirement to retain earlier models, and the callback can
     /// stop the sweep by returning an error. An empty sweep is a no-op.
     ///
-    /// Harmonic coefficients are prepared once through the largest required
-    /// window. Compatible FFT grids share forward transforms and low-order
-    /// commutators where the working-set budget permits. Otherwise the pairs
-    /// run on their own grids using the shared harmonic cache. The estimates
-    /// cover the retained cache, FFT buffers, and one current output; they
-    /// are not a cap on process RSS or temporary coefficient-generation work.
-    /// When harmonic preparation falls back to a time grid, separate windows
-    /// keep their own sampling to avoid amplifying a change in numerical error.
-    /// Results have the same truncation as [`Self::floquet_effective_model`], up to numerical
-    /// roundoff, and are not a change to the Sambe photon cutoff.
+    /// Harmonic coefficients are prepared through the widest required input
+    /// window. If link coefficients need the time-grid fallback, narrower
+    /// windows are recomputed with their own sampling to preserve accuracy.
+    /// Consecutive compatible requests share forward FFTs within the workspace
+    /// budget. Each request evaluates the same finite-order recurrence and
+    /// input cutoff as [`Self::floquet_effective_model`]; the sweep does not
+    /// change the Sambe photon cutoff.
     ///
     /// # Example
     /// ```no_run
@@ -1804,15 +1680,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         requests: &[(usize, isize)],
         has_ac: bool,
     ) -> Result<isize> {
-        let cache_max = requests.iter().try_fold(0, |largest, &(order, h)| {
-            validate_effective_window(order, h)?;
-            let span = if has_ac {
+        let cache_max = requests.iter().fold(0, |largest, &(order, h)| {
+            largest.max(if has_ac {
                 effective_cache_max(order, h)
             } else {
                 0
-            };
-            Ok::<_, TbError>(largest.max(span))
-        })?;
+            })
+        });
         let cache_bytes =
             validate_effective_cache_layout(cache_max, self.hamR.nrows(), self.nsta())?;
         if cache_bytes as u128 > kspace::KSPACE_MEMORY_HARD_LIMIT {
@@ -1821,31 +1695,17 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             )));
         }
-        Ok(cache_max)
-    }
-
-    fn effective_harmonics(
-        &self,
-        drive: &FloquetDrive,
-        options: &FloquetEffectiveOptions,
-    ) -> Result<(FloquetHarmonicCache, isize, bool)> {
-        let order = options.order;
-        let h = options.harmonic_max;
-        validate_effective_window(order, h)?;
-        if let Some(target) = &options.target_hamR {
-            return Err(TbError::Other(format!(
-                "FloquetEffectiveOptions.target_hamR is not supported by the production path: the effective support is determined automatically (got {} target vectors)",
-                target.nrows()
-            )));
+        kspace::recursive_retained_bytes(
+            cache_bytes as u128,
+            self.hamR.nrows(),
+            DIM,
+            0,
+            R::HAS_RMATRIX,
+        )?;
+        for &(order, h) in requests {
+            self.validate_effective_request(order, h)?;
         }
-        let has_ac = drive_has_ac_components(drive);
-        let cache_max = if has_ac {
-            effective_cache_max(order, h)
-        } else {
-            0
-        };
-        let cache = self.effective_harmonics_for_window(drive, cache_max, has_ac)?;
-        Ok((cache, h, has_ac))
+        Ok(cache_max)
     }
 
     fn effective_harmonics_for_window(
@@ -2345,6 +2205,7 @@ fn validate_sambe_layout<const DIM: usize, R: RMatrixData>(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_floquet_time_samples(n_time: usize) -> Result<()> {
     if n_time == 0 {
         return Err(TbError::Other(
@@ -2352,20 +2213,6 @@ fn validate_floquet_time_samples(n_time: usize) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn validate_effective_window(order: usize, h: isize) -> Result<()> {
-    if order > 3 {
-        return Err(TbError::Other(format!(
-            "FloquetEffectiveOptions.order must be 0, 1, 2, or 3, got {order}"
-        )));
-    }
-    check_effective_harmonic_max(h)
-}
-
-fn effective_harmonic_max(options: &FloquetEffectiveOptions) -> Result<isize> {
-    check_effective_harmonic_max(options.harmonic_max)?;
-    Ok(options.harmonic_max)
 }
 
 fn check_effective_harmonic_max(harmonic_max: isize) -> Result<()> {
@@ -2377,10 +2224,7 @@ fn check_effective_harmonic_max(harmonic_max: isize) -> Result<()> {
     Ok(())
 }
 
-/// Harmonic cache span the optimized and recursive paths read.
-///
-/// `harmonic_max` is the input cutoff for both, and the recursion has no fixed
-/// formula-order cap, so the span never depends on the order above zero.
+/// Order zero reads only the mean; all positive orders use the input cutoff.
 fn effective_cache_max(order: usize, harmonic_max: isize) -> isize {
     if order == 0 { 0 } else { harmonic_max }
 }
@@ -2457,7 +2301,7 @@ fn validate_effective_options<const DIM: usize>(
             )));
         }
     }
-    effective_harmonic_max(options)?;
+    check_effective_harmonic_max(options.harmonic_max)?;
     if let Some(target_ham_r) = &options.target_hamR {
         validate_target_hamr::<DIM>(target_ham_r)?;
     }

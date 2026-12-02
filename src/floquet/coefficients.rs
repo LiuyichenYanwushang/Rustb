@@ -6,7 +6,6 @@ use crate::{Model, RMatrixData};
 use ndarray::prelude::*;
 use ndarray::{array, s};
 use num_complex::Complex;
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -154,8 +153,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let fallback_clamped = AtomicBool::new(false);
         let fallback_saturated = AtomicBool::new(false);
         let field = coherent_cartesian_field(drive);
+        // One assembly usually has only a handful of distinct links, so a
+        // per-link fan-out costs more in wake-ups than it saves. The link
+        // coefficients are cheap and stay on the calling thread; the k-point
+        // fan-out below is where the parallel work lives.
         let coeffs_per_d: Vec<Array1<Complex<f64>>> = unique_d
-            .par_iter()
+            .iter()
             .map(|d| match method {
                 PeierlsFourierMethod::Bessel { cutoff_margin } => {
                     // Public entry points completed the same link preflight.

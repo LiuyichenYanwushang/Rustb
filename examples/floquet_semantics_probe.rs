@@ -1,13 +1,10 @@
-//! Timing probe: matched `(order, harmonic_max)` comparison of the optimized
-//! and recursive effective-model paths on the kagome-ligand PT antiferromagnet.
-//!
-//! Both paths define `harmonic_max` as an input cutoff, so for orders 0..=3 the
-//! two independent implementations must agree up to roundoff and the timing
-//! ratio is a like-for-like comparison. Set `CELLS`/`ORDERS`/`HMAX` (comma
-//! separated) to trim the sweep.
+//! Measure effective-model assembly as cell size, van Vleck order and input
+//! harmonic cutoff vary on the kagome-ligand PT antiferromagnet. Also report
+//! both lowest band energies at one fractional k point for convergence checks.
+//! Set `CELLS`/`ORDERS`/`HMAX` (comma-separated) to select the cases.
 
 use Rustb::*;
-use ndarray::{Array1, Array2, Axis, array};
+use ndarray::{Array1, Array2, array};
 use num_complex::Complex;
 use std::time::Instant;
 
@@ -84,25 +81,6 @@ fn build_channel(lat: &Array2<f64>, orb: &Array2<f64>, moment: f64) -> Result<Mo
     Ok(model)
 }
 
-fn max_channel_difference(a: &Model<false, 2>, b: &Model<false, 2>) -> f64 {
-    let mut worst = 0.0_f64;
-    for i in 0..a.hamR.nrows() {
-        let row = a.hamR.row(i);
-        let Some(j) = b.hamR.rows().into_iter().position(|x| x == row) else {
-            continue;
-        };
-        for (x, y) in a
-            .ham
-            .index_axis(Axis(0), i)
-            .iter()
-            .zip(b.ham.index_axis(Axis(0), j).iter())
-        {
-            worst = worst.max((*x - *y).norm());
-        }
-    }
-    worst
-}
-
 fn main() -> Result<()> {
     let cells_list = list("CELLS", &[1, 2, 3, 4]);
     let orders = list("ORDERS", &[1, 2, 3]);
@@ -110,7 +88,9 @@ fn main() -> Result<()> {
     let circular = array![Complex::new(ALPHA, 0.0), Complex::new(0.0, ALPHA)];
     let drive = FloquetDrive::with_modes(OMEGA, vec![LightMode::new(1, circular)]);
 
-    println!("cells nsta h order t_opt_ms t_rec_ms opt/rec support max_diff");
+    let k = array![0.137, 0.283];
+    println!("# k = {k:?} (supercell fractional coordinates)");
+    println!("cells nsta/ch h order median_ms up_E0_eV down_E0_eV");
     for cells in cells_list {
         let u = array![[cells as f64, 0.0], [0.0, cells as f64]];
         let pair = CollinearModel::new(
@@ -123,45 +103,22 @@ fn main() -> Result<()> {
                 let options = FloquetEffectiveOptions::new()
                     .with_order(order)
                     .with_harmonic_max(h as isize);
-                // Warm both paths once so the first allocation is not timed.
-                // The optimized path rejects orders above three on purpose; the
-                // probe then reports only the recursive timing.
-                let mut opt = (order <= 3)
-                    .then(|| pair.floquet_effective_model(&drive, Some(&options)))
-                    .transpose()?;
-                let mut rec = pair.floquet_effective_recursive_model(&drive, Some(&options))?;
-                let mut t_opt = Vec::with_capacity(SAMPLES);
-                let mut t_rec = Vec::with_capacity(SAMPLES);
-                for _ in 0..SAMPLES {
-                    if let Some(current) = opt.as_mut() {
-                        let start = Instant::now();
-                        *current = pair.floquet_effective_model(&drive, Some(&options))?;
-                        t_opt.push(start.elapsed().as_secs_f64() * 1e3);
-                    }
+                let assemble = || pair.floquet_effective_model(&drive, Some(&options));
+                // Use the warm-up model for the spectral probe, outside the timer.
+                let (up, down) = assemble()?.solve_band_onek(&k)?;
+                let mut times = [0.0; SAMPLES];
+                for t in &mut times {
                     let start = Instant::now();
-                    rec = pair.floquet_effective_recursive_model(&drive, Some(&options))?;
-                    t_rec.push(start.elapsed().as_secs_f64() * 1e3);
+                    drop(std::hint::black_box(assemble()?));
+                    *t = start.elapsed().as_secs_f64() * 1e3;
                 }
-                t_rec.sort_by(f64::total_cmp);
-                let median_rec = t_rec[SAMPLES / 2];
-                let (median_opt, ratio, support, difference) = match opt {
-                    Some(opt) => {
-                        t_opt.sort_by(f64::total_cmp);
-                        let median_opt = t_opt[SAMPLES / 2];
-                        (
-                            median_opt,
-                            median_opt / median_rec,
-                            (opt.up().hamR == rec.up().hamR).to_string(),
-                            max_channel_difference(opt.up(), rec.up())
-                                .max(max_channel_difference(opt.down(), rec.down())),
-                        )
-                    }
-                    None => (f64::NAN, f64::NAN, "n/a".to_string(), f64::NAN),
-                };
+                times.sort_by(f64::total_cmp);
                 println!(
-                    "{cells:>4} {:>4} {h:>2} {order:>5} {median_opt:>9.3} {median_rec:>8.3} \
-                     {ratio:>8.2} {support:>7} {difference:.2e}",
+                    "{cells:>4} {:>7} {h:>2} {order:>5} {:>9.3} {:.12} {:.12}",
                     pair.nsta(),
+                    times[SAMPLES / 2],
+                    up[0],
+                    down[0],
                 );
             }
         }
