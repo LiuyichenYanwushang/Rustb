@@ -21,8 +21,9 @@ slabs dropped to one or two and most cores idled for the whole run. The budget
 now comes from the memory the OS and cgroup report as available, divided by the
 ranks the launcher announces, and keeps the old 64 GiB as a floor for small
 machines. `RUSTB_KSPACE_MEMORY_GIB` overrides it, and
-`RUSTB_FLOQUET_SCHEDULE=1` prints the grid shape, admitted schedule and budget
-once per process.
+`RUSTB_FLOQUET_SCHEDULE=1` prints, once per process, the schedule the first
+executed batch really used (not a planning probe), with its request count, the
+grid shape and the resolved budget.
 
 The schedule itself is still one parallel level: whole slices, or one slice at
 a time with disjoint k ranges. A grid with `Z` slices and `L` points per slice

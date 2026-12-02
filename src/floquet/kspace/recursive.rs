@@ -12,7 +12,7 @@
 //! S; E_n has degree n+1 in H/W. T[r,n] caches the coefficient of
 //! ad_S^r(H/W-E). This avoids enumerating ordered compositions repeatedly.
 
-use super::{C, KSPACE_MEMORY_HARD_LIMIT};
+use super::{C, kspace_memory_limit};
 use crate::error::{Result, TbError};
 use ndarray::linalg::general_mat_mul;
 use ndarray::{
@@ -65,7 +65,7 @@ impl Plan {
             .saturating_mul(n.saturating_sub(2))
             .saturating_div(2)
             .saturating_mul(matrix_bytes)
-            > KSPACE_MEMORY_HARD_LIMIT
+            > kspace_memory_limit()
         {
             return Err(TbError::Other(
                 "recursive Floquet scratch exceeds the memory budget; reduce order or harmonic_max"
@@ -111,7 +111,7 @@ impl Plan {
             .saturating_mul(matrix_bytes)
             .saturating_add(activity_bytes)
             .saturating_add(headers.saturating_mul(256));
-        if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
+        if bytes > kspace_memory_limit() {
             return Err(TbError::Other(
                 "recursive Floquet scratch exceeds the memory budget; reduce order or harmonic_max"
                     .into(),

@@ -330,6 +330,7 @@ impl Batch<'_> {
         let nsta = cache.blocks.len_of(Axis(2));
         let slices = grid.slices();
         let lanes = grid.points_per_slice();
+        super::report_schedule(grid, nsta, self.schedule, self.keys.len());
         let run = |first: usize,
                    mut part: ArrayViewMut5<'_, C>,
                    tables: &mut [recursive::SlabScratch]|
