@@ -293,6 +293,44 @@ fn first_active_harmonic(cache: &FloquetHarmonicCache, limit: isize) -> Option<i
     })
 }
 
+/// Sharing different orders changes the grid or the arithmetic grouping. Keep
+/// individual solves for extreme scales: a larger grid can even miss a k point
+/// where the original H(k)/W overflows. This is a conservative fast-path guard,
+/// not an accuracy or convergence certificate and never a new input rejection.
+fn prefix_roundoff_safe(cache: &FloquetHarmonicCache, h: isize, order: usize, omega: f64) -> bool {
+    // Sum of block infinity norms bounds the input harmonic series at every k.
+    // Include both signs, H_0 and the full position coupling; no extra matrix.
+    let mut bound = 0.0;
+    for m in -h..=h {
+        for block in cache.harmonic_blocks(m).outer_iter() {
+            let mut largest: f64 = 0.0;
+            for row in block.rows() {
+                let sum: f64 = row.iter().map(|z| z.re.abs() + z.im.abs()).sum();
+                if !sum.is_finite() {
+                    return false;
+                }
+                largest = largest.max(sum);
+            }
+            bound += largest;
+        }
+    }
+    let w = omega.abs();
+    // Leave a significand's worth of exponent headroom for FFT sums and unit
+    // restoration. Avoid multiplying extreme norms just to select a fast path.
+    let ordinary = f64::MIN_POSITIVE / f64::EPSILON..=f64::MAX * f64::EPSILON;
+    if !ordinary.contains(&bound) || !ordinary.contains(&w) {
+        return false;
+    }
+    let ratio_bits = bound.log2() - w.log2();
+    // Each further commutator can amplify input roundoff by ~2||H||/|W|.
+    // Reserve half the mantissa against that growth. Include the physical
+    // energy in eV: even moderate H/W can turn noise in an exactly zero term
+    // into a large absolute energy when restoring W. Screen underflow too.
+    let gain = order as f64 * (1.0 + ratio_bits).max(0.0);
+    bound.log2().max(0.0) + gain <= -0.5 * f64::EPSILON.log2()
+        && (order as f64 + 1.0) * ratio_bits.min(0.0) >= ordinary.start().log2()
+}
+
 /// Evaluate AB + BA on the zero-aliasing quadratic grid. Both operands
 /// use ham_r, with B = A† (the real-space adjoint reverses R). Returns the
 /// exact doubled support, origin first, and blocks paired by adjunction.

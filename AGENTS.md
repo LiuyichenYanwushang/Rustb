@@ -858,9 +858,12 @@ For `Model::floquet_effective_sweep`, prepare input harmonics through the
 widest required cutoff `h` (order zero needs only the mean).
 If the widest window uses the temporal DFT fallback, recompute narrow
 windows with their individual coefficient policy to avoid amplifying DFT
-roundoff. Group consecutive requests with the same FFT grid to share forward
-harmonic slices in memory-bounded batches. Assemble each request at its own
-order and cutoff; do not reintroduce special low-order commutator sharing.
+roundoff. Consecutive positive orders at fixed `h` can share the highest order's
+Bernoulli plan and alias-free grid: restore each homogeneous mean in physical
+units before recording requested partial sums. Gather each on its own Minkowski
+support. Retain numerical and workspace guards and replay speculative failures
+without duplicating callbacks. Different cutoffs change the input polynomial;
+share compatible forward FFTs, not commutator prefixes across cutoffs.
 
 For `CollinearModel`, apply `floquet_effective_model` independently to both
 channels. In the paired sweep, batch at most two requests and keep the FFT

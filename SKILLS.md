@@ -1171,10 +1171,13 @@ The callback receives a borrowed full `Model` for every pair in input order,
 even if pairs are unsorted or repeated. An empty list is a no-op; a callback
 error is returned and no later callbacks run. For a time-dependent drive,
 the sweep normally prepares the input harmonics once through the largest
-required cutoff (`±4` here; order zero needs only the mean). Consecutive
-requests with compatible grids can share forward spatial FFTs when memory
-permits. Each request runs the recurrence at its own `(order, h)`. If a link
-needs the time-grid fallback, distinct windows retain their own sampling.
+required cutoff (`±4` here; order zero needs only the mean). Put positive orders
+at the same `h` next to each other to share one recurrence up to their maximum
+order, including skipped, descending or repeated orders. Each prefix has its
+own output support. Distinct cutoffs change the input Hamiltonian: the same
+input preparation and compatible forward FFTs can serve both, but the
+recurrence coefficients cannot. Sharing is subject to numerical and memory
+guards; if a link needs a time-grid fallback, each window keeps its own sampling.
 
 No user k-mesh or target hopping range is needed. For `h > 0` the spatial
 FFT resolves degree `order + 1` without aliasing: e.g. at second order an

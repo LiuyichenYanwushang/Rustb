@@ -1014,33 +1014,53 @@ fn test_make_supercell_expands_identically_to_the_spinful_order() {
 #[test]
 fn test_floquet_fifth_order_pair_and_sweep_match_rotating_two_level_systems() {
     let channel = |xi: f64, helicity: f64| {
-        let mut model = Channel::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.rmatrix[[0, 0, 0, 1]] = C::from(xi);
-        model.rmatrix[[0, 0, 1, 0]] = C::from(xi);
-        model.rmatrix[[0, 1, 0, 1]] = -C::I * (helicity * xi);
-        model.rmatrix[[0, 1, 1, 0]] = C::I * (helicity * xi);
+        let mut model =
+            Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None)
+                .unwrap();
+        model.set_hop(0.0, 0, 1, &array![0, 0, 1], None);
+        for (ir, row) in model.hamR.outer_iter().enumerate() {
+            if row[2] != 0 {
+                model.rmatrix[[ir, 0, 0, 1]] = C::from(xi);
+                model.rmatrix[[ir, 0, 1, 0]] = C::from(xi);
+                model.rmatrix[[ir, 1, 0, 1]] = -C::I * (helicity * xi);
+                model.rmatrix[[ir, 1, 1, 0]] = C::I * (helicity * xi);
+            }
+        }
         model
     };
     let pair = CollinearModel::new(channel(1.0, 1.0), channel(0.5, -1.0)).unwrap();
     let (w, a) = (4.0_f64, 0.25_f64);
-    let drive = FloquetDrive::with_modes(w, vec![LightMode::new(1, array![C::from(a), C::I * a])]);
+    let drive = FloquetDrive::with_modes(
+        w,
+        vec![LightMode::new(1, array![C::from(a), C::I * a, C::ZERO])],
+    );
 
-    // With coincident centres and zero bare H, the only sidebands are the
-    // two rotating dipoles, g = W a xi. For positive helicity state 0 couples
-    // only to a partner at +W, giving (W - sqrt(W² + 4g²))/2; reversing
-    // helicity reverses its sign. Expand this exact two-level root at fixed g.
-    let check = |out: &CollinearModel<2, HasRMatrix>, order| {
+    // The two transverse dipoles at ±z give rotating coupling g(k) =
+    // 2 W a xi cos(2πk_z) without a Peierls phase. For positive helicity state
+    // 0 couples only to a partner at +W, giving (W - sqrt(W² + 4g²))/2;
+    // reversing helicity reverses the sign. Expand the root at fixed g(k).
+    let check = |out: &CollinearModel<3, HasRMatrix>, order| {
         for (channel, xi, helicity) in [(out.up(), 1.0, 1.0), (out.down(), 0.5, -1.0)] {
-            let x = (a * xi).powi(2);
-            let mass = -helicity * w * (x - x * x + if order == 5 { 2.0 * x.powi(3) } else { 0.0 });
-            let want = array![[C::from(mass), C::ZERO], [C::ZERO, C::from(-mass)]];
-            assert_eq!(channel.hamR, array![[0, 0]]);
-            for (index, expected) in want.indexed_iter() {
-                let got = channel.ham.index_axis(Axis(0), 0)[index];
-                assert!(
-                    (got - expected).norm() < 2e-12,
-                    "order {order}, {index:?}: {got} vs {expected}"
-                );
+            assert_eq!(channel.hamR.nrows(), 2 * (order + 1) + 1);
+            for kz in [0.0, 0.173] {
+                let x = (2.0 * a * xi * (std::f64::consts::TAU * kz).cos()).powi(2);
+                let mut mass = -x;
+                if order >= 3 {
+                    mass += x * x;
+                }
+                if order >= 5 {
+                    mass -= 2.0 * x.powi(3);
+                }
+                mass *= helicity * w;
+                let want = array![[C::from(mass), C::ZERO], [C::ZERO, C::from(-mass)]];
+                let got = channel.gen_ham(&array![0.0, 0.0, kz], Gauge::Lattice);
+                for (idx, expected) in want.indexed_iter() {
+                    assert!(
+                        (got[idx] - expected).norm() < 2e-12,
+                        "order {order}, kz {kz}, {idx:?}: {} vs {expected}",
+                        got[idx]
+                    );
+                }
             }
         }
     };
@@ -1054,7 +1074,8 @@ fn test_floquet_fifth_order_pair_and_sweep_match_rotating_two_level_systems() {
         5,
     );
 
-    let requests = [(5, 1), (3, 1), (5, 1)];
+    // Two distinct orders per channel-local batch, then reverse across the boundary.
+    let requests = [(5, 1), (2, 1), (1, 1), (3, 1), (5, 1)];
     let mut seen = Vec::new();
     pair.floquet_effective_sweep(&drive, &requests, |key, out| {
         check(out, key.0);

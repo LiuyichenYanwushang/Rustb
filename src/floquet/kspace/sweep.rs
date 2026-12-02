@@ -27,62 +27,57 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
         None
     };
     let cache_bytes = cache.blocks.len() as u128 * size_of::<C>() as u128;
-    while let Some(&(order, _)) = requests.first() {
-        // Keep order-two FFTs separate: only they may construct negative
-        // harmonics and symmetrize H_0 instead of transforming both sides.
-        let compatible = |&(next, h): &(usize, isize)| {
-            next > 0 && (next == 2) == (order == 2) && first_active.is_some_and(|m| m <= h)
-        };
+    while !requests.is_empty() {
         let mut batch_len = 1;
-        // If speculative planning fails, let the single-key solver perform
-        // its checks in their usual order. Budget indices before copying them.
-        if requests.len() >= 2
-            && requests[..2].iter().all(compatible)
-            && model.workspace_for_cache(cache_bytes, order).is_ok()
-            && let Ok(grid) = KspaceGrid::for_polynomial(&model.hamR, DIM, order + 1)
-        {
-            let (mut plans, used_h, slabs) = batch_plans(
-                model,
-                cache_bytes,
-                &grid,
-                requests.iter().copied().take_while(compatible),
-            );
-            if plans.len() >= 2 {
-                batch_len = plans.len();
+        let mut emitted = 0;
+        if let Some(mut batch) = plan_batch(model, cache_bytes, first_active, requests) {
+            batch_len = batch.keys.len();
+            let shared_grid_safe = match &batch.plans {
+                Plans::Prefix(plan) if batch.keys.iter().any(|&(n, _)| n != plan.key().0) => {
+                    super::prefix_roundoff_safe(cache, batch.h, plan.key().0, drive.omega0_ev)
+                }
+                _ => true,
+            };
+            if shared_grid_safe {
                 let rows = model.sorted_effective_rows();
-                let pairing = if order == 2 {
-                    model.paired_order_two_fft(cache, used_h, &rows)
-                } else {
-                    Ok(false)
+                // Even a mixed-order prefix using both FFT sides must perform
+                // the physical input checks of its order-two requests.
+                let pairing = match batch
+                    .keys
+                    .iter()
+                    .filter(|&&(n, _)| n == 2)
+                    .map(|&(_, h)| h)
+                    .max()
+                {
+                    Some(h) => model.paired_order_two_fft(cache, h, &rows),
+                    None => Ok(false),
                 };
-                // A later key may fail its pairing check or recursion. Drop
-                // the batch and replay these requests singly in that case:
-                // earlier callbacks (including their errors) take precedence.
-                if let Ok(mut volumes) = pairing.and_then(|paired| {
-                    for plan in &mut plans {
-                        plan.paired_fft = paired;
-                    }
-                    inverse_sweep(&grid, cache, used_h, &plans, drive.omega0_ev, slabs)
-                }) {
+                if let Ok(mut volumes) =
+                    pairing.and_then(|paired| batch.inverse(cache, drive.omega0_ev, paired))
+                {
                     let h0 = cache.harmonic_blocks(0);
-                    for (&key, volume) in requests[..batch_len].iter().zip(volumes.outer_iter_mut())
-                    {
-                        let mut accumulator = model.effective_accumulator(key.0, key.1)?;
-                        gather_correction(&grid, volume, &mut accumulator)?;
-                        let (ham, ham_r) = model.finish_effective_correction(
-                            accumulator,
-                            &rows,
-                            h0.view(),
-                            false,
-                        )?;
-                        visit(key, model.floquet_effective_output(ham, ham_r)?)?;
+                    for (&key, volume) in batch.keys.iter().zip(volumes.outer_iter_mut()) {
+                        let output = (|| {
+                            let mut accumulator = model.effective_accumulator(key.0, key.1)?;
+                            gather_correction(&batch.grid, volume, &mut accumulator)?;
+                            let (ham, ham_r) = model.finish_effective_correction(
+                                accumulator,
+                                &rows,
+                                h0.view(),
+                                false,
+                            )?;
+                            model.floquet_effective_output(ham, ham_r)
+                        })();
+                        let Ok(output) = output else { break };
+                        visit(key, output)?;
+                        emitted += 1;
                     }
-                    requests = &requests[batch_len..];
-                    continue;
                 }
             }
         }
-        for &key in &requests[..batch_len] {
+        // A failed shared FFT, recursion or final gather is speculative. Drop
+        // the batch buffers and replay only keys not yet passed to the visitor.
+        for &key in &requests[emitted..batch_len] {
             let plan = model.effective_plan(key.0, key.1)?;
             let (ham, ham_r) =
                 model.floquet_effective_blocks_kspace(drive, cache, has_ac, false, plan)?;
@@ -93,9 +88,145 @@ pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData
     Ok(())
 }
 
-/// Admit a consecutive prefix. An incompatible grid, oversized workspace or
-/// invalid later plan ends this batch, not the callbacks for its prefix.
-fn batch_plans<const SPIN: bool, const DIM: usize, R: RMatrixData>(
+enum Plans {
+    Prefix(recursive::Plan),
+    Independent(Vec<recursive::Plan>),
+}
+
+struct Batch<'a> {
+    keys: &'a [(usize, isize)],
+    grid: KspaceGrid,
+    plans: Plans,
+    h: isize,
+    slabs: usize,
+}
+
+fn plan_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
+    model: &Model<SPIN, DIM, R>,
+    cache_bytes: u128,
+    first_active: Option<isize>,
+    requests: &'a [(usize, isize)],
+) -> Option<Batch<'a>> {
+    let &[first, second, ..] = requests else {
+        return None;
+    };
+    let m = first_active?;
+    let active = |(n, h)| n > 0 && h >= m;
+    if !active(first) || !active(second) {
+        return None;
+    }
+    if first.1 == second.1 {
+        return prefix_batch(model, cache_bytes, requests);
+    }
+    // Different input windows can still share forward FFTs on equal grids.
+    // Leave the *first* member of a following same-window run for its master.
+    let compatible = |(i, key): (usize, (usize, isize))| {
+        active(key)
+            && (key.0 == 2) == (first.0 == 2)
+            && !requests
+                .get(i + 1)
+                .is_some_and(|&next| next.1 == key.1 && active(next))
+    };
+    if !compatible((1, second)) {
+        return None;
+    }
+    model.workspace_for_cache(cache_bytes, first.0).ok()?;
+    let grid = KspaceGrid::for_polynomial(&model.hamR, DIM, first.0.checked_add(1)?).ok()?;
+    let keys = requests
+        .iter()
+        .copied()
+        .enumerate()
+        .take_while(|&item| compatible(item))
+        .map(|(_, key)| key);
+    let (plans, h, slabs) = independent_plans(model, cache_bytes, &grid, keys);
+    (plans.len() >= 2).then(|| Batch {
+        keys: &requests[..plans.len()],
+        grid,
+        plans: Plans::Independent(plans),
+        h,
+        slabs,
+    })
+}
+
+/// Same h: just one highest-order grid, coefficient vector and recursion table
+/// per worker. Grow by doubling and bisect a failed probe; never scan a long
+/// suffix again for every small batch admitted near the memory limit.
+fn prefix_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
+    model: &Model<SPIN, DIM, R>,
+    cache_bytes: u128,
+    requests: &'a [(usize, isize)],
+) -> Option<Batch<'a>> {
+    let h = requests[0].1;
+    let mut master = None::<(KspaceGrid, recursive::Plan, SweepWorkspace)>;
+    let mut admit = |order, len| {
+        if !master
+            .as_ref()
+            .is_some_and(|(_, plan, _)| plan.key().0 == order)
+        {
+            // Drop the previous grid's row copy and coefficients before a probe
+            // allocates new ones. Requests are borrowed, not copied or sorted.
+            drop(master.take());
+            let budget = model.workspace_for_cache(cache_bytes, order).ok()?;
+            let plan = model.effective_plan(order, h).ok()?;
+            let grid = KspaceGrid::for_polynomial(&model.hamR, DIM, order + 1).ok()?;
+            master = Some((grid, plan, budget));
+        }
+        let (grid, plan, budget) = master.as_ref()?;
+        let (slabs, _) = workspace_slab_limit(
+            grid,
+            (2 * h + 1) as usize,
+            model.nsta(),
+            plan.scratch_blocks,
+            Some(SweepWorkspace {
+                requests: len,
+                ..*budget
+            }),
+        );
+        (slabs != 0).then_some(slabs)
+    };
+    let (mut len, mut highest) = (0, 0);
+    let (mut probe, mut upper) = (2, requests.len());
+    while len < upper {
+        let mut end = len;
+        let mut order = highest;
+        for &(n, next_h) in &requests[len..probe] {
+            if n == 0 || next_h != h {
+                upper = end;
+                break;
+            }
+            end += 1;
+            order = order.max(n);
+        }
+        if end == len {
+            break;
+        }
+        if admit(order, end).is_some() {
+            (len, highest) = (end, order);
+        } else if len == 0 {
+            return None; // Not even the first pair fits.
+        } else {
+            upper = end - 1;
+        }
+        probe = if upper == requests.len() {
+            len.saturating_mul(2).min(upper)
+        } else {
+            len + (upper - len).div_ceil(2)
+        };
+    }
+    let slabs = admit(highest, len)?;
+    let (grid, plan, _) = master?;
+    Some(Batch {
+        keys: &requests[..len],
+        grid,
+        plans: Plans::Prefix(plan),
+        h,
+        slabs,
+    })
+}
+
+/// Admit a consecutive mixed-cutoff prefix. An incompatible grid, oversized
+/// workspace or invalid later plan ends the batch, not its earlier callbacks.
+fn independent_plans<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     model: &Model<SPIN, DIM, R>,
     cache_bytes: u128,
     grid: &KspaceGrid,
@@ -106,8 +237,11 @@ fn batch_plans<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     let (mut used_h, mut scratch, mut slabs) = (0, 0, 0);
     let mut previous_order = None;
     for (order, h) in requests {
+        let Some(degree) = order.checked_add(1) else {
+            break;
+        };
         if previous_order != Some(order)
-            && !KspaceGrid::shape_for_polynomial(&model.hamR, DIM, order + 1)
+            && !KspaceGrid::shape_for_polynomial(&model.hamR, DIM, degree)
                 .is_ok_and(|shape| shape == grid.shape())
         {
             break;
@@ -153,55 +287,87 @@ fn batch_plans<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     (plans, used_h, slabs)
 }
 
-fn inverse_sweep(
-    grid: &KspaceGrid,
-    cache: &FloquetHarmonicCache,
-    used_h: isize,
-    plans: &[recursive::Plan],
-    omega: f64,
-    concurrent: usize,
-) -> Result<Array5<C>> {
-    let nsta = cache.blocks.len_of(Axis(2));
-    let slices = grid.slices();
-    let lanes = grid.points_per_slice();
-    // Request-major volumes keep the final-axis inverse standard layout.
-    // Split the slab axis to give each task disjoint writes into every volume.
-    let mut volumes = Array5::zeros((plans.len(), slices, lanes, nsta, nsta));
-    let mut rest = volumes.view_mut();
-    let mut tasks = Vec::with_capacity(concurrent);
-    let mut first = 0;
-    for task in 0..concurrent {
-        let len = slices / concurrent + usize::from(task < slices % concurrent);
-        let (part, remain) = rest.split_at(Axis(1), len);
-        tasks.push((first, part));
-        rest = remain;
-        first += len;
-    }
-    tasks
-        .into_par_iter()
-        .try_for_each(|(first, mut part)| -> Result<()> {
-            let mut harmonics = Array4::zeros(((2 * used_h + 1) as usize, lanes, nsta, nsta));
-            let mut scratch = recursive::SlabScratch::default();
-            for (i, mut dst) in part.axis_iter_mut(Axis(1)).enumerate() {
-                transform::slice_harmonics_into(
-                    cache,
-                    used_h,
-                    nsta,
-                    grid,
-                    first + i,
-                    harmonics.view_mut(),
-                    plans[0].paired_fft,
-                )?;
-                for (plan, mut slab) in plans.iter().zip(dst.outer_iter_mut()) {
-                    let h = plan.key().1;
-                    let window = harmonics.slice(s![used_h - h..=used_h + h, .., .., ..]);
-                    plan.assemble_slab(window, omega, slab.view_mut(), &mut scratch)?;
-                    transform::inverse_slice_inplace(slab, grid)?;
+impl Batch<'_> {
+    fn inverse(
+        &mut self,
+        cache: &FloquetHarmonicCache,
+        omega: f64,
+        exact: bool,
+    ) -> Result<Array5<C>> {
+        let grid = &self.grid;
+        let (used_h, concurrent) = (self.h, self.slabs);
+        // Reconstructing H_-m from H_m† can break exact equalities used by
+        // other orders, even for a (1, 2) prefix. Never force them onto it.
+        let paired = exact && self.keys.iter().all(|&(n, _)| n == 2);
+        match &mut self.plans {
+            Plans::Prefix(plan) => plan.paired_fft = paired,
+            Plans::Independent(plans) => {
+                for plan in plans {
+                    plan.paired_fft = paired;
                 }
             }
-            Ok(())
-        })?;
-    Ok(volumes)
+        }
+        let nsta = cache.blocks.len_of(Axis(2));
+        let slices = grid.slices();
+        let lanes = grid.points_per_slice();
+        // Request-major volumes keep the final-axis inverse standard layout.
+        // Split the slab axis to give each task disjoint writes into every volume.
+        let mut volumes = Array5::zeros((self.keys.len(), slices, lanes, nsta, nsta));
+        let mut rest = volumes.view_mut();
+        let mut tasks = Vec::with_capacity(concurrent);
+        let mut first = 0;
+        for task in 0..concurrent {
+            let len = slices / concurrent + usize::from(task < slices % concurrent);
+            let (part, remain) = rest.split_at(Axis(1), len);
+            tasks.push((first, part));
+            rest = remain;
+            first += len;
+        }
+        tasks
+            .into_par_iter()
+            .try_for_each(|(first, mut part)| -> Result<()> {
+                let mut harmonics = Array4::zeros(((2 * used_h + 1) as usize, lanes, nsta, nsta));
+                let mut scratch = recursive::SlabScratch::default();
+                for (i, mut dst) in part.axis_iter_mut(Axis(1)).enumerate() {
+                    transform::slice_harmonics_into(
+                        cache,
+                        used_h,
+                        nsta,
+                        grid,
+                        first + i,
+                        harmonics.view_mut(),
+                        paired,
+                    )?;
+                    match &self.plans {
+                        Plans::Prefix(plan) => {
+                            plan.assemble_prefix_slab(
+                                harmonics.view(),
+                                omega,
+                                self.keys,
+                                dst.view_mut(),
+                                &mut scratch,
+                            )?;
+                            for slab in dst.outer_iter_mut() {
+                                transform::inverse_slice_inplace(slab, grid)?;
+                            }
+                        }
+                        Plans::Independent(plans) => {
+                            // Each separate solve produces a complete slab. Invert it
+                            // immediately, as in the single-order sweep, while it is hot.
+                            for (plan, mut slab) in plans.iter().zip(dst.outer_iter_mut()) {
+                                let h = plan.key().1;
+                                let window =
+                                    harmonics.slice(s![used_h - h..=used_h + h, .., .., ..]);
+                                plan.assemble_slab(window, omega, slab.view_mut(), &mut scratch)?;
+                                transform::inverse_slice_inplace(slab, grid)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(volumes)
+    }
 }
 
 #[cfg(test)]
@@ -211,7 +377,7 @@ mod tests {
 
     #[test]
     fn shared_fft_batch_solves_centered_windows_without_a_singleton_retry() {
-        let grid = KspaceGrid::for_polynomial(&array![[0]], 1, 6).unwrap();
+        let model = Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
         let mut cache = FloquetHarmonicCache {
             harmonic_min: -2,
             harmonic_max: 2,
@@ -224,14 +390,113 @@ mod tests {
             cache.blocks[[2 + m, 0, 0, 1]] = C::new(amplitude, 0.);
             cache.blocks[[2 - m, 0, 1, 0]] = C::new(amplitude, 0.);
         }
-        let plans = [(4, 2), (5, 1), (4, 2)].map(|(n, h)| recursive::Plan::new(n, h, 2).unwrap());
+        let keys = [(4, 2), (5, 1), (4, 2)];
+        let mut batch = plan_batch(&model, 0, Some(1), &keys).unwrap();
+        assert!(matches!(&batch.plans, Plans::Independent(plans) if plans.len() == keys.len()));
         let w: f64 = 8.;
-        let output = inverse_sweep(&grid, &cache, 2, &plans, w, 1).unwrap();
+        let output = batch.inverse(&cache, w, false).unwrap();
         let expected_z = -1. / w + 1. / w.powi(3) - 2. / w.powi(5);
         assert!((output[[1, 0, 0, 0, 0]] - expected_z).norm() < 1e-14);
         assert!((output[[1, 0, 0, 1, 1]] + expected_z).norm() < 1e-14);
         assert!((output[[0, 0, 0, 0, 0]] - expected_z).norm() > 1e-3);
         assert_eq!(output.index_axis(Axis(0), 0), output.index_axis(Axis(0), 2));
+    }
+
+    #[test]
+    fn same_cutoff_uses_one_highest_plan_and_grid_without_a_singleton_retry() {
+        let mut model =
+            Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
+        model.set_hop(1., 0, 1, &array![1], None);
+        // The first mixed-h group must not consume (3,1) even though its
+        // singleton grid is identical to the preceding two keys' grids.
+        let keys = [
+            (3, 2),
+            (3, 3),
+            (3, 1),
+            (1, 1),
+            (5, 1),
+            (2, 1),
+            (4, 1),
+            (5, 1),
+            (0, 1),
+        ];
+        let first = plan_batch(&model, 0, Some(1), &keys).unwrap();
+        assert_eq!(first.keys, &keys[..2]);
+        assert!(matches!(first.plans, Plans::Independent(_)));
+        let mut batch = plan_batch(&model, 0, Some(1), &keys[2..]).unwrap();
+        assert_eq!(batch.keys, &keys[2..8]);
+        assert!(matches!(&batch.plans, Plans::Prefix(p) if p.key() == (5,1)));
+        let shape =
+            |order: usize| KspaceGrid::shape_for_polynomial(&model.hamR, 1, order + 1).unwrap();
+        assert_ne!(shape(1), shape(5));
+        assert_eq!(batch.grid.shape(), shape(5));
+
+        let mut cache = FloquetHarmonicCache {
+            harmonic_min: -1,
+            harmonic_max: 1,
+            blocks: Array4::zeros((3, model.hamR.nrows(), 2, 2)),
+            used_time_grid: false,
+        };
+        // A rotating on-site doublet on every point of the nontrivial grid.
+        cache.blocks[[2, 0, 0, 1]] = C::ONE;
+        cache.blocks[[0, 0, 1, 0]] = C::ONE;
+        let w: f64 = 8.;
+        assert!(super::super::prefix_roundoff_safe(&cache, 1, 5, w));
+        let volumes = batch.inverse(&cache, w, true).unwrap();
+        for (output, &(order, _)) in volumes.outer_iter().zip(batch.keys) {
+            let mut z = -1. / w;
+            if order >= 3 {
+                z += 1. / w.powi(3);
+            }
+            if order >= 5 {
+                z -= 2. / w.powi(5);
+            }
+            for slab in output.outer_iter() {
+                assert!((slab[[0, 0, 0]] - z).norm() < 1e-14);
+                assert!((slab[[0, 1, 1]] + z).norm() < 1e-14);
+            }
+        }
+        // A mixed prefix ending at order two still uses both FFT sides;
+        // exact order-two-only duplicates keep the singleton's paired policy.
+        for (keys, paired) in [([(1, 1), (2, 1)], false), ([(2, 1), (2, 1)], true)] {
+            let mut pair = plan_batch(&model, 0, Some(1), &keys).unwrap();
+            pair.inverse(&cache, w, true).unwrap();
+            assert!(matches!(&pair.plans, Plans::Prefix(p) if p.paired_fft == paired));
+        }
+    }
+
+    #[test]
+    fn prefix_budget_counts_one_master_and_each_volume_on_its_grid() {
+        let mut model =
+            Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
+        model.set_hop(1., 0, 1, &array![1], None);
+        let keys = [
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (1, 1),
+            (7, 1),
+            (2, 1),
+            (6, 1),
+            (7, 1),
+        ];
+        let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
+        for len in 2..=keys.len() {
+            let order = keys[..len].iter().map(|&(n, _)| n).max().unwrap();
+            let grid = KspaceGrid::for_polynomial(&model.hamR, 1, order + 1).unwrap();
+            let plan = model.effective_plan(order, 1).unwrap();
+            let mut budget = model.workspace_for_cache(0, order).unwrap();
+            budget.requests = len;
+            let (_, bytes) = workspace_slab_limit(&grid, 3, 2, plan.scratch_blocks, Some(budget));
+            let batch = plan_batch(&model, limit - bytes, Some(1), &keys).unwrap();
+            assert_eq!(batch.keys, &keys[..len]);
+            assert_eq!(batch.grid.shape(), grid.shape());
+            assert!(matches!(batch.plans, Plans::Prefix(p) if p.key() == (order,1)));
+            // Only one byte less headroom: price the *admitted* requests, not
+            // a discarded later high-order probe or the full unbroken run.
+            let shorter = plan_batch(&model, limit - bytes + 1, Some(1), &keys);
+            assert_eq!(shorter.map(|b| b.keys.len()).unwrap_or(1), len - 1);
+        }
     }
 
     #[test]
@@ -274,9 +539,9 @@ mod tests {
         );
         let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
         let keys = [first, second];
-        let (plans, h, slabs) = batch_plans(&model, limit - bytes, &grid, keys.into_iter());
+        let (plans, h, slabs) = independent_plans(&model, limit - bytes, &grid, keys.into_iter());
         assert_eq!((plans.len(), h, slabs), (2, 3, 1));
-        let (plans, _, _) = batch_plans(&model, limit - bytes + 1, &grid, keys.into_iter());
+        let (plans, _, _) = independent_plans(&model, limit - bytes + 1, &grid, keys.into_iter());
         assert_eq!(plans.len(), 1);
     }
 

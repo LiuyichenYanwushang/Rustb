@@ -223,6 +223,37 @@ fn check_coefficients(harmonics: &Array3<C>, max_order: usize) -> Vec<Array2<C>>
 }
 
 #[test]
+fn unordered_prefixes_match_the_independent_exponential_series() {
+    let h = fixture();
+    let keys = [(2, 2), (6, 2), (1, 2), (5, 2), (2, 2), (6, 2)];
+    let w: f64 = 3.25;
+    let coeff = formal_effective(&h, 6);
+    let mut sums = ndarray::Array4::from_elem((keys.len(), 1, 3, 3), C::new(f64::NAN, 0.));
+    SCRATCH_BUILDS.with(|count| count.set(0));
+    Plan::new(6, 2, 3)
+        .unwrap()
+        .assemble_prefix_slab(
+            h.view().insert_axis(Axis(1)),
+            w,
+            &keys,
+            sums.view_mut(),
+            &mut SlabScratch::default(),
+        )
+        .unwrap();
+    assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 1);
+    for (&(order, _), plane) in keys.iter().zip(sums.outer_iter()) {
+        let mut expected = Array2::zeros((3, 3));
+        for (n, term) in coeff.iter().enumerate().skip(1).take(order) {
+            expected.scaled_add(C::new(w.powi(-(n as i32)), 0.), term);
+        }
+        assert!(
+            matrix_error(plane.index_axis(Axis(0), 0), expected.view()) < 2e-13,
+            "wrong prefix up to {order}"
+        );
+    }
+}
+
+#[test]
 fn hermitian_coefficients_through_seven_match_formal_exponentials() {
     let harmonics = fixture();
     assert!(exact_hermitian_series(harmonics.view()));

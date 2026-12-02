@@ -140,9 +140,10 @@
   callback borrows each full effective `Model` in input order, including
   duplicates; an empty list is a no-op, and the first callback error stops
   the sweep. Prepare input harmonics through the largest required cutoff
-  where the coefficient sampler permits sharing. Consecutive compatible
-  requests share forward FFT slices in memory-bounded batches; each uses
-  the recurrence at its own order and cutoff.
+  where the coefficient sampler permits sharing. Consecutive positive orders
+  at fixed cutoff can extract partial sums from one highest-order recurrence;
+  other compatible requests can share forward FFT slices. Each output retains
+  its own hopping support.
 - Export `CollinearModel<DIM, R>` at the crate root. Its owned constructor
   validates two `Model<false, DIM, R>` channels and requires exactly matching
   lattices and ordered atom lists, including orbital IDs and optional moments,

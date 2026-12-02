@@ -5,10 +5,74 @@
 is no separate low-order production solver. Workers process disjoint ranges
 of spatial FFT slices. The in-slice FFTs and recurrence over points are
 serial within each range; the inverse along the last physical axis can run in
-parallel across independent columns. Compatible sweep requests can share the
-forward spatial FFTs, not special low-order commutators. Measure your own grid,
+parallel across independent columns. Consecutive positive orders at fixed input
+cutoff can share one highest-order recurrence; different cutoffs can share
+compatible forward FFTs, not the recurrence coefficients. Measure your own grid,
 order, `harmonic_max` and worker counts; this schedule is not always faster.
 See [Measure the current implementation](#measure-the-current-implementation).
+
+## Sweeping the expansion order at fixed input cutoff
+
+For a group such as `[(3, 2), (1, 2), (2, 2), (3, 2)]`, the order-three
+recurrence already computed the first- and second-order means. At each `k`
+restore the means to eV once, sum them in ascending order, and copy the
+requested sums into their output planes. Inverse transform each on the
+order-three grid and add `H_0` once on that result's **own** support. The
+callback still sees `3, 1, 2, 3`. A `CollinearModel` shares work separately
+inside each original two-request, single-channel batch.
+
+This saves pointwise products but can increase peak memory: each requested
+result needs an inverse-FFT volume on the highest order's grid. The existing
+workspace budget can split the group. A conservative screen on the input
+matrix norm, `W` and the requested order keeps extreme inputs on their
+individual grids and arithmetic paths. The guard is not a convergence test:
+a larger finite grid can miss a normalization overflow sampled by the smaller
+one, and changing the order of summation can disturb exact cancellations.
+Mixed orders keep both Fourier sides; order-two input validation still runs.
+Changing `h` changes the input Hamiltonian, so those requests cannot reuse
+the same coefficients.
+
+**Work and numerical checks against `0f15b13`** (same Bernoulli solver, before
+prefix reuse): restrict the 20-state supercell below to its `R=0` block, so
+all orders see the same spatial point while the off-diagonal harmonics remain
+active. For `[1, 2, 3, 4]` at `h=2`, one complete single-channel sweep issued
+**320** complex 20×20 GEMMs, versus **446** for the previous sweep or for four
+separate calls. On the dispersive 80-state channel, `[0, 1, 2, 3]` at `h=2`
+went from **9,534 to 8,748** 80×80 GEMMs. These counts are from separate
+single-thread MKL verbose runs, one full list each, without warm-up. Across the
+benchmark set, 49 channel outputs contained 1,747 translation blocks and
+6,296,800 complex elements. Row order and support matched the pre-change
+individual calls exactly; the maximum elementwise difference was
+`2.23e-16 eV` (rounded up). This measures these fixtures, not a general error
+bound.
+
+**Complete-sweep timings.** Graphene + kagome PT antiferromagnet, circular
+`α=0.2`, `W=2 eV`, release `intel-mkl-system` on an i9-11900K (WSL2; CPUs 0–7;
+4 Rayon workers, MKL/OMP 1). Each entry is the median of six fresh processes,
+all six orderings of the three variants, with one full-list warm-up per
+process. Wall time is ms per full list; RSS is median peak MiB per process,
+including warm-up. Pair means both channels, not time per channel. `h=2`
+unless the row explicitly scans `h`. Do not compare absolute times across runs.
+
+| States/channel | List | Channels | Previous sweep ms | Prefix sweep ms | Individual calls ms | Old/new | Peak MiB old → new |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 80 | `N=0,1,2,3` | one | 476.05 | 434.39 | 463.51 | 1.096× | 90.8 → 106.5 |
+| 80 | `N=0,1,2,3` | pair | 978.91 | 895.50 | 951.89 | 1.093× | 100.6 → 111.0 |
+| 80 | `N=1,2,3` | one | 477.59 | 404.55 | 463.13 | 1.181× | 90.9 → 109.8 |
+| 20 | `N=1,2,3,4` | one | 64.54 | 51.03 | 57.39 | 1.265× | 41.5 → 45.5 |
+| 20 | `N=4,3,4,2,1` | pair | 239.36 | 185.82 | 218.58 | 1.288× | 39.9 → 40.8 |
+| 80 | `N=2`, `h=1,2,3,4` | one | 275.49 | 265.10 | 291.20 | 1.039× | 109.1 → 110.3 |
+| 80 | `N=2`, `h=1,2,3,4` | pair | 506.05 | 556.00 | 522.26 | 0.910× | 111.4 → 113.3 |
+| 20, `R=0` only | `N=1,2,3,4` | one | 1.214 | 0.744 | 1.741 | 1.631× | 26.0 → 26.1 |
+| 20, `R=0` only | `N=4,3,2,1` | one | 1.080 | 0.763 | 1.603 | 1.416× | 26.2 → 27.1 |
+
+The fixed-cutoff 80-state `N=0..3` sweep beat the previous sweep in 6/6
+single-channel and 5/6 paired rounds. The variable-cutoff rows are negative
+controls: there is no shared recurrence and the paired median was **9.9%
+slower** (only 1/6 rounds faster). Independent slabs are still inverse
+transformed immediately after their own solve; the cause of this measured
+slowdown was not isolated. The single-point control has no cost for expanding
+the grid; its speedup is not representative of a spatially dispersive model.
 
 ## Unified solver: measured against the pre-migration binaries
 
