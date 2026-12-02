@@ -421,7 +421,7 @@ pub(super) fn recursive_retained_bytes(
         .saturating_add(input_metadata)
         .saturating_add(position_index)
         .saturating_add((order as u128 + 1) * size_of::<f64>() as u128);
-    if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
+    if bytes > kspace_memory_limit() {
         return Err(TbError::Other(
             "recursive Floquet input cache and indices exceed the memory budget".into(),
         ));
@@ -476,9 +476,7 @@ impl SweepWorkspace {
         // The input, accumulated support, current layer, and next layer can
         // coexist. Reserve room for the tree nodes as well as their keys.
         let tree_bytes = 4 * (dim * size_of::<isize>() + 8 * size_of::<usize>()) as u128;
-        if self.cache_bytes.saturating_add(rows as u128 * tree_bytes)
-            > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128)
-        {
+        if self.cache_bytes.saturating_add(rows as u128 * tree_bytes) > kspace_memory_limit() {
             return Err(TbError::Other(
                 "the Floquet sweep support enumeration exceeds its memory budget".into(),
             ));
@@ -509,7 +507,7 @@ impl SweepWorkspace {
             .saturating_add(ham)
             .saturating_add(metadata)
             .saturating_add(sorted_rows.max(hermiticity).max(position));
-        if bytes > KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) {
+        if bytes > kspace_memory_limit() {
             return Err(TbError::Other(format!(
                 "the Floquet sweep needs about {:.1} GiB for its harmonic cache and static output; reduce the support or harmonic cutoff",
                 bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -526,7 +524,7 @@ impl SweepWorkspace {
 /// overrides the value; otherwise one process may use four fifths of what the
 /// OS and cgroup report, shared between the ranks the launcher announces.
 /// Unit tests keep the floor so schedules stay repeatable.
-fn kspace_memory_limit() -> u128 {
+pub(crate) fn kspace_memory_limit() -> u128 {
     static LIMIT: OnceLock<u128> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         let floor = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
@@ -635,30 +633,28 @@ fn workspace_schedule_limit(
             .rev()
             .find(|&n| slices * lanes.div_ceil(n) < slab_chain && estimate(1, n) <= limit)
         {
-            let schedule = Schedule::Points(n as usize);
-            report_schedule(grid, nsta, schedule);
-            return (Some(schedule), minimum);
+            return (Some(Schedule::Points(n as usize)), minimum);
         }
     }
-    let schedule = Schedule::Slabs(slabs as usize);
-    report_schedule(grid, nsta, schedule);
-    (Some(schedule), minimum)
+    (Some(Schedule::Slabs(slabs as usize)), minimum)
 }
 
-// One line per process, on request, so an idle-CPU launch can be diagnosed
-// without a profiler: the grid fixes the widest single parallel level.
-fn report_schedule(grid: &KspaceGrid, nsta: usize, schedule: Schedule) {
+// One line per process at the schedule actually executed, on request, so an
+// idle-CPU launch can be diagnosed without a profiler.
+pub(super) fn report_schedule(grid: &KspaceGrid, nsta: usize, schedule: Schedule, requests: usize) {
+    use std::io::Write;
     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    if !std::env::var("RUSTB_FLOQUET_SCHEDULE").is_ok_and(|value| value != "0")
-        || !ONCE.swap(false, std::sync::atomic::Ordering::Relaxed)
+    if !ONCE.swap(false, std::sync::atomic::Ordering::Relaxed)
+        || !std::env::var("RUSTB_FLOQUET_SCHEDULE").is_ok_and(|value| value != "0")
     {
         return;
     }
     let workers = match schedule {
         Schedule::Slabs(n) | Schedule::Points(n) => n,
     };
-    eprintln!(
-        "floquet k-space: {schedule:?}, {workers} workers, slices={}, k points/slice={}, states={nsta}, threads={}, budget={:.1} GiB",
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "floquet k-space: {schedule:?}, {workers} workers, requests={requests}, slices={}, k points/slice={}, states={nsta}, threads={}, budget={:.1} GiB",
         grid.slices(),
         grid.points_per_slice(),
         rayon::current_num_threads(),

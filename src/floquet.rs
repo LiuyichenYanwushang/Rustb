@@ -1691,7 +1691,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         });
         let cache_bytes =
             validate_effective_cache_layout(cache_max, self.hamR.nrows(), self.nsta())?;
-        if cache_bytes as u128 > kspace::KSPACE_MEMORY_HARD_LIMIT {
+        if cache_bytes as u128 > kspace::kspace_memory_limit() {
             return Err(TbError::Other(format!(
                 "the shared Floquet sweep harmonic cache needs {:.1} GiB, exceeding the sweep memory budget",
                 cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
