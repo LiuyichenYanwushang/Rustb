@@ -13,6 +13,23 @@ compatible forward FFTs, not the recurrence coefficients. Measure your own grid,
 order, `harmonic_max` and worker counts; this schedule is not always faster.
 See [Measure the current implementation](#measure-the-current-implementation).
 
+## Concurrency budget
+
+The scheduler used to allow a fixed 64 GiB working set. On a host with far
+more memory that floor, not the grid, decided the worker count: the admitted
+slabs dropped to one or two and most cores idled for the whole run. The budget
+now comes from the memory the OS and cgroup report as available, divided by the
+ranks the launcher announces, and keeps the old 64 GiB as a floor for small
+machines. `RUSTB_KSPACE_MEMORY_GIB` overrides it, and
+`RUSTB_FLOQUET_SCHEDULE=1` prints the grid shape, admitted schedule and budget
+once per process.
+
+The schedule itself is still one parallel level: whole slices, or one slice at
+a time with disjoint k ranges. A grid with `Z` slices and `L` points per slice
+therefore cannot use more than `max(Z, L)` workers without either nesting or
+storing every transformed slice; the tail of a `9`-slice run on `8` workers is
+also bounded by the integer number of slices per worker.
+
 ## Thread scaling when the last axis is thin
 
 With the slice-only scheduler (`144a68a`), embedding the same two-dimensional
