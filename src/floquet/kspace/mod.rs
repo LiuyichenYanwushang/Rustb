@@ -4,10 +4,10 @@
 //! k point on a zero-aliasing spatial grid. The Bernoulli recurrence returns
 //! the correction; the driven time average is added in real space.
 //!
-//! The last resolved axis is sampled in concurrent slices within the memory
-//! budget. Each task owns its harmonic scratch and a disjoint slice of the
-//! correction grid. After pointwise assembly and the in-slice inverse, a
-//! batched FFT along the last axis completes the inverse before gathering R.
+//! Stream the last resolved axis. Workers own either disjoint slices or, for
+//! an underfilled pool, disjoint k ranges of one transformed slice. After the
+//! pointwise assembly and in-slice inverse, a batched FFT along the last axis
+//! completes the inverse before gathering R.
 
 use super::*;
 use ndarray::linalg::general_mat_mul;
@@ -151,27 +151,16 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         plan.paired_fft =
             order == 2 && self.paired_order_two_fft(harmonic_cache, used_max, &rows)?;
         let grid = KspaceGrid::for_polynomial(&self.hamR, DIM, degree)?;
-        let concurrent_slabs =
+        let schedule =
             workspace_concurrency(&grid, slots, nsta, plan.scratch_blocks, Some(budget))?;
         let mut accumulator = self.effective_accumulator(order, harmonic_max)?;
-        inverse_polynomial(
-            &grid,
-            nsta,
-            slots,
-            concurrent_slabs,
+        sweep::inverse_single(
+            grid,
+            harmonic_cache,
+            plan,
+            drive.omega0_ev,
+            schedule,
             &mut accumulator,
-            |kz, mut harmonics, assembled, table| {
-                transform::slice_harmonics_into(
-                    harmonic_cache,
-                    used_max,
-                    nsta,
-                    &grid,
-                    kz,
-                    harmonics.view_mut(),
-                    plan.paired_fft,
-                )?;
-                plan.assemble_slab(harmonics.view(), drive.omega0_ev, assembled, table)
-            },
         )?;
         self.finish_effective_correction(accumulator, &rows, h0, subtract_bare)
     }
@@ -376,7 +365,7 @@ pub(super) fn kspace_anticommutator(
     }
     let dim = ham_r.ncols();
     let grid = KspaceGrid::for_polynomial(ham_r, dim, 2)?;
-    let concurrent_slabs = workspace_concurrency(&grid, 2, nsta, 0, None)?;
+    let concurrent_slabs = workspace_concurrency(&grid, 2, nsta, 0, None)?.slab_buffers();
     let (support_box, support) = blocks::quadratic_support(ham_r, dim)?;
     let mut accumulator = blocks::DenseBlocks::new(support_box, support, nsta, dim)?;
     inverse_polynomial(
@@ -385,7 +374,7 @@ pub(super) fn kspace_anticommutator(
         2,
         concurrent_slabs,
         &mut accumulator,
-        |kz, scratch, mut assembled, _: &mut ()| {
+        |kz, scratch, mut assembled| {
             let (mut left, mut right) = scratch.split_at(Axis(0), 1);
             let mut left = left.index_axis_mut(Axis(0), 0);
             let mut right = right.index_axis_mut(Axis(0), 0);
@@ -439,17 +428,33 @@ pub(super) fn recursive_retained_bytes(
     Ok(bytes)
 }
 
-/// Return the maximum number of simultaneously live slab buffers.
+/// Parallelize along one axis only: whole slices, or disjoint k ranges in one slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Schedule {
+    Slabs(usize),
+    Points(usize),
+}
+
+impl Schedule {
+    fn slab_buffers(self) -> usize {
+        match self {
+            Self::Slabs(n) => n,
+            Self::Points(_) => 1,
+        }
+    }
+}
+
 fn workspace_concurrency(
     grid: &KspaceGrid,
     slots: usize,
     nsta: usize,
     scratch_blocks: u128,
     sweep: Option<SweepWorkspace>,
-) -> Result<usize> {
-    let (slabs, one_slab_bytes) = workspace_slab_limit(grid, slots, nsta, scratch_blocks, sweep);
-    if slabs > 0 {
-        return Ok(slabs);
+) -> Result<Schedule> {
+    let (schedule, one_slab_bytes) =
+        workspace_schedule_limit(grid, slots, nsta, scratch_blocks, sweep);
+    if let Some(schedule) = schedule {
+        return Ok(schedule);
     }
     Err(TbError::Other(format!(
         "the k-space FFT exceeds the memory budget: needs about {:.1} GiB with one slab; reduce the support, harmonic cutoff, or order",
@@ -513,14 +518,15 @@ impl SweepWorkspace {
     }
 }
 
-/// Return the permitted slab concurrency (zero if none) and one-slab estimate.
-fn workspace_slab_limit(
+/// Pick a schedule within budget. The second value prices one slice and one
+/// table, retaining this pool's independent final-axis FFT scratch estimate.
+fn workspace_schedule_limit(
     grid: &KspaceGrid,
     slots: usize,
     nsta: usize,
     scratch_blocks: u128,
     sweep: Option<SweepWorkspace>,
-) -> (usize, u128) {
+) -> (Option<Schedule>, u128) {
     let requests = sweep.map_or(1, |batch| batch.requests as u128);
     let cache_bytes = sweep.map_or(0, |batch| batch.cache_bytes);
     let lanes = grid.points_per_slice() as u128;
@@ -554,12 +560,10 @@ fn workspace_slab_limit(
     // Reference Netlib uses process globals. Do not overlap its matrix products
     // across slabs, although the transforms themselves can still use Rayon.
     let max_slabs = (grid.slices() as u128).min(if netlib { 1 } else { threads });
-    // Each slab holds its harmonics and at most one recursion table, regardless
-    // of the number of points in the slab or requests in the batch.
-    let per_slab = lanes
+    let harmonic_slab = lanes
         .saturating_mul(slots as u128)
-        .saturating_add(scratch_blocks)
         .saturating_mul(block_bytes);
+    let table = scratch_blocks.saturating_mul(block_bytes);
     let in_slice_axis = (0..grid.slice_axes())
         .map(|d| grid.axis_len(d))
         .max()
@@ -575,31 +579,50 @@ fn workspace_slab_limit(
     } else {
         0
     };
-    let estimate = |slabs: u128| {
-        let front_fft = (3 * slabs)
-            .saturating_mul(in_slice_axis)
-            .saturating_mul(fft_bytes);
-        let assemble = per_slab.saturating_mul(slabs).saturating_add(front_fft);
+    let per_slab = harmonic_slab.saturating_add(3 * in_slice_axis * fft_bytes);
+    let estimate = |slabs: u128, tables: u128| {
+        let queue = if tables > slabs {
+            tables * recursive::TILE_BYTES
+        } else {
+            0
+        };
+        let assemble = per_slab
+            .saturating_mul(slabs)
+            .saturating_add(table.saturating_mul(tables))
+            .saturating_add(queue);
         base.saturating_add(assemble.max(inverse).max(position))
     };
+    let minimum = estimate(1, 1);
     let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
-    for slabs in (1..=max_slabs).rev() {
-        if estimate(slabs) <= limit {
-            return (slabs as usize, estimate(1));
+    let Some(slabs) = (1..=max_slabs).rev().find(|&n| estimate(n, n) <= limit) else {
+        return (None, minimum);
+    };
+    let slices = grid.slices() as u128;
+    // Prefer the fused slice pipeline. Switch only on an underfilled pool
+    // when splitting k shortens the longest chain of point solves, even
+    // accounting for the fact that the tiled driver visits slices serially.
+    // No nested pool, hardware-specific crossover or change in FFT count.
+    if !netlib && scratch_blocks != 0 && slabs < threads {
+        let slab_chain = slices.div_ceil(slabs) * lanes;
+        if let Some(n) = ((slabs + 1)..=threads.min(lanes))
+            .rev()
+            .find(|&n| slices * lanes.div_ceil(n) < slab_chain && estimate(1, n) <= limit)
+        {
+            return (Some(Schedule::Points(n as usize)), minimum);
         }
     }
-    (0, estimate(1))
+    (Some(Schedule::Slabs(slabs as usize)), minimum)
 }
 
 /// Give each task a disjoint part of the output grid and one reusable buffer
 /// for the input harmonic slab. The full harmonic volume is never stored.
-fn inverse_polynomial<S: Default>(
+fn inverse_polynomial(
     grid: &KspaceGrid,
     nsta: usize,
     scratch_slots: usize,
     concurrent_slabs: usize,
     accumulator: &mut blocks::DenseBlocks,
-    assemble: impl Fn(usize, ArrayViewMut4<'_, C>, ArrayViewMut3<'_, C>, &mut S) -> Result<()> + Sync,
+    assemble: impl Fn(usize, ArrayViewMut4<'_, C>, ArrayViewMut3<'_, C>) -> Result<()> + Sync,
 ) -> Result<()> {
     let slices = grid.slices();
     let lanes = grid.points_per_slice();
@@ -618,9 +641,8 @@ fn inverse_polynomial<S: Default>(
         .into_par_iter()
         .try_for_each(|(first, mut part)| -> Result<()> {
             let mut scratch = Array4::zeros((scratch_slots, lanes, nsta, nsta));
-            let mut state = S::default();
             for (i, mut slab) in part.outer_iter_mut().enumerate() {
-                assemble(first + i, scratch.view_mut(), slab.view_mut(), &mut state)?;
+                assemble(first + i, scratch.view_mut(), slab.view_mut())?;
                 transform::inverse_slice_inplace(slab, grid)?;
             }
             Ok(())
@@ -737,14 +759,14 @@ fn independent_slabs_overlap_on_the_rayon_pool() {
         .unwrap();
     pool.install(|| {
         let slabs = workspace_concurrency(&grid, 1, 1, 0, None).unwrap();
-        assert_eq!(slabs, 2);
+        assert_eq!(slabs, Schedule::Slabs(2));
         inverse_polynomial(
             &grid,
             1,
             1,
-            slabs,
+            slabs.slab_buffers(),
             &mut accumulator,
-            |k, _, mut out, _: &mut ()| {
+            |k, _, mut out| {
                 if k == 0 || k == grid.slices().div_ceil(2) {
                     let mut count = gate.0.lock().unwrap();
                     *count += 1;
@@ -767,7 +789,7 @@ fn independent_slabs_overlap_on_the_rayon_pool() {
 
 #[cfg(test)]
 #[test]
-fn one_slice_owns_one_table_regardless_of_pool_size() {
+fn one_harmonic_slice_can_share_only_as_many_point_tables_as_fit() {
     let input = ndarray::array![[0, 0], [-2, 0], [2, 0]];
     let grid = KspaceGrid::for_polynomial(&input, 2, 4).unwrap();
     assert_eq!(grid.slices(), 1);
@@ -777,10 +799,64 @@ fn one_slice_owns_one_table_regardless_of_pool_size() {
             .num_threads(threads)
             .build()
             .unwrap()
-            .install(|| workspace_slab_limit(&grid, 65, 800, plan.scratch_blocks, None))
+            .install(|| workspace_schedule_limit(&grid, 65, 800, plan.scratch_blocks, None))
     };
-    assert_eq!(estimate(1).0, 1);
-    assert_eq!(estimate(1), estimate(16));
+    let (single, minimum) = estimate(1);
+    assert_eq!(single, Some(Schedule::Slabs(1)));
+    let (many, same_minimum) = estimate(16);
+    assert_eq!(minimum, same_minimum);
+    let table_bytes = plan.scratch_blocks * 800u128.pow(2) * size_of::<C>() as u128;
+    let fits = (KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128) - minimum + table_bytes)
+        / (table_bytes + recursive::TILE_BYTES);
+    if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
+        assert_eq!(many, single);
+    } else {
+        assert!(fits > 1 && fits < 16);
+        assert_eq!(many, Some(Schedule::Points(fits as usize)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn point_schedule_reduces_tables_before_declining_the_same_input() {
+    use ndarray::array;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let grid = KspaceGrid::for_polynomial(&array![[0, 0], [-2, 0], [2, 0]], 2, 2).unwrap();
+        let plan = recursive::Plan::new(2, 1, 3).unwrap();
+        let layout = |cache_bytes| {
+            workspace_schedule_limit(
+                &grid,
+                3,
+                3,
+                plan.scratch_blocks,
+                Some(SweepWorkspace {
+                    requests: 3,
+                    cache_bytes,
+                    has_position: false,
+                }),
+            )
+        };
+        let (_, one) = layout(0);
+        let second_table =
+            plan.scratch_blocks * 9 * size_of::<C>() as u128 + 2 * recursive::TILE_BYTES;
+        let cap = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
+        let two = if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
+            Schedule::Slabs(1)
+        } else {
+            Schedule::Points(2)
+        };
+        assert_eq!(layout(cap - one - second_table).0, Some(two));
+        assert_eq!(
+            layout(cap - one - second_table + 1).0,
+            Some(Schedule::Slabs(1))
+        );
+        assert_eq!(layout(cap - one).0, Some(Schedule::Slabs(1)));
+        assert_eq!(layout(cap - one + 1).0, None);
+    });
 }
 
 #[cfg(test)]
@@ -797,8 +873,8 @@ fn workspace_counts_output_metadata_for_small_matrices() {
 fn workspace_counts_recursive_scratch_alongside_harmonics() {
     let grid = KspaceGrid::for_polynomial(&ndarray::array![[0]], 1, 3).unwrap();
     let plan = recursive::Plan::new(2, 1, 8_000).unwrap();
-    let (_, base) = workspace_slab_limit(&grid, 3, 8_000, 0, None);
-    let (_, total) = workspace_slab_limit(&grid, 3, 8_000, plan.scratch_blocks, None);
+    let (_, base) = workspace_schedule_limit(&grid, 3, 8_000, 0, None);
+    let (_, total) = workspace_schedule_limit(&grid, 3, 8_000, plan.scratch_blocks, None);
     assert_eq!(
         total - base,
         plan.scratch_blocks * 8_000u128.pow(2) * size_of::<C>() as u128

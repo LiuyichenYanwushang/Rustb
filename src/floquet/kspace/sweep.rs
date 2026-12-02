@@ -1,7 +1,7 @@
 //! Ordered, memory-bounded batches of effective-model corrections.
 
 use super::*;
-use ndarray::Array5;
+use ndarray::{Array5, ArrayViewMut5};
 
 pub(super) fn visit_effective<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     model: &Model<SPIN, DIM, R>,
@@ -98,7 +98,28 @@ struct Batch<'a> {
     grid: KspaceGrid,
     plans: Plans,
     h: isize,
-    slabs: usize,
+    schedule: Schedule,
+}
+
+pub(super) fn inverse_single(
+    grid: KspaceGrid,
+    cache: &FloquetHarmonicCache,
+    plan: recursive::Plan,
+    omega: f64,
+    schedule: Schedule,
+    accumulator: &mut blocks::DenseBlocks,
+) -> Result<()> {
+    let key = plan.key();
+    let paired = plan.paired_fft;
+    let mut batch = Batch {
+        keys: std::slice::from_ref(&key),
+        grid,
+        plans: Plans::Prefix(plan),
+        h: key.1,
+        schedule,
+    };
+    let mut volume = batch.inverse(cache, omega, paired)?;
+    gather_correction(&batch.grid, volume.index_axis_mut(Axis(0), 0), accumulator)
 }
 
 fn plan_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
@@ -138,13 +159,13 @@ fn plan_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
         .enumerate()
         .take_while(|&item| compatible(item))
         .map(|(_, key)| key);
-    let (plans, h, slabs) = independent_plans(model, cache_bytes, &grid, keys);
+    let (plans, h, schedule) = independent_plans(model, cache_bytes, &grid, keys)?;
     (plans.len() >= 2).then(|| Batch {
         keys: &requests[..plans.len()],
         grid,
         plans: Plans::Independent(plans),
         h,
-        slabs,
+        schedule,
     })
 }
 
@@ -172,7 +193,7 @@ fn prefix_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
             master = Some((grid, plan, budget));
         }
         let (grid, plan, budget) = master.as_ref()?;
-        let (slabs, _) = workspace_slab_limit(
+        workspace_schedule_limit(
             grid,
             (2 * h + 1) as usize,
             model.nsta(),
@@ -181,8 +202,8 @@ fn prefix_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
                 requests: len,
                 ..*budget
             }),
-        );
-        (slabs != 0).then_some(slabs)
+        )
+        .0
     };
     let (mut len, mut highest) = (0, 0);
     let (mut probe, mut upper) = (2, requests.len());
@@ -213,14 +234,14 @@ fn prefix_batch<'a, const SPIN: bool, const DIM: usize, R: RMatrixData>(
             len + (upper - len).div_ceil(2)
         };
     }
-    let slabs = admit(highest, len)?;
+    let schedule = admit(highest, len)?;
     let (grid, plan, _) = master?;
     Some(Batch {
         keys: &requests[..len],
         grid,
         plans: Plans::Prefix(plan),
         h,
-        slabs,
+        schedule,
     })
 }
 
@@ -231,10 +252,10 @@ fn independent_plans<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     cache_bytes: u128,
     grid: &KspaceGrid,
     requests: impl Iterator<Item = (usize, isize)>,
-) -> (Vec<recursive::Plan>, isize, usize) {
+) -> Option<(Vec<recursive::Plan>, isize, Schedule)> {
     let mut plans = Vec::<recursive::Plan>::new();
     let mut cache_and_coefficients = cache_bytes;
-    let (mut used_h, mut scratch, mut slabs) = (0, 0, 0);
+    let (mut used_h, mut scratch, mut schedule) = (0, 0, None);
     let mut previous_order = None;
     for (order, h) in requests {
         let Some(degree) = order.checked_add(1) else {
@@ -268,23 +289,22 @@ fn independent_plans<const SPIN: bool, const DIM: usize, R: RMatrixData>(
         let next_h = used_h.max(h);
         // Keys run serially on a slab: price its largest table, not their sum.
         let next_scratch = scratch.max(plan.scratch_blocks);
-        let (next_slabs, _) = workspace_slab_limit(
+        let (Some(next_schedule), _) = workspace_schedule_limit(
             grid,
             (2 * next_h + 1) as usize,
             model.nsta(),
             next_scratch,
             Some(budget),
-        );
-        if next_slabs == 0 {
+        ) else {
             break;
-        }
+        };
         plans.reserve_exact(capacity - plans.len());
         plans.push(plan);
         cache_and_coefficients += (order as u128 + 1) * size_of::<f64>() as u128;
-        (used_h, scratch, slabs) = (next_h, next_scratch, next_slabs);
+        (used_h, scratch, schedule) = (next_h, next_scratch, Some(next_schedule));
         previous_order = Some(order);
     }
-    (plans, used_h, slabs)
+    Some((plans, used_h, schedule?))
 }
 
 impl Batch<'_> {
@@ -295,7 +315,7 @@ impl Batch<'_> {
         exact: bool,
     ) -> Result<Array5<C>> {
         let grid = &self.grid;
-        let (used_h, concurrent) = (self.h, self.slabs);
+        let used_h = self.h;
         // Reconstructing H_-m from H_m† can break exact equalities used by
         // other orders, even for a (1, 2) prefix. Never force them onto it.
         let paired = exact && self.keys.iter().all(|&(n, _)| n == 2);
@@ -310,62 +330,78 @@ impl Batch<'_> {
         let nsta = cache.blocks.len_of(Axis(2));
         let slices = grid.slices();
         let lanes = grid.points_per_slice();
-        // Request-major volumes keep the final-axis inverse standard layout.
-        // Split the slab axis to give each task disjoint writes into every volume.
-        let mut volumes = Array5::zeros((self.keys.len(), slices, lanes, nsta, nsta));
-        let mut rest = volumes.view_mut();
-        let mut tasks = Vec::with_capacity(concurrent);
-        let mut first = 0;
-        for task in 0..concurrent {
-            let len = slices / concurrent + usize::from(task < slices % concurrent);
-            let (part, remain) = rest.split_at(Axis(1), len);
-            tasks.push((first, part));
-            rest = remain;
-            first += len;
-        }
-        tasks
-            .into_par_iter()
-            .try_for_each(|(first, mut part)| -> Result<()> {
-                let mut harmonics = Array4::zeros(((2 * used_h + 1) as usize, lanes, nsta, nsta));
-                let mut scratch = recursive::SlabScratch::default();
-                for (i, mut dst) in part.axis_iter_mut(Axis(1)).enumerate() {
-                    transform::slice_harmonics_into(
-                        cache,
-                        used_h,
-                        nsta,
-                        grid,
-                        first + i,
-                        harmonics.view_mut(),
-                        paired,
-                    )?;
-                    match &self.plans {
-                        Plans::Prefix(plan) => {
-                            plan.assemble_prefix_slab(
-                                harmonics.view(),
-                                omega,
-                                self.keys,
-                                dst.view_mut(),
-                                &mut scratch,
-                            )?;
-                            for slab in dst.outer_iter_mut() {
-                                transform::inverse_slice_inplace(slab, grid)?;
-                            }
+        let run = |first: usize,
+                   mut part: ArrayViewMut5<'_, C>,
+                   tables: &mut [recursive::SlabScratch]|
+         -> Result<()> {
+            let mut harmonics = Array4::zeros(((2 * used_h + 1) as usize, lanes, nsta, nsta));
+            for (i, mut dst) in part.axis_iter_mut(Axis(1)).enumerate() {
+                transform::slice_harmonics_into(
+                    cache,
+                    used_h,
+                    nsta,
+                    grid,
+                    first + i,
+                    harmonics.view_mut(),
+                    paired,
+                )?;
+                match &self.plans {
+                    Plans::Prefix(plan) => {
+                        plan.assemble_tiles(
+                            harmonics.view(),
+                            omega,
+                            self.keys,
+                            dst.view_mut(),
+                            tables,
+                        )?;
+                        for slab in dst.outer_iter_mut() {
+                            transform::inverse_slice_inplace(slab, grid)?;
                         }
-                        Plans::Independent(plans) => {
-                            // Each separate solve produces a complete slab. Invert it
-                            // immediately, as in the single-order sweep, while it is hot.
-                            for (plan, mut slab) in plans.iter().zip(dst.outer_iter_mut()) {
-                                let h = plan.key().1;
-                                let window =
-                                    harmonics.slice(s![used_h - h..=used_h + h, .., .., ..]);
-                                plan.assemble_slab(window, omega, slab.view_mut(), &mut scratch)?;
-                                transform::inverse_slice_inplace(slab, grid)?;
-                            }
+                    }
+                    Plans::Independent(plans) => {
+                        // Invert each completed window immediately while its slab is hot.
+                        for (plan, mut slab) in plans.iter().zip(dst.outer_iter_mut()) {
+                            let key = plan.key();
+                            let h = key.1;
+                            let window = harmonics.slice(s![used_h - h..=used_h + h, .., .., ..]);
+                            plan.assemble_tiles(
+                                window,
+                                omega,
+                                &[key],
+                                slab.view_mut().insert_axis(Axis(0)),
+                                tables,
+                            )?;
+                            transform::inverse_slice_inplace(slab, grid)?;
                         }
                     }
                 }
-                Ok(())
-            })?;
+            }
+            Ok(())
+        };
+        // Request-major volumes keep the final-axis inverse standard layout.
+        let mut volumes = Array5::zeros((self.keys.len(), slices, lanes, nsta, nsta));
+        match self.schedule {
+            Schedule::Slabs(concurrent) => {
+                let mut rest = volumes.view_mut();
+                let mut tasks = Vec::with_capacity(concurrent);
+                let mut first = 0;
+                for task in 0..concurrent {
+                    let len = slices / concurrent + usize::from(task < slices % concurrent);
+                    let (part, remain) = rest.split_at(Axis(1), len);
+                    tasks.push((first, part));
+                    rest = remain;
+                    first += len;
+                }
+                tasks
+                    .into_par_iter()
+                    .try_for_each(|(first, part)| run(first, part, &mut [Default::default()]))?;
+            }
+            Schedule::Points(count) => {
+                let mut tables = Vec::with_capacity(count);
+                tables.resize_with(count, recursive::SlabScratch::default);
+                run(0, volumes.view_mut(), &mut tables)?;
+            }
+        }
         Ok(volumes)
     }
 }
@@ -466,6 +502,73 @@ mod tests {
     }
 
     #[test]
+    fn thin_grid_batches_match_the_serial_inverse_without_replay() {
+        let mut model =
+            Model::<false, 3>::tb_model(Array2::eye(3), array![[0., 0., 0.], [0.5, 0., 0.]], None)
+                .unwrap();
+        let r = array![2, 1, 1];
+        model.set_hop(1., 0, 1, &r, None);
+        let plus = crate::find_R(&model.hamR, &r).unwrap();
+        let minus = crate::find_R(&model.hamR, &(-&r)).unwrap();
+        let mut cache = FloquetHarmonicCache {
+            harmonic_min: -2,
+            harmonic_max: 2,
+            blocks: Array4::zeros((5, model.hamR.nrows(), 2, 2)),
+            used_time_grid: false,
+        };
+        // H_+m is a rotating doublet with both onsite and translated terms.
+        // Its first-order mass varies across k, and H_0 makes order two distinct.
+        cache.blocks[[2, 0, 0, 0]] = C::from(0.5);
+        cache.blocks[[2, 0, 1, 1]] = C::from(-0.5);
+        for (m, g) in [(1, 0.375), (2, 0.25)] {
+            cache.blocks[[2 + m, 0, 0, 1]] = C::ONE;
+            cache.blocks[[2 - m, 0, 1, 0]] = C::ONE;
+            cache.blocks[[2 + m, plus, 0, 1]] = C::from(g);
+            cache.blocks[[2 - m, minus, 1, 0]] = C::from(g);
+        }
+        let pools = [1, 8].map(|n| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+        });
+        let netlib = cfg!(any(feature = "netlib-static", feature = "netlib-system"));
+        for (keys, slices) in [([(1, 2), (1, 1), (1, 2)], 5), ([(2, 1), (1, 1), (2, 1)], 7)] {
+            let [reference, tiled] = pools.each_ref().map(|pool| {
+                pool.install(|| {
+                    let bytes = cache.blocks.len() as u128 * size_of::<C>() as u128;
+                    let mut batch = plan_batch(&model, bytes, Some(1), &keys).unwrap();
+                    assert_eq!(batch.keys, &keys);
+                    assert_eq!(batch.grid.slices(), slices);
+                    assert!(batch.grid.points_per_slice() >= 20);
+                    assert_eq!(
+                        batch.schedule,
+                        if netlib || pool.current_num_threads() == 1 {
+                            Schedule::Slabs(1)
+                        } else {
+                            Schedule::Points(8)
+                        }
+                    );
+                    batch.inverse(&cache, 4., false).unwrap()
+                })
+            });
+            assert_ne!(
+                reference.index_axis(Axis(1), 0),
+                reference.index_axis(Axis(1), 1)
+            );
+            assert_ne!(
+                reference.index_axis(Axis(0), 0),
+                reference.index_axis(Axis(0), 1)
+            );
+            assert_eq!(
+                reference.index_axis(Axis(0), 0),
+                reference.index_axis(Axis(0), 2)
+            );
+            assert_eq!(reference, tiled);
+        }
+    }
+
+    #[test]
     fn prefix_budget_counts_one_master_and_each_volume_on_its_grid() {
         let mut model =
             Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
@@ -487,7 +590,8 @@ mod tests {
             let plan = model.effective_plan(order, 1).unwrap();
             let mut budget = model.workspace_for_cache(0, order).unwrap();
             budget.requests = len;
-            let (_, bytes) = workspace_slab_limit(&grid, 3, 2, plan.scratch_blocks, Some(budget));
+            let (_, bytes) =
+                workspace_schedule_limit(&grid, 3, 2, plan.scratch_blocks, Some(budget));
             let batch = plan_batch(&model, limit - bytes, Some(1), &keys).unwrap();
             assert_eq!(batch.keys, &keys[..len]);
             assert_eq!(batch.grid.shape(), grid.shape());
@@ -522,8 +626,8 @@ mod tests {
             .workspace_for_cache(plan_bytes as u128, second.0)
             .unwrap();
         mixed.requests = 2;
-        let (_, bytes) = workspace_slab_limit(&grid, 7, 2, scratch, Some(mixed));
-        let (_, one_volume) = workspace_slab_limit(
+        let (_, bytes) = workspace_schedule_limit(&grid, 7, 2, scratch, Some(mixed));
+        let (_, one_volume) = workspace_schedule_limit(
             &grid,
             7,
             2,
@@ -539,9 +643,11 @@ mod tests {
         );
         let limit = KSPACE_MEMORY_HARD_LIMIT.min(isize::MAX as u128);
         let keys = [first, second];
-        let (plans, h, slabs) = independent_plans(&model, limit - bytes, &grid, keys.into_iter());
-        assert_eq!((plans.len(), h, slabs), (2, 3, 1));
-        let (plans, _, _) = independent_plans(&model, limit - bytes + 1, &grid, keys.into_iter());
+        let (plans, h, schedule) =
+            independent_plans(&model, limit - bytes, &grid, keys.into_iter()).unwrap();
+        assert_eq!((plans.len(), h, schedule), (2, 3, Schedule::Slabs(1)));
+        let (plans, _, _) =
+            independent_plans(&model, limit - bytes + 1, &grid, keys.into_iter()).unwrap();
         assert_eq!(plans.len(), 1);
     }
 
@@ -557,12 +663,12 @@ mod tests {
             has_position: false,
         };
         let scratch = recursive::Plan::new(2, 1, nsta).unwrap().scratch_blocks;
-        let (_, without_position) = workspace_slab_limit(&grid, 3, nsta, scratch, Some(batch));
+        let (_, without_position) = workspace_schedule_limit(&grid, 3, nsta, scratch, Some(batch));
         let batch = SweepWorkspace {
             has_position: true,
             ..batch
         };
-        let (_, with_position) = workspace_slab_limit(&grid, 3, nsta, scratch, Some(batch));
+        let (_, with_position) = workspace_schedule_limit(&grid, 3, nsta, scratch, Some(batch));
         let position_bytes =
             grid.total_points() as u128 * 3 * (nsta as u128).pow(2) * size_of::<C>() as u128;
         assert!(with_position > without_position);
@@ -573,17 +679,21 @@ mod tests {
             cache_bytes: limit - with_position,
             ..batch
         };
-        assert!(workspace_slab_limit(&grid, 3, nsta, scratch, Some(batch)).0 > 0);
+        assert!(
+            workspace_schedule_limit(&grid, 3, nsta, scratch, Some(batch))
+                .0
+                .is_some()
+        );
         let batch = SweepWorkspace {
             cache_bytes: batch.cache_bytes + 1,
             ..batch
         };
         assert_eq!(
-            workspace_slab_limit(&grid, 3, nsta, scratch, Some(batch)).0,
-            0
+            workspace_schedule_limit(&grid, 3, nsta, scratch, Some(batch)).0,
+            None
         );
         assert!(
-            workspace_slab_limit(
+            workspace_schedule_limit(
                 &grid,
                 3,
                 nsta,
@@ -593,7 +703,8 @@ mod tests {
                     ..batch
                 })
             )
-            .0 > 0
+            .0
+            .is_some()
         );
     }
 
@@ -607,10 +718,14 @@ mod tests {
             has_position: true,
         };
         let scratch = recursive::Plan::new(4, 1, 2).unwrap().scratch_blocks;
-        assert!(workspace_slab_limit(&grid, 3, 2, scratch, None).0 > 0);
+        assert!(
+            workspace_schedule_limit(&grid, 3, 2, scratch, None)
+                .0
+                .is_some()
+        );
         assert_eq!(
-            workspace_slab_limit(&grid, 3, 2, scratch, Some(single)).0,
-            0
+            workspace_schedule_limit(&grid, 3, 2, scratch, Some(single)).0,
+            None
         );
 
         let (rows, nsta) = (8, 5);

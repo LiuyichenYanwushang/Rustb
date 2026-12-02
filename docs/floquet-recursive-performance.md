@@ -2,14 +2,78 @@
 
 **Current implementation.** `Model::floquet_effective_model` and its
 `CollinearModel` counterpart use the finite-order Bernoulli recurrence; there
-is no separate low-order production solver. Workers process disjoint ranges
-of spatial FFT slices. The in-slice FFTs and recurrence over points are
-serial within each range; the inverse along the last physical axis can run in
+is no separate low-order production solver. On MKL and OpenBLAS, workers
+normally process disjoint ranges of spatial FFT slices. When slices underfill
+the pool, the driver can instead stream one slice at a time and partition its
+independent k points. It does not parallelize the FFT inside a slice or mix
+both schedules. The inverse along the last physical axis can still run in
 parallel across independent columns. Consecutive positive orders at fixed input
 cutoff can share one highest-order recurrence; different cutoffs can share
 compatible forward FFTs, not the recurrence coefficients. Measure your own grid,
 order, `harmonic_max` and worker counts; this schedule is not always faster.
 See [Measure the current implementation](#measure-the-current-implementation).
+
+## Thread scaling when the last axis is thin
+
+With the slice-only scheduler (`144a68a`), embedding the same two-dimensional
+Hamiltonian as `(Rx, Ry, 0)` in three dimensions leaves 49 independent k
+points at order two, but collapses the streaming axis from seven slices to
+one. In a diagnostic run at 80 states/channel (one channel, `N=2`, `h=2`),
+the baseline 3D build took 75.6/75.4/75.2/78.0 ms at 1/2/4/8 Rayon workers
+(three fresh processes per setting). At eight workers, user + system CPU time
+was only 0.93 times elapsed time for the entire process. In a separate 8-worker
+`perf record` run on this thin grid, 53.65% of sampled user cycles were in the
+GEMM family, 18.86% in the recurrence itself, and 6.69% in the FFT library.
+These are exclusive sample shares, not wall-clock phase timings.
+
+The new driver compares two schedules without changing the FFT grid or one
+k point's arithmetic. Let `Z` be the number of slices, `L` the number of k
+points in a slice, `S` the admitted slice workers and `K` the candidate point
+workers. Normally each worker transforms and solves its own slices. If `S`
+underfills the pool and `Z ceil(L/K) < ceil(Z/S) L`, splitting a slice shortens
+the longest chain of point solves. In that case the driver may stream one
+slice at a time and give each of `K` tasks a disjoint, contiguous k range.
+Tiles borrow the same input: no per-tile FFT or copy of the harmonic slice.
+Each active tile needs one recursion table; if those do not fit, try fewer
+tables before reverting to the slice schedule. The work estimate is not a
+wall-time model: it does not price bandwidth or the now-serial sequence of
+slice FFTs. In particular, on a `7×7` grid eight workers still use seven
+slice tasks; the implementation does not mix both parallel levels. Reference
+Netlib keeps matrix products serial. The linear-`q` anticommutator is unchanged.
+
+**Full-call comparison, 180 states per channel.** On an Intel i9-11900K
+(WSL2, CPUs 0–7), compare `144a68a` to the new scheduler using the same release
+build settings and single-threaded system MKL. Time one channel of a `6×6`
+graphene+kagome supercell, with or without the equivalent `Rz=0` embedding.
+`W=2 eV`, circular drive `a=(0.2, 0.2i)`, input cutoff `h=2`. The table gives
+medians of warmed complete calls across four fresh processes per variant (two
+old/new and two new/old rounds). RSS is the **largest process peak** over the
+four, including model setup and warm-up, not the planner's workspace estimate.
+
+| Geometry / request | Rayon workers | Old → new (ms) | Old/new | Peak RSS old → new (MiB) |
+|---|---:|---:|---:|---:|
+| `7×7×1`, order 2 | 4 | 803.55 → 437.99 | 1.83× | 232.5 → 285.4 |
+| `7×7×1`, order 2 | 8 | 920.71 → 422.11 | 2.18× | 228.8 → 355.8 |
+| `7×7×1`, sweep orders 1, 2 | 4 | 1242.95 → 656.64 | 1.89× | 236.5 → 291.5 |
+| `7×7×1`, sweep orders 1, 2 | 8 | 1231.52 → 628.49 | 1.96× | 236.5 → 363.6 |
+| `7×7`, order 2 | 8 | 333.83 → 344.90 | 0.97× | 346.7 → 350.9 |
+| `7×7`, sweep orders 1, 2 | 8 | 439.27 → 458.55 | 0.96× | 373.9 → 372.1 |
+
+All four thin-grid pairs favored the new version in every round; neither
+2D eight-worker comparison did (two wins in four rounds each). The smaller
+20-state, two-channel varying-`h` sweep also illustrates the trade-off: at four
+workers, 7.71 → 8.43 ms in 2D and 16.28 → 9.64 ms on the embedded layer.
+These measurements do not establish scaling on a many-socket or 256-core host.
+
+Across all fixture sizes and thread counts, 196 complete model outputs were
+checked against the same geometry's one-worker baseline: ordered translations
+matched, all matrix elements were finite, and the largest absolute difference
+was zero. Comparing the two embeddings separately gave a maximum difference
+of `2.23e-16` or less. Single-thread `MKL_VERBOSE` counts were unchanged in
+both geometries: 686 ZGEMMs for the 80-state order-2 model, 8,748 for the
+45-state three-order prefix, and 4,508 for the 20-state two-channel sweep.
+The speedup comes from running the same point solves concurrently, not from
+skipping products or approximating the Hamiltonian.
 
 ## Sweeping the expansion order at fixed input cutoff
 
@@ -478,8 +542,9 @@ So the nested fan-out is a clear loss below ~100 states and a small gain at
 That revision removed two parallel regions: in-slice transforms and the
 per-link coefficient build (usually only a handful of distinct Peierls links).
 Slabs, point batches and the final-axis transform were still parallel then;
-**the current kernel no longer parallelizes points inside a slice**. The
-combined A/B compared builds differing only at those two sites, with three
+the subsequent slab-only kernel removed that nested point parallelism. Today's
+scheduler chooses between slices and point ranges instead of nesting them.
+The combined A/B compared builds differing only at those two sites, with three
 interleaved processes per cell:
 
 | States/channel | workers | nested FFT + parallel links | serial FFT + links | ratio |

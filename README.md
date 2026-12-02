@@ -852,8 +852,8 @@ nested-commutator (`T`) cache is kept, and penultimate even-depth `T` blocks are
 transient. Earlier right-hand sides (`Phi`) become generators in place. At
 order `N >= 2` the penultimate `Phi` is instead combined with the other terms
 that share `S_1` in the final mean, avoiding repeated matrix products.
-Recurrence scratch is local to a worker's slice range, reused across points
-and released when the range finishes. Operand block activity is cached
+Each active slice or point range reuses its own recurrence scratch across k
+points; no recursion table is allocated per point. Operand block activity is cached
 with an early-exit nonzero scan. The first commutator combines unordered
 harmonic pairs by antisymmetry. At order two,
 exactly conjugate bare hoppings (or the validated full-position cache) allow
@@ -899,10 +899,12 @@ paired with down and visited before returning that error, unless down or the
 callback fails first. The [paired sweep example](<SKILLS.md#collinear-floquet-sweep>)
 shows how to solve bands on a caller-owned k-point chunk.
 
-With OpenBLAS or MKL, workers process disjoint ranges of k slices within
-the memory budget. Harmonics stay slice-local; the FFTs and recurrence over
-points within a slice are serial. The inverse FFT along the last physical
-axis can run in parallel across independent columns of the correction grid.
+With OpenBLAS or MKL, workers normally process disjoint ranges of k slices.
+If too few slices can run at once (e.g. a 3D layer with no hopping along the
+last axis), workers can instead share one transformed slice and solve disjoint
+ranges of k points. Each extra recursion table must fit the workspace budget.
+The in-slice FFTs stay serial; the final-axis inverse can run across independent
+columns of the correction grid.
 Use single-threaded BLAS (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`)
 to avoid oversubscribing Rayon. Netlib keeps matrix products serial for safety.
 

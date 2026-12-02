@@ -1183,9 +1183,10 @@ No user k-mesh or target hopping range is needed. For `h > 0` the spatial
 FFT resolves degree `order + 1` without aliasing: e.g. at second order an
 output translation can be a sum of three input translations.
 
-With OpenBLAS or MKL, Rayon workers take disjoint ranges of k slices,
-limited by the working-set budget. Within each slice, both the FFTs and
-the pointwise recurrences are serial. The inverse FFT along the last
+With OpenBLAS or MKL, Rayon workers normally take disjoint ranges of k slices.
+On a thin grid they can instead solve consecutive k-point ranges within one
+transformed slice, with a budgeted recursion table per range. The two levels
+are not nested; in-slice FFTs stay serial. The inverse FFT along the last
 physical axis can run in parallel across independent columns. Pin BLAS to
 one thread (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`) to avoid
 oversubscription. Netlib evaluates one slice at a time for serial matrix

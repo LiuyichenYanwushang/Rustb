@@ -19,6 +19,7 @@ use ndarray::{
     Array2, Array3, ArrayView2, ArrayView3, ArrayView4, ArrayViewMut3, ArrayViewMut4, Axis, Slice,
     Zip,
 };
+use rayon::prelude::*;
 
 /// Scalar layout shared by the public preflight and each worker's scratch.
 /// No order-specific formula table or arbitrary maximum expansion order.
@@ -156,6 +157,52 @@ impl Plan {
         self.assemble_recording(harmonics, omega, out, table, |_, _, _| {})
     }
 
+    /// With one table, stay on the calling slice worker. Otherwise this is
+    /// the *only* parallel stage: each task borrows consecutive k points of
+    /// the same transformed harmonics and writes those points on every plane.
+    pub(super) fn assemble_tiles(
+        &self,
+        mut harmonics: ArrayView4<'_, C>,
+        omega: f64,
+        keys: &[(usize, isize)],
+        mut out: ArrayViewMut4<'_, C>,
+        tables: &mut [SlabScratch],
+    ) -> Result<()> {
+        let run = |h: ArrayView4<'_, C>, dst: ArrayViewMut4<'_, C>, table: &mut SlabScratch| {
+            if keys == [self.key()] && dst.len_of(Axis(0)) == 1 {
+                self.assemble_slab(h, omega, dst.index_axis_move(Axis(0), 0), table)
+            } else {
+                self.assemble_prefix_slab(h, omega, keys, dst, table)
+            }
+        };
+        if let [table] = tables {
+            return run(harmonics, out, table);
+        }
+        let points = harmonics.len_of(Axis(1));
+        let count = tables.len();
+        if count == 0 || count > points || out.len_of(Axis(1)) != points {
+            return Err(TbError::Other(
+                "invalid recursive Floquet k-point partition".into(),
+            ));
+        }
+        let mut tiles = Vec::with_capacity(count);
+        for (i, table) in tables.iter_mut().enumerate() {
+            let len = points / count + usize::from(i < points % count);
+            let (h, next_h) = harmonics.split_at(Axis(1), len);
+            let (dst, next_dst) = out.split_at(Axis(1), len);
+            tiles.push((h, dst, table));
+            (harmonics, out) = (next_h, next_dst);
+        }
+        // Keep the first failing k in a slice, not whichever task fails first.
+        match tiles
+            .into_par_iter()
+            .find_map_first(|(h, dst, t)| run(h, dst, t).err())
+        {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// One input polynomial, one solve per k. Write requested partial sums
     /// into the sweep's disjoint output planes, including repeated orders.
     pub(super) fn assemble_prefix_slab(
@@ -227,8 +274,8 @@ impl Plan {
         if points == 0 {
             return Ok(());
         }
-        // The caller already owns this spatial slab. Keep the whole point
-        // loop and its scratch on one worker; never spawn per-slice jobs.
+        // The caller owns this entire slice or k tile and its reusable table.
+        // Never split the recurrence or reorder sums at a single point.
         let scratch = table.for_plan(self);
         for (point, mut target) in out.outer_iter_mut().enumerate() {
             scratch.solve_recording(
@@ -297,6 +344,12 @@ struct Scratch {
 /// release the old one before allocating the next, as in the workspace budget.
 #[derive(Default)]
 pub(super) struct SlabScratch(Option<((usize, usize, usize), Scratch)>);
+
+// Extra heap slots used only by the point scheduler: its table handles and
+// the disjoint views queued by assemble_tiles. Matrix payloads are costed by Plan.
+pub(super) const TILE_BYTES: u128 = (size_of::<SlabScratch>()
+    + size_of::<(ArrayView4<'_, C>, ArrayViewMut4<'_, C>, &mut SlabScratch)>())
+    as u128;
 
 impl SlabScratch {
     fn for_plan(&mut self, plan: &Plan) -> &mut Scratch {
@@ -927,6 +980,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn point_tiles_report_the_first_bad_k_in_slice_order() {
+        if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
+            return; // Netlib is never scheduled across point tiles.
+        }
+        let plan = Plan::new(1, 1, 2).unwrap();
+        let mut h = Array4::zeros((3, 7, 2, 2));
+        let mut out = Array4::zeros((1, 7, 2, 2));
+        // At k=1 normalization succeeds but the commutator overflows.
+        // A later tile would fail for a different reason (non-finite input).
+        h[[0, 1, 1, 0]] = C::new(1e200, 0.0);
+        h[[2, 1, 0, 1]] = C::new(1e200, 0.0);
+        h[[1, 4, 0, 0]].re = f64::INFINITY;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for n in [1, 4] {
+                let mut tables: Vec<_> = (0..n).map(|_| SlabScratch::default()).collect();
+                let err = plan
+                    .assemble_tiles(h.view(), 1.0, &[plan.key()], out.view_mut(), &mut tables)
+                    .unwrap_err();
+                assert!(err.to_string().contains("correction exceeds"), "{err}");
+            }
+        });
     }
 
     #[test]
