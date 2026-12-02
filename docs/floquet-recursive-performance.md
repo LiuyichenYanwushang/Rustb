@@ -13,6 +13,36 @@ compatible forward FFTs, not the recurrence coefficients. Measure your own grid,
 order, `harmonic_max` and worker counts; this schedule is not always faster.
 See [Measure the current implementation](#measure-the-current-implementation).
 
+## 256-core SR sweep: recursive against the retired closed form
+
+Same probe, same callback, one `heavyQ` node, 256 Rayon workers, one MKL
+thread, 56 states per channel, one circular drive of 0.2. The sweep is
+`(order, h)` for orders 1..3 and `h = 1..3`, so nine requests share one
+harmonic cache. "Closed form" is the retired `4dbe930` backend, built from the
+same probe with only the Rustb path changed.
+
+| key | closed form (s) | recursive (s) | ratio |
+|---|---:|---:|---:|
+| (1,1) | 9.8 | 8.8 | 1.11x |
+| (1,3) | 23.0 | 18.9 | 1.22x |
+| (2,1) | 26.0 | 20.3 | 1.28x |
+| (2,2) | 44.0 | 34.2 | 1.29x |
+| (3,1) | 82.0 | 64.0 | 1.28x |
+| (3,3) | 129.5 | 99.0 | 1.31x |
+| **total** | **129.7** | **99.2** | **1.31x** |
+
+The recursive kernel is faster at every key here, not merely close. Two
+effects dominate: the closed form evaluates two `W^-2` families separately
+while the recursion reuses one commutator table, and the paired order-two FFT
+halves those transforms. Whole-process average occupancy rose from 41.6 to
+54.0 cores; the three flat stages are why it is no longer capped by the slice
+count.
+
+The remaining serial cost is the one-time link cache (about 5 s) and the
+per-stage allocation of the correction volume, which the sweep now reuses
+between batches. On this fixture the k-space stages of `(1,1)` take 1.5 s of
+its 8.8 s; the rest is cache construction and the visitor's own work.
+
 ## Concurrency budget
 
 The scheduler used to allow a fixed 64 GiB working set. On a host with far
