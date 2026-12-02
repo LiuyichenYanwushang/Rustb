@@ -1603,10 +1603,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Harmonic coefficients are prepared through the widest required input
     /// window. If link coefficients need the time-grid fallback, narrower
     /// windows are recomputed with their own sampling to preserve accuracy.
-    /// Consecutive compatible requests share forward FFTs within the workspace
-    /// budget. Each request evaluates the same finite-order recurrence and
-    /// input cutoff as [`Self::floquet_effective_model`]; the sweep does not
-    /// change the Sambe photon cutoff.
+    /// Group consecutive positive orders at fixed `harmonic_max`: within the
+    /// workspace and numerical guards, one recurrence on the highest order's
+    /// alias-free grid supplies every requested partial sum. Each output keeps
+    /// its own real-space support. Other compatible cutoffs share forward FFTs,
+    /// not recurrence coefficients. Results can differ from separate calls by
+    /// floating-point roundoff; the Sambe photon cutoff is unrelated.
     ///
     /// # Example
     /// ```no_run

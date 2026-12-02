@@ -11,15 +11,15 @@ const REQUESTS: &[(usize, isize)] = &[
     (2, 2),
     (2, 1),
     (2, 4),
-    (3, 2),
+    (4, 1),
+    (2, 1),
+    (4, 1),
     (3, 1),
     (0, 9),
     (3, 0),
-    (2, 1),
     (3, 2),
-    (4, 1),
     (4, 3),
-    (4, 1),
+    (3, 2),
     (5, 0),
     (0, isize::MAX), // The time average must not inflate the shared window.
 ];
@@ -227,14 +227,109 @@ fn sweep_keeps_forbidden_low_harmonics_exactly_zero() {
 }
 
 #[test]
+fn mixed_orders_keep_the_commuting_cosine_drive_zero() {
+    let mut model =
+        Model::<false, 2, HasRMatrix>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None)
+            .unwrap();
+    model.set_hop(0.0, 0, 1, &array![0, 1], None);
+    for (ry, dipole) in [(0, C::new(0.375, -0.5)), (1, C::new(0.5625, 0.125))] {
+        let r = find_R(&model.hamR, &array![0, ry]).unwrap();
+        let s = find_R(&model.hamR, &array![0, -ry]).unwrap();
+        model.rmatrix[[r, 0, 0, 1]] = dipole;
+        model.rmatrix[[s, 0, 1, 0]] = dipole.conj();
+    }
+    // Every link is transverse: H(k,t) = 2 X_x(k) cos(theta), so H_{±1}
+    // are identical, their commutator is zero, and there is no time average.
+    // Replacing one transformed side by the other's adjoint can turn spatial
+    // roundoff into O(eps/W) or larger terms in the mixed-order prefixes.
+    let small = 2.0_f64.powi(-80);
+    for (w, amplitude, requests) in [
+        (small, 2.0 / small, &[(2, 1), (3, 1), (1, 1)][..]),
+        (1.0, 2.0, &[(1, 1), (2, 1)][..]),
+        // Now H/W is modest, but restoring units magnifies a spurious mass.
+        (2.0_f64.powi(60), 2.0, &[(1, 1), (2, 1)][..]),
+    ] {
+        let drive = FloquetDrive::with_modes(
+            w,
+            vec![LightMode::new(1, array![C::I * amplitude, C::ZERO])],
+        );
+        let mut seen = Vec::new();
+        model
+            .floquet_effective_sweep(&drive, requests, |key, out| {
+                // Standalone order two may use the one-sided FFT; other orders
+                // must not lose their exact same-sign temporal harmonic identity.
+                if key.0 != 2 {
+                    assert!(
+                        out.ham.iter().all(|&z| z == C::ZERO),
+                        "spurious correction at {key:?}, W={w}"
+                    );
+                } else {
+                    let options = FloquetEffectiveOptions::new()
+                        .with_order(2)
+                        .with_harmonic_max(1);
+                    let reference = model.floquet_effective_model(&drive, Some(&options))?;
+                    assert_eq!(out.hamR, reference.hamR);
+                    assert!(
+                        out.ham
+                            .iter()
+                            .zip(&reference.ham)
+                            .all(|(&x, &y)| (x - y).norm() < 1e-12)
+                    );
+                }
+                seen.push(key);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, requests);
+    }
+}
+
+#[test]
+fn promoted_grid_must_not_hide_a_shorter_orders_normalization_error() {
+    let mut model = Model::<false, 2>::tb_model(
+        Array2::eye(2),
+        array![[0.0, 0.0], [0.0, 0.0], [0.25, 0.0]],
+        None,
+    )
+    .unwrap();
+    let w = 0.5;
+    // Orbital 0 is undriven, with H_0(k)/W = 1.002 MAX cos(2π(k_y−1/5)).
+    // The five-point order-one grid hits the crest. The nine-point order-three
+    // grid misses both extrema (max magnitude < 0.993 MAX). Orbitals 1 and 2
+    // ensure the recurrence is active without coupling to the spectator.
+    let t = C::from_polar(0.501 * (w * f64::MAX), -std::f64::consts::TAU / 5.0);
+    model.set_hop(t, 0, 0, &array![0, 1], None);
+    model.set_hop(0.125, 1, 2, &array![0, 0], None);
+    let drive = FloquetDrive::with_modes(w, vec![LightMode::new(1, array![C::ONE, C::ZERO])]);
+    let solve = |n| {
+        model.floquet_effective_model(
+            &drive,
+            Some(
+                &FloquetEffectiveOptions::new()
+                    .with_order(n)
+                    .with_harmonic_max(1),
+            ),
+        )
+    };
+    let err = solve(1).unwrap_err().to_string();
+    assert!(err.contains("normalization"), "{err}");
+    solve(3).unwrap();
+    let swept = model
+        .floquet_effective_sweep(&drive, &[(1, 1), (3, 1)], |key, _| {
+            panic!("emitted {key:?} past an unrepresentable H/W")
+        })
+        .unwrap_err();
+    assert_eq!(swept.to_string(), err);
+}
+
+#[test]
 fn sweep_replays_the_completed_prefix_before_a_later_recursion_overflows() {
-    // With onsite support all these orders use the same grid and both-sided
-    // FFT. First-order products fit in f64; higher nested products do not.
+    // With onsite support all orders use a single point. First- and second-
+    // order corrections fit in f64, while the fourth-order term does not.
     let mut model = Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
     model.set_onsite(&array![1.0, -1.0], None);
     model.set_hop(1.0, 0, 1, &array![0], None);
     let drive = FloquetDrive::with_modes(1e-110, vec![LightMode::new(1, array![C::ONE])]);
-    let requests = [(1, 2), (1, 1), (4, 2), (1, 2)];
     let solve = |(order, h)| {
         model.floquet_effective_model(
             &drive,
@@ -245,25 +340,32 @@ fn sweep_replays_the_completed_prefix_before_a_later_recursion_overflows() {
             ),
         )
     };
-    assert!(solve(requests[0]).is_ok() && solve(requests[1]).is_ok());
-    let numerical_error = solve(requests[2]).unwrap_err().to_string();
-    for stop_in_callback in [false, true] {
-        let mut seen = Vec::new();
-        let err = model
-            .floquet_effective_sweep(&drive, &requests, |key, _| {
-                seen.push(key);
-                if stop_in_callback && seen.len() == 2 {
-                    Err(TbError::Other("prefix callback".into()))
-                } else {
-                    Ok(())
-                }
-            })
-            .unwrap_err();
-        assert_eq!(seen, &requests[..2]);
-        if stop_in_callback {
-            assert!(matches!(err, TbError::Other(s) if s == "prefix callback"));
-        } else {
-            assert_eq!(err.to_string(), numerical_error);
+    for requests in [
+        // Distinct cutoffs: the shared forward-FFT batch fails speculatively.
+        [(1, 2), (1, 1), (4, 2), (1, 1)],
+        // Fixed cutoff: the guard must decline the mixed-order recurrence.
+        [(1, 2), (2, 2), (4, 2), (1, 2)],
+    ] {
+        assert!(solve(requests[0]).is_ok() && solve(requests[1]).is_ok());
+        let numerical_error = solve(requests[2]).unwrap_err().to_string();
+        for stop_in_callback in [false, true] {
+            let mut seen = Vec::new();
+            let err = model
+                .floquet_effective_sweep(&drive, &requests, |key, _| {
+                    seen.push(key);
+                    if stop_in_callback && seen.len() == 2 {
+                        Err(TbError::Other("prefix callback".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(seen, &requests[..2]);
+            if stop_in_callback {
+                assert!(matches!(err, TbError::Other(s) if s == "prefix callback"));
+            } else {
+                assert_eq!(err.to_string(), numerical_error);
+            }
         }
     }
 }

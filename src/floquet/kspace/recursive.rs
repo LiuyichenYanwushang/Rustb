@@ -15,7 +15,10 @@
 use super::{C, KSPACE_MEMORY_HARD_LIMIT};
 use crate::error::{Result, TbError};
 use ndarray::linalg::general_mat_mul;
-use ndarray::{Array2, Array3, ArrayView3, ArrayView4, ArrayViewMut3, Axis, Slice, Zip};
+use ndarray::{
+    Array2, Array3, ArrayView2, ArrayView3, ArrayView4, ArrayViewMut3, ArrayViewMut4, Axis, Slice,
+    Zip,
+};
 
 /// Scalar layout shared by the public preflight and each worker's scratch.
 /// No order-specific formula table or arbitrary maximum expansion order.
@@ -147,8 +150,63 @@ impl Plan {
         &self,
         harmonics: ArrayView4<'_, C>,
         omega: f64,
+        out: ArrayViewMut3<'_, C>,
+        table: &mut SlabScratch,
+    ) -> Result<()> {
+        self.assemble_recording(harmonics, omega, out, table, |_, _, _| {})
+    }
+
+    /// One input polynomial, one solve per k. Write requested partial sums
+    /// into the sweep's disjoint output planes, including repeated orders.
+    pub(super) fn assemble_prefix_slab(
+        &self,
+        harmonics: ArrayView4<'_, C>,
+        omega: f64,
+        keys: &[(usize, isize)],
+        out: ArrayViewMut4<'_, C>,
+        table: &mut SlabScratch,
+    ) -> Result<()> {
+        let Some(peak) = keys.iter().position(|&key| key == self.key()) else {
+            return Err(TbError::Other("missing highest Floquet sweep order".into()));
+        };
+        if keys.len() != out.len_of(Axis(0))
+            || keys
+                .iter()
+                .any(|&(n, h)| n == 0 || n > self.order || h != self.h as isize)
+        {
+            return Err(TbError::Other("incompatible Floquet prefix outputs".into()));
+        }
+        // Use the highest-order plane as the running sum: no additional matrix
+        // or per-point allocation, even when the output order is not sorted.
+        let (mut left, rest) = out.split_at(Axis(0), peak);
+        let (accumulator, mut right) = rest.split_at(Axis(0), 1);
+        self.assemble_recording(
+            harmonics,
+            omega,
+            accumulator.index_axis_move(Axis(0), 0),
+            table,
+            |point, n, sum| {
+                for (i, &(wanted, _)) in keys.iter().enumerate() {
+                    if wanted == n && i != peak {
+                        let mut slab = if i < peak {
+                            left.index_axis_mut(Axis(0), i)
+                        } else {
+                            right.index_axis_mut(Axis(0), i - peak - 1)
+                        };
+                        slab.index_axis_mut(Axis(0), point).assign(&sum);
+                    }
+                }
+            },
+        )
+    }
+
+    fn assemble_recording(
+        &self,
+        harmonics: ArrayView4<'_, C>,
+        omega: f64,
         mut out: ArrayViewMut3<'_, C>,
         table: &mut SlabScratch,
+        mut emit: impl FnMut(usize, usize, ArrayView2<'_, C>),
     ) -> Result<()> {
         let (slots, points, rows, cols) = harmonics.dim();
         if slots != 2 * self.h + 1 || rows != cols || out.dim() != (points, rows, cols) {
@@ -173,11 +231,12 @@ impl Plan {
         // loop and its scratch on one worker; never spawn per-slice jobs.
         let scratch = table.for_plan(self);
         for (point, mut target) in out.outer_iter_mut().enumerate() {
-            scratch.solve(
+            scratch.solve_recording(
                 self,
                 harmonics.index_axis(Axis(1), point),
                 omega,
                 &mut target,
+                |n, sum| emit(point, n, sum),
             )?;
         }
         Ok(())
@@ -294,6 +353,7 @@ impl Scratch {
         }
     }
 
+    #[cfg(test)]
     fn solve(
         &mut self,
         plan: &Plan,
@@ -301,8 +361,46 @@ impl Scratch {
         omega: f64,
         out: &mut ndarray::ArrayViewMut2<'_, C>,
     ) -> Result<()> {
+        self.solve_recording(plan, harmonics, omega, out, |_, _| {})
+    }
+
+    fn solve_recording(
+        &mut self,
+        plan: &Plan,
+        harmonics: ArrayView3<'_, C>,
+        omega: f64,
+        out: &mut ndarray::ArrayViewMut2<'_, C>,
+        mut emit: impl FnMut(usize, ArrayView2<'_, C>),
+    ) -> Result<()> {
+        let shift = self.solve_coefficients(plan, harmonics, omega)?;
+        out.fill(C::new(0.0, 0.0));
+        // The recurrence already needs every lower-order mean. Restore each
+        // once, in ascending order; snapshots are corrections, without H_0.
+        let means = self
+            .effective
+            .iter()
+            .skip(1)
+            .map(|e| &e.data)
+            .chain(std::iter::once(&self.mean));
+        for (i, mean) in means.take(plan.order).enumerate() {
+            add_energy_mean(out, mean, omega, shift * (i + 2) as i32);
+            emit(i + 1, out.view());
+        }
+        if out.iter().any(|z| !z.is_finite()) {
+            return Err(TbError::Other(
+                "recursive Floquet correction exceeds the representable range".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn solve_coefficients(
+        &mut self,
+        plan: &Plan,
+        harmonics: ArrayView3<'_, C>,
+        omega: f64,
+    ) -> Result<i32> {
         let zero = C::new(0.0, 0.0);
-        out.fill(zero);
         // Divide components separately: complex division's squared denominator
         // can overflow even when the dimensionless components are representable.
         let mut peak_bits = 0_u64;
@@ -364,7 +462,7 @@ impl Scratch {
         self.input.data.index_axis_mut(Axis(0), plan.h).fill(zero);
         self.input.refresh();
         if plan.order == 0 {
-            return Ok(());
+            return Ok(shift);
         }
         let work_radius = if plan.order <= 1 {
             0
@@ -462,7 +560,6 @@ impl Scratch {
                 .index_axis_mut(Axis(0), 0)
                 .assign(&phi.index_axis(Axis(0), width));
             self.effective[n].refresh();
-            add_energy_mean(out, &self.effective[n].data, omega, shift * (n + 1) as i32);
             if n + 1 < plan.order {
                 inverse_derivative(next.data.view_mut());
             } else {
@@ -518,13 +615,7 @@ impl Scratch {
                 );
             }
         }
-        add_energy_mean(out, &self.mean, omega, shift * (plan.order + 1) as i32);
-        if out.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
-            return Err(TbError::Other(
-                "recursive Floquet correction exceeds the representable range".into(),
-            ));
-        }
-        Ok(())
+        Ok(shift)
     }
 }
 

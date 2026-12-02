@@ -881,9 +881,13 @@ one coherent uniform drive. The callback borrows a full effective `Model`
 for each pair in input order. Pairs can be unsorted or repeated; an empty
 sweep does nothing, and a callback error stops the sweep and is returned.
 The sweep normally prepares harmonics once through the largest required input
-cutoff. Consecutive requests on the same FFT grid can share forward transforms
-when memory permits; each keeps its own order and cutoff. If temporal DFT
-is needed, distinct windows keep their own sampling to preserve accuracy.
+cutoff. To scan the expansion order, place positive orders with the same `h`
+next to one another: one recurrence on the highest order's alias-free grid can
+supply all their partial sums, even in descending order. Each result retains
+its own hopping range; roundoff need not match a separate call bit for bit.
+Different input cutoffs can share forward transforms on compatible grids,
+not the same recurrence. Memory and numerical guards can split a batch. If
+temporal DFT is needed, distinct windows keep their own sampling.
 
 For `CollinearModel`, `floquet_effective_model` applies the same uniform
 drive and options independently to both channels. Its `floquet_effective_sweep`
