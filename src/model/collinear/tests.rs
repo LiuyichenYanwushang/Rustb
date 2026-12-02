@@ -594,7 +594,7 @@ fn test_floquet_pair_and_sweep_match_independent_channels() {
 fn test_floquet_sweep_rejects_bad_late_requests_and_skips_empty() {
     let [up, down] = channels();
     let pair = CollinearModel::new(up, down).unwrap();
-    for invalid in [(4, 0), (1, -1), (3, isize::MAX)] {
+    for invalid in [(usize::MAX, 0), (1000, 0), (1, -1), (3, isize::MAX)] {
         let result =
             pair.floquet_effective_sweep(&drive(), &[(0, 0), (1, 1), invalid], |key, _| {
                 panic!("callback ran for {key:?} before rejecting {invalid:?}")
@@ -1012,39 +1012,55 @@ fn test_make_supercell_expands_identically_to_the_spinful_order() {
 }
 
 #[test]
-fn test_floquet_recursive_entry_calls_the_recursive_kernel() {
-    let [up, down] = channels();
-    let pair = CollinearModel::new(up, down).unwrap();
-    let drive = FloquetDrive::with_modes(
-        2.0,
-        vec![LightMode::new(
-            1,
-            array![C::new(0.1, 0.0), C::new(0.0, 0.1)],
-        )],
+fn test_floquet_fifth_order_pair_and_sweep_match_rotating_two_level_systems() {
+    let channel = |xi: f64, helicity: f64| {
+        let mut model = Channel::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.rmatrix[[0, 0, 0, 1]] = C::from(xi);
+        model.rmatrix[[0, 0, 1, 0]] = C::from(xi);
+        model.rmatrix[[0, 1, 0, 1]] = -C::I * (helicity * xi);
+        model.rmatrix[[0, 1, 1, 0]] = C::I * (helicity * xi);
+        model
+    };
+    let pair = CollinearModel::new(channel(1.0, 1.0), channel(0.5, -1.0)).unwrap();
+    let (w, a) = (4.0_f64, 0.25_f64);
+    let drive = FloquetDrive::with_modes(w, vec![LightMode::new(1, array![C::from(a), C::I * a])]);
+
+    // With coincident centres and zero bare H, the only sidebands are the
+    // two rotating dipoles, g = W a xi. For positive helicity state 0 couples
+    // only to a partner at +W, giving (W - sqrt(W² + 4g²))/2; reversing
+    // helicity reverses its sign. Expand this exact two-level root at fixed g.
+    let check = |out: &CollinearModel<2, HasRMatrix>, order| {
+        for (channel, xi, helicity) in [(out.up(), 1.0, 1.0), (out.down(), 0.5, -1.0)] {
+            let x = (a * xi).powi(2);
+            let mass = -helicity * w * (x - x * x + if order == 5 { 2.0 * x.powi(3) } else { 0.0 });
+            let want = array![[C::from(mass), C::ZERO], [C::ZERO, C::from(-mass)]];
+            assert_eq!(channel.hamR, array![[0, 0]]);
+            for (index, expected) in want.indexed_iter() {
+                let got = channel.ham.index_axis(Axis(0), 0)[index];
+                assert!(
+                    (got - expected).norm() < 2e-12,
+                    "order {order}, {index:?}: {got} vs {expected}"
+                );
+            }
+        }
+    };
+    let options = FloquetEffectiveOptions::new()
+        .with_order(5)
+        .with_harmonic_max(1);
+    check(
+        &pair
+            .floquet_effective_model(&drive, Some(&options))
+            .unwrap(),
+        5,
     );
 
-    // Order 4 is outside the optimized contract but inside the recursion's,
-    // so acceptance proves the recursive kernel ran.
-    let deep = FloquetEffectiveOptions::new()
-        .with_order(4)
-        .with_harmonic_max(4);
-    assert!(pair.floquet_effective_model(&drive, Some(&deep)).is_err());
-    let deep_pair = pair
-        .floquet_effective_recursive_model(&drive, Some(&deep))
-        .unwrap();
-    assert_eq!(deep_pair.norb(), pair.norb());
-
-    // Both entry points share the same input cutoff, so they agree to roundoff
-    // at any (order <= 3, harmonic_max) pair, not only after convergence.
-    let converged = FloquetEffectiveOptions::new()
-        .with_order(2)
-        .with_harmonic_max(4);
-    let optimized = pair
-        .floquet_effective_model(&drive, Some(&converged))
-        .unwrap();
-    let recursive = pair
-        .floquet_effective_recursive_model(&drive, Some(&converged))
-        .unwrap();
-    assert_channel(recursive.up(), optimized.up(), 1e-9);
-    assert_channel(recursive.down(), optimized.down(), 1e-9);
+    let requests = [(5, 1), (3, 1), (5, 1)];
+    let mut seen = Vec::new();
+    pair.floquet_effective_sweep(&drive, &requests, |key, out| {
+        check(out, key.0);
+        seen.push(key);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, requests);
 }

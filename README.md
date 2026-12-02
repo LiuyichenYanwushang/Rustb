@@ -831,63 +831,59 @@ orbital centres. `HasRMatrix` retains the full projected-position remainder
 remains. Both use the existing link Bessel coefficients or the per-link
 DFT fallback, with no expansion in field amplitude.
 
-Sambe retains only photon sectors `-N..=N`, using harmonics through
-`±2N` for their differences. Separately, the optimized same-size effective models
-support van Vleck orders 0–3 in `1/W` (default 1). `h = harmonic_max` is an
-input cutoff: `H_m` is kept for `|m| <= h` and zero otherwise, and generated
-harmonics are never clipped back to `±h`. Order 2's mixed difference stays
-inside the window, so its harmonic cache spans `±h` only.
-`FloquetEffectiveOptions::with_order(3)` adds the full cubic coefficient of
-that bandlimited `H(t)` in the zero-average van Vleck gauge, with generated
-generator harmonics `|m| <= h` for `A` and `|m| <= 2h` for `B`. The cutoff does
-not change the time average. The zero-aliasing spatial FFT handles degree-four
-products at order 3, so the output hopping support can reach fourfold sums of
-input translations.
+Sambe retains photon sectors `-N..=N`, using harmonics through `±2N` for
+their differences. Separately, `FloquetEffectiveOptions::with_order(n)`
+selects the finite van Vleck order in `1/W` (default 1); order zero returns
+the driven time average. `h = harmonic_max` (default 2) cuts off the **input**:
+`H_m` is kept for `|m| <= h` and zero otherwise. Generated harmonics needed
+by the recurrence are not clipped to this window. Converge `h` independently
+of the expansion order; neither is a Sambe sector cutoff.
 
-The separate experimental `Model::floquet_effective_recursive_model` returns
-an ordinary same-size `Model<SPIN, DIM, R>` for finite requested orders beyond
-three. It reuses `FloquetEffectiveOptions` and the same `harmonic_max = h`
-**input** cutoff (`H_m` kept for `|m| <= h`, generated harmonics unclipped), so
-for orders up to three the two independent implementations agree at equal
-`(order, h)` up to roundoff. Bernoulli recursion
-uses no fixed order-formula table and reuses the spatial FFT for degree
-`order + 1` when `h > 0`. The optimized model, linear-`q`, mode-resolved, and
-sweep APIs remain limited to orders 0–3 and unchanged. The recursive path has
-memory/index/`f64` limits rather than a fixed formula-order cap, and offers no
-convergence or speed guarantee.
+`Model::floquet_effective_model` uses the same Bernoulli recurrence at all
+nontrivial orders. Mode-resolved models, sweep requests and the uniform
+baseline of the finite-`q` API use it too. There is no fixed order-three cap:
+index, memory and `f64` limits still apply. For `h > 0`, the zero-aliasing
+spatial FFT resolves products of degree `order + 1`, so output translations
+can reach sums of that many input translations.
 
 At the final order, only the zero harmonic (`P_0`) is evaluated; full generated
 harmonics needed by earlier dependencies are retained. No final-order
 nested-commutator (`T`) cache is kept, and penultimate even-depth `T` blocks are
-transient. Each nonterminal right-hand side (`Phi`) becomes the next generator
-in place. One scratch table is reused per worker thread across points and
-assembly calls, rebuilt only when `(order, harmonic_max, nsta)` changes;
-operand block activity is cached with an early-exit nonzero scan, and the first
-commutator combines unordered harmonic pairs by antisymmetry. Adjoint reuse
-requires exact raw-input parity (`H_-m = H_m†`), with no tolerance-based input
-projection. General complex input uses the full path; FFT roundoff can prevent reuse.
+transient. Earlier right-hand sides (`Phi`) become generators in place. At
+order `N >= 2` the penultimate `Phi` is instead combined with the other terms
+that share `S_1` in the final mean, avoiding repeated matrix products.
+Recurrence scratch is local to a worker's slice range, reused across points
+and released when the range finishes. Operand block activity is cached
+with an early-exit nonzero scan. The first commutator combines unordered
+harmonic pairs by antisymmetry. At order two,
+exactly conjugate bare hoppings (or the validated full-position cache) allow
+transforming only `m >= 0`. The negative harmonics are then constructed
+as `H_-m(k) = H_m(k)†` at the same `k`, enabling adjoint reuse throughout the
+recurrence. Other orders and raw harmonic arrays retain the exact-parity check;
+a tolerance is never used to treat a raw harmonic array as exactly paired.
 
 The conservative 64 GiB working-set preflight includes retained harmonic caches,
 FFT/recursion scratch, activity/table metadata and output, not all
-coefficient-generation temporaries or caller allocations. Shape/index, frequency,
+coefficient-generation temporaries or caller allocations. Requests are checked
+before zero-commutator shortcuts, so an extreme order or cutoff can be rejected
+without allocating a table even for a static model. Shape/index, frequency,
 finite `H/W` normalization, Bernoulli-coefficient range and final-correction
 finiteness checks remain. Ordinary recurrence arithmetic permits subnormal values
 and underflow; detection of intermediate underflow/overflow loss or cancellation
 is not guaranteed. A finite result is not an accuracy certificate: rescale extreme
-inputs and check cutoff/order convergence independently. These internal
-optimizations change neither the public API nor the input-cutoff semantics and
-add no dependencies. The result retains the full bare position embedding,
-without micromotion dressing; when input harmonics depend on `W`, formal order
-is not automatically a literal asymptotic error estimate.
+inputs and check cutoff/order convergence independently. The result retains
+the full bare position embedding, without micromotion dressing. When input
+harmonics depend on `W`, formal order is not necessarily an asymptotic error
+estimate.
 
 Use `floquet_effective_sweep` to compare `(order, harmonic_max)` pairs for
 one coherent uniform drive. The callback borrows a full effective `Model`
 for each pair in input order. Pairs can be unsorted or repeated; an empty
 sweep does nothing, and a callback error stops the sweep and is returned.
-The sweep normally prepares harmonics once through the largest
-`harmonic_max`. Consecutive requests on the same FFT grid share forward
-transforms without changing their cutoffs. If temporal DFT is needed, distinct
-windows keep their own sampling to preserve numerical accuracy.
+The sweep normally prepares harmonics once through the largest required input
+cutoff. Consecutive requests on the same FFT grid can share forward transforms
+when memory permits; each keeps its own order and cutoff. If temporal DFT
+is needed, distinct windows keep their own sampling to preserve accuracy.
 
 For `CollinearModel`, `floquet_effective_model` applies the same uniform
 drive and options independently to both channels. Its `floquet_effective_sweep`
@@ -899,18 +895,17 @@ paired with down and visited before returning that error, unless down or the
 callback fails first. The [paired sweep example](<SKILLS.md#collinear-floquet-sweep>)
 shows how to solve bands on a caller-owned k-point chunk.
 
-The FFT evaluates disjoint k slices concurrently with OpenBLAS or MKL,
-subject to a memory cap. Harmonics stay slice-local. In a single-model FFT
-calculation, one full-grid correction is stored for a batched inverse FFT
-along the final axis.
+With OpenBLAS or MKL, workers process disjoint ranges of k slices within
+the memory budget. Harmonics stay slice-local; the FFTs and recurrence over
+points within a slice are serial. The inverse FFT along the last physical
+axis can run in parallel across independent columns of the correction grid.
 Use single-threaded BLAS (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`)
-to avoid oversubscribing Rayon. Netlib keeps pointwise matrix products
-serial for safety, but the final-axis FFT can still run in parallel. The
-static effective-model path and Sambe construction are unchanged.
+to avoid oversubscribing Rayon. Netlib keeps matrix products serial for safety.
 
 `floquet_effective_q_model` adds the coherent long-wavelength `O(a² q/W)`
 correction for `NoRMatrix`; nonzero `q` with `HasRMatrix` returns an error.
-Order 3 extends only the uniform baseline, not the finite-`q` correction.
+Order zero adds no linear-`q` term. Increasing `order` beyond one extends
+only the uniform baseline, not the `O(a² q/W)` correction.
 For either type, `q = 0` is identical to `floquet_effective_model`.
 The returned position matrix is the bare projected embedding: blocks are
 remapped by lattice translation, with new rows zero-filled, and Sambe copies
@@ -945,11 +940,9 @@ let third_order = model.floquet_effective_model(
 assert_eq!(effective.nsta(), model.nsta());
 assert_eq!(third_order.nsta(), model.nsta());
 
-// Experimental: fifth order, with INPUT harmonics restricted to |m| <= 3.
-let recursive_options = FloquetEffectiveOptions::new()
-    .with_order(5)
-    .with_harmonic_max(3);
-let fifth_order = model.floquet_effective_recursive_model(&drive, Some(&recursive_options))?;
+// Fifth order, with input harmonics restricted to |m| <= 3.
+let options = FloquetEffectiveOptions::new().with_order(5).with_harmonic_max(3);
+let fifth_order = model.floquet_effective_model(&drive, Some(&options))?;
 
 model.floquet_effective_sweep(
     &drive,

@@ -1,7 +1,7 @@
 //! Finite-order, zero-mean van Vleck recursion for an input harmonic cutoff.
 //!
-//! Unlike the optimized low-order kernel, H_m is zero outside the supplied
-//! input window. Generated harmonics are NOT truncated to that window.
+//! H_m is zero outside the supplied input window. Generated harmonics are
+//! not truncated to that window.
 //! In the repository's exp(-im theta) convention the inverse of -i d/dtheta
 //! is -1/m. With dimensionless input H/W, the recurrence reads
 //!
@@ -16,8 +16,6 @@ use super::{C, KSPACE_MEMORY_HARD_LIMIT};
 use crate::error::{Result, TbError};
 use ndarray::linalg::general_mat_mul;
 use ndarray::{Array2, Array3, ArrayView3, ArrayView4, ArrayViewMut3, Axis, Slice, Zip};
-use rayon::prelude::*;
-use std::cell::RefCell;
 
 /// Scalar layout shared by the public preflight and each worker's scratch.
 /// No order-specific formula table or arbitrary maximum expansion order.
@@ -26,6 +24,8 @@ pub(super) struct Plan {
     h: usize,
     nsta: usize,
     pub(super) scratch_blocks: u128,
+    // True only when the physical model's FFT constructs exactly paired blocks.
+    pub(super) paired_fft: bool,
     coefficients: Vec<f64>,
 }
 
@@ -124,15 +124,31 @@ impl Plan {
             h,
             nsta,
             scratch_blocks,
+            paired_fft: false,
             coefficients,
         })
     }
 
-    pub(super) fn assemble(
+    pub(super) fn key(&self) -> (usize, isize) {
+        (self.order, self.h as isize)
+    }
+
+    #[cfg(test)]
+    fn assemble(
+        &self,
+        harmonics: ArrayView4<'_, C>,
+        omega: f64,
+        out: ArrayViewMut3<'_, C>,
+    ) -> Result<()> {
+        self.assemble_slab(harmonics, omega, out, &mut SlabScratch::default())
+    }
+
+    pub(super) fn assemble_slab(
         &self,
         harmonics: ArrayView4<'_, C>,
         omega: f64,
         mut out: ArrayViewMut3<'_, C>,
+        table: &mut SlabScratch,
     ) -> Result<()> {
         let (slots, points, rows, cols) = harmonics.dim();
         if slots != 2 * self.h + 1 || rows != cols || out.dim() != (points, rows, cols) {
@@ -153,43 +169,16 @@ impl Plan {
         if points == 0 {
             return Ok(());
         }
-        // Chunking reuses the complete table across points, without retaining
-        // one table per point. Netlib products stay serial as in the old kernel.
-        if cfg!(any(feature = "netlib-static", feature = "netlib-system"))
-            || rayon::current_num_threads() == 1
-        {
-            Scratch::with(self, rows, |scratch| -> Result<()> {
-                for (point, mut target) in out.outer_iter_mut().enumerate() {
-                    scratch.solve(
-                        self,
-                        harmonics.index_axis(Axis(1), point),
-                        omega,
-                        &mut target,
-                    )?;
-                }
-                Ok(())
-            })?;
-        } else {
-            let chunk_len = points
-                .div_ceil(rayon::current_num_threads().saturating_mul(4))
-                .max(1);
-            out.axis_chunks_iter_mut(Axis(0), chunk_len)
-                .into_par_iter()
-                .enumerate()
-                .try_for_each(|(chunk, mut targets)| -> Result<()> {
-                    Scratch::with(self, rows, |scratch| -> Result<()> {
-                        for (offset, mut target) in targets.outer_iter_mut().enumerate() {
-                            let point = chunk * chunk_len + offset;
-                            scratch.solve(
-                                self,
-                                harmonics.index_axis(Axis(1), point),
-                                omega,
-                                &mut target,
-                            )?;
-                        }
-                        Ok(())
-                    })
-                })?;
+        // The caller already owns this spatial slab. Keep the whole point
+        // loop and its scratch on one worker; never spawn per-slice jobs.
+        let scratch = table.for_plan(self);
+        for (point, mut target) in out.outer_iter_mut().enumerate() {
+            scratch.solve(
+                self,
+                harmonics.index_axis(Axis(1), point),
+                omega,
+                &mut target,
+            )?;
         }
         Ok(())
     }
@@ -245,47 +234,27 @@ struct Scratch {
     products: [Array2<C>; 2],
 }
 
-struct CachedScratch {
-    order: usize,
-    h: usize,
-    d: usize,
-    scratch: Scratch,
-}
+/// The slab owns its table. A sweep can change its shape between requests;
+/// release the old one before allocating the next, as in the workspace budget.
+#[derive(Default)]
+pub(super) struct SlabScratch(Option<((usize, usize, usize), Scratch)>);
 
-thread_local! {
-    static SCRATCH_CACHE: RefCell<Option<CachedScratch>> = const { RefCell::new(None) };
+impl SlabScratch {
+    fn for_plan(&mut self, plan: &Plan) -> &mut Scratch {
+        let key = (plan.order, plan.h, plan.nsta);
+        if self.0.as_ref().is_some_and(|(old, _)| *old != key) {
+            self.0 = None;
+        }
+        &mut self
+            .0
+            .get_or_insert_with(|| (key, Scratch::new(plan, plan.nsta)))
+            .1
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     static SCRATCH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl Scratch {
-    /// Reuse one table per worker thread across points and assembly calls.
-    /// Concurrent threads keep independent tables, so this adds no sharing.
-    /// The borrow spans `f`; no caller may re-enter `Scratch::with` or
-    /// `Plan::assemble` on the same thread.
-    fn with<R>(plan: &Plan, d: usize, f: impl FnOnce(&mut Scratch) -> R) -> R {
-        SCRATCH_CACHE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let reusable = slot.as_ref().is_some_and(|cached| {
-                cached.order == plan.order && cached.h == plan.h && cached.d == d
-            });
-            if !reusable {
-                // Drop the old table before building the new one: a key change
-                // must never hold two full tables at once.
-                slot.take();
-                *slot = Some(CachedScratch {
-                    order: plan.order,
-                    h: plan.h,
-                    d,
-                    scratch: Scratch::new(plan, d),
-                });
-            }
-            f(&mut slot.as_mut().expect("scratch cache is populated").scratch)
-        })
-    }
 }
 
 impl Scratch {
@@ -336,21 +305,57 @@ impl Scratch {
         out.fill(zero);
         // Divide components separately: complex division's squared denominator
         // can overflow even when the dimensionless components are representable.
-        let mut finite = true;
+        let mut peak_bits = 0_u64;
         Zip::from(&mut self.input.data)
             .and(harmonics)
             .for_each(|dst, &z| {
                 *dst = C::new(z.re / omega, z.im / omega);
-                finite &= dst.re.is_finite() && dst.im.is_finite();
+                // Unsigned absolute-value bits order NaN and infinity above
+                // every finite component, unlike a floating-point maximum.
+                peak_bits = peak_bits
+                    .max(dst.re.abs().to_bits())
+                    .max(dst.im.abs().to_bits());
             });
-        if !finite {
+        if !f64::from_bits(peak_bits).is_finite() {
             return Err(TbError::Other(
                 "recursive Floquet H/omega normalization is outside the representable range".into(),
             ));
         }
-        // No tolerance-based projection of input: arbitrary complex coefficients
-        // retain the generic path. Exact parity is propagated by paired updates.
-        let paired = exact_hermitian_series(harmonics);
+        // Each order n is homogeneous of degree n+1. Move a common power of
+        // two into H/W, then return W / gain^(n+1) times each computed mean.
+        // Move the peak toward unity by at most half of W's exponent: the
+        // lowest correction is quadratic, so a larger shift needlessly loses
+        // headroom for weak harmonics. This choice is independent of order.
+        let exponent = |bits: u64| {
+            if bits < f64::MIN_POSITIVE.to_bits() {
+                // A subnormal has value bits * 2^-1074 (zero sorts below all).
+                63 - bits.leading_zeros() as i32 - 1074
+            } else {
+                (bits >> 52) as i32 - 1023
+            }
+        };
+        let half_exp = exponent(omega.abs().to_bits()) / 2;
+        let shift = (-exponent(peak_bits)).clamp(half_exp.min(0), half_exp.max(0));
+        if let Some(first) = self.generators.first_mut() {
+            if shift == 0 {
+                first.data.assign(&self.input.data);
+            } else {
+                let unit = omega / 2.0_f64.powi(shift);
+                Zip::from(&mut first.data)
+                    .and(&mut self.input.data)
+                    .and(harmonics)
+                    .for_each(|dst, work, &z| {
+                        // Go back to H, not (H/W)*gain: H/W can round to zero.
+                        *work = C::new(z.re / unit, z.im / unit);
+                        *dst = *work;
+                    });
+            }
+            inverse_derivative(first.data.view_mut());
+            first.refresh();
+        }
+        // Paired FFT slices satisfy parity by construction. Other input is
+        // never projected: use adjoint reuse only when it is already exact.
+        let paired = plan.paired_fft || exact_hermitian_series(harmonics);
         self.effective[0]
             .data
             .index_axis_mut(Axis(0), 0)
@@ -361,9 +366,6 @@ impl Scratch {
         if plan.order == 0 {
             return Ok(());
         }
-        self.generators[0].data.assign(&self.input.data);
-        inverse_derivative(self.generators[0].data.view_mut());
-        self.generators[0].refresh();
         let work_radius = if plan.order <= 1 {
             0
         } else {
@@ -402,22 +404,25 @@ impl Scratch {
             for (dst, &z) in phi.iter_mut().zip(t1.data.iter()) {
                 *dst = z * 0.5;
             }
-            work.fill(zero);
-            for a in 1..n {
-                add_commutator(
-                    &generators[a - 1],
-                    &self.effective[n - a],
-                    work.view_mut(),
-                    1.0,
-                    paired,
-                    &mut self.products,
-                );
+            // At n=1 the sum over 1 <= a < n is empty.
+            if n > 1 {
+                work.fill(zero);
+                for a in 1..n {
+                    add_commutator(
+                        &generators[a - 1],
+                        &self.effective[n - a],
+                        work.view_mut(),
+                        1.0,
+                        paired,
+                        &mut self.products,
+                    );
+                }
+                t1.data.scaled_add(C::new(-1.0, 0.0), &work);
+                for (dst, &z) in phi.iter_mut().zip(work.iter()) {
+                    *dst += z * 0.5;
+                }
             }
-            t1.data.scaled_add(C::new(-1.0, 0.0), &work);
             t1.refresh();
-            for (dst, &z) in phi.iter_mut().zip(work.iter()) {
-                *dst += z * 0.5;
-            }
             add_commutator(
                 &generators[n - 1],
                 &self.effective[0],
@@ -457,10 +462,23 @@ impl Scratch {
                 .index_axis_mut(Axis(0), 0)
                 .assign(&phi.index_axis(Axis(0), width));
             self.effective[n].refresh();
-            for (dst, &z) in out.iter_mut().zip(self.effective[n].data.iter()) {
-                *dst += z * omega;
+            add_energy_mean(out, &self.effective[n].data, omega, shift * (n + 1) as i32);
+            if n + 1 < plan.order {
+                inverse_derivative(next.data.view_mut());
+            } else {
+                // Only P0[S_N,V] would consume S_N. Since S_N,m=-Phi_m/m
+                // and S_1,-m=V_-m/m, this mean equals P0[S_1,Phi]. Fold
+                // every terminal term with left operand S_1 into one product
+                // sum. The last generator slot now holds its Hermitian RHS
+                // (for paired input), not S_N. S_1,0=0 discards its mean.
+                phi.mapv_inplace(|z| z * 0.5);
+                for r in (2..=plan.order).step_by(2) {
+                    let source = current[r - 2].as_ref().expect("live odd T");
+                    Zip::from(&mut phi).and(&source.data).for_each(|dst, &z| {
+                        *dst += z * plan.coefficients[r];
+                    });
+                }
             }
-            inverse_derivative(next.data.view_mut());
             next.refresh();
         }
         // At the final order, P0[S_a,E_b]=[S_a,0,E_b]=0. No generator
@@ -476,16 +494,17 @@ impl Scratch {
             );
         } else {
             add_commutator(
+                &self.generators[0],
                 &self.generators[plan.order - 1],
-                &self.input,
                 self.mean.view_mut(),
-                0.5,
+                1.0,
                 paired,
                 &mut self.products,
             );
         }
         for r in (2..=plan.order).step_by(2) {
-            for a in 1..=plan.order - r + 1 {
+            // a=1 is already in the combined right operand above.
+            for a in 2..=plan.order - r + 1 {
                 let source = self.nested[plan.order - a - 1][r - 2]
                     .as_ref()
                     .expect("final even T uses a live odd predecessor");
@@ -499,9 +518,7 @@ impl Scratch {
                 );
             }
         }
-        for (dst, &z) in out.iter_mut().zip(self.mean.iter()) {
-            *dst += z * omega;
-        }
+        add_energy_mean(out, &self.mean, omega, shift * (plan.order + 1) as i32);
         if out.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
             return Err(TbError::Other(
                 "recursive Floquet correction exceeds the representable range".into(),
@@ -514,6 +531,50 @@ impl Scratch {
 // ponytail: use ordinary f64 arithmetic inside the recurrence; intermediate
 // underflow is not diagnosed. Rescale extreme inputs instead of adding hot-loop
 // range scans; input normalization and the final correction remain finite-checked.
+/// Add W * 2^(-shift) * mean without materializing an overflowing or
+/// underflowing conversion factor. No intermediate matrix products are scaled.
+fn add_energy_mean(
+    out: &mut ndarray::ArrayViewMut2<'_, C>,
+    mean: &Array3<C>,
+    omega: f64,
+    shift: i32,
+) {
+    // Bring even the smallest subnormal W into normal range before extracting
+    // its exponent. The usual unshifted path keeps W untouched.
+    let (factor, second, last) = if shift == 0 {
+        (omega, 1.0, 1.0)
+    } else {
+        let (normal, bump) = if omega.is_subnormal() {
+            (omega * 2.0_f64.powi(52), 52)
+        } else {
+            (omega, 0)
+        };
+        let exp = ((normal.abs().to_bits() >> 52) as i32) - 1023;
+        let target = exp - bump - shift;
+        let first = target.clamp(-1022, 1023);
+        let second = (target - first).clamp(-1022, 1023);
+        // Three normal factors span more than the entire f64 exponent range
+        // in either direction, even starting from a minimum subnormal.
+        let last = (target - first - second).clamp(-1022, 1023);
+        (
+            (normal / 2.0_f64.powi(exp)) * 2.0_f64.powi(first),
+            2.0_f64.powi(second),
+            2.0_f64.powi(last),
+        )
+    };
+    if second == 1.0 {
+        for (dst, &z) in out.iter_mut().zip(mean.iter()) {
+            *dst += z * factor;
+        }
+    } else {
+        for (dst, &z) in out.iter_mut().zip(mean.iter()) {
+            // Apply the small exponent remainder first. The last multiply
+            // does the rounding when conversion lands in the subnormal range.
+            *dst += ((z * last) * second) * factor;
+        }
+    }
+}
+
 fn inverse_derivative(mut series: ArrayViewMut3<'_, C>) {
     let radius = (series.shape()[0] / 2) as isize;
     for (slot, mut block) in series.outer_iter_mut().enumerate() {
@@ -710,17 +771,16 @@ fn add_product(
             }
         }
     } else {
-        for i in 0..n {
-            for j in 0..n {
-                out[[slot, i, j]] += (forward[[i, j]] - backward[[i, j]]) * weight;
-            }
-        }
+        Zip::from(out.index_axis_mut(Axis(0), slot))
+            .and(forward.view())
+            .and(backward.view())
+            .for_each(|dst, &ab, &ba| *dst += (ab - ba) * weight);
     }
 }
 
 #[cfg(test)]
 #[path = "recursive_checks.rs"]
-mod checks;
+pub(super) mod checks;
 
 #[cfg(test)]
 #[path = "recursive_optimization_tests.rs"]
@@ -779,12 +839,8 @@ mod tests {
     }
 
     #[test]
-    fn scratch_table_is_reused_across_assembly_calls() {
-        // Force the serial branch so one worker thread owns the cache.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
+    fn scratch_table_is_reused_within_the_owning_slab() {
+        let mut table = SlabScratch::default();
         let plan = Plan::new(2, 1, 2).unwrap();
         let mut first_input = Array4::zeros((3, 1, 2, 2));
         first_input[[0, 0, 1, 0]] = C::new(0.3, 0.0);
@@ -794,23 +850,18 @@ mod tests {
         second_input[[2, 0, 0, 1]] = C::new(0.5, 0.0);
         let mut out = Array3::zeros((1, 2, 2));
         let mut again = Array3::zeros((1, 2, 2));
-        pool.install(|| {
-            SCRATCH_BUILDS.with(|count| count.set(0));
-            plan.assemble(first_input.view(), 1.0, out.view_mut())
-                .unwrap();
-            assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 1);
-            // Same key, different data: the table is reused, not rebuilt.
-            plan.assemble(second_input.view(), 1.0, again.view_mut())
-                .unwrap();
-            assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 1);
-            assert_ne!(out, again);
-            // A different order is a different key and rebuilds exactly once.
-            Plan::new(3, 1, 2)
-                .unwrap()
-                .assemble(second_input.view(), 1.0, again.view_mut())
-                .unwrap();
-            assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 2);
-        });
+        SCRATCH_BUILDS.with(|count| count.set(0));
+        plan.assemble_slab(first_input.view(), 1.0, out.view_mut(), &mut table)
+            .unwrap();
+        plan.assemble_slab(second_input.view(), 1.0, again.view_mut(), &mut table)
+            .unwrap();
+        assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 1);
+        assert_ne!(out, again);
+        Plan::new(3, 1, 2)
+            .unwrap()
+            .assemble_slab(second_input.view(), 1.0, again.view_mut(), &mut table)
+            .unwrap();
+        assert_eq!(SCRATCH_BUILDS.with(|count| count.get()), 2);
     }
 
     #[test]
@@ -820,7 +871,7 @@ mod tests {
         let mut out = Array3::zeros((1, 2, 2));
         // First overflow GEMM with finite H/W; then overflow only restoration
         // of W. Both the paired and generic paths reach the final output check.
-        for (amplitude, omega) in [(1.0, 1e-200), (8e307, 1e307)] {
+        for (amplitude, omega) in [(1e200, 1.0), (8e307, 1e307)] {
             h[[0, 0, 1, 0]] = C::new(amplitude, 0.0);
             h[[2, 0, 0, 1]] = C::new(amplitude, 0.0);
             for imaginary_static in [0.0, 0.25] {
@@ -832,18 +883,45 @@ mod tests {
     }
 
     #[test]
-    fn recursive_underflow_uses_ordinary_f64_arithmetic() {
-        let plan = Plan::new(1, 1, 2).unwrap();
+    fn rotating_drive_retains_representable_corrections_at_extreme_frequencies() {
         let mut h = Array4::zeros((3, 1, 2, 2));
         let mut out = Array3::zeros((1, 2, 2));
-        for amplitude in [1.0, 1e-200] {
-            h[[0, 0, 1, 0]] = C::new(amplitude, 0.0);
-            h[[2, 0, 0, 1]] = C::new(amplitude, 0.0);
-            plan.assemble(h.view(), 1e200, out.view_mut()).unwrap();
-            // Product or normalization underflow is intentionally not diagnosed.
-            // In the first case even the representable ±1e-200 correction is lost.
-            assert!(out.iter().all(|&z| z == C::new(0.0, 0.0)));
+        h[[0, 0, 1, 0]] = C::new(1.0, 0.0);
+        h[[2, 0, 0, 1]] = C::new(1.0, 0.0);
+        for order in [1, 2] {
+            let plan = Plan::new(order, 1, 2).unwrap();
+            // -Z/W, with no second-order contribution. Check both the terminal
+            // mean and a lower-order correction when the energy unit changes.
+            let huge = 2.0_f64.powi(1000);
+            for omega in [
+                1e-200,
+                -1e-200,
+                1e200,
+                -1e200,
+                huge,
+                -huge,
+                huge.recip(),
+                -huge.recip(),
+            ] {
+                plan.assemble(h.view(), omega, out.view_mut()).unwrap();
+                assert!((out[[0, 1, 1]] * omega - C::ONE).norm() < 2e-15);
+                assert_eq!(out[[0, 0, 0]], -out[[0, 1, 1]]);
+                assert_eq!(out[[0, 0, 1]], C::ZERO);
+                assert_eq!(out[[0, 1, 0]], C::ZERO);
+            }
         }
+        let plan = Plan::new(1, 1, 2).unwrap();
+        // Even the smallest W can have finite H/W and a normal first-order term.
+        h[[0, 0, 1, 0]] = C::from(2.0_f64.powi(-51));
+        h[[2, 0, 0, 1]] = h[[0, 0, 1, 0]];
+        plan.assemble(h.view(), f64::from_bits(1), out.view_mut())
+            .unwrap();
+        assert_eq!(out[[0, 1, 1]], C::from(2.0_f64.powi(972)));
+        // The true correction 1e-600 is below even the subnormal range.
+        h[[0, 0, 1, 0]] = C::new(1e-200, 0.0);
+        h[[2, 0, 0, 1]] = C::new(1e-200, 0.0);
+        plan.assemble(h.view(), 1e200, out.view_mut()).unwrap();
+        assert!(out.iter().all(|&z| z == C::ZERO));
         let tiny = 1e-310;
         h[[0, 0, 1, 0]] = C::new(tiny, 0.0);
         h[[2, 0, 0, 1]] = C::new(tiny, 0.0);
@@ -863,6 +941,74 @@ mod tests {
             .assemble(h.view(), 1.0, out.view_mut())
             .unwrap();
         assert!(out.iter().all(|&z| z == C::new(0.0, 0.0)));
+    }
+
+    #[test]
+    fn restoring_a_subnormal_rounds_only_at_the_last_factor() {
+        // W * 2² = 2^-1023. The mean times that factor is just above
+        // half a minimum subnormal; prematurely rounding to a subnormal loses it.
+        let x = 2.0_f64.powi(-52) * (1.0 + 2.0_f64.powi(-20));
+        let mean = Array3::from_elem((1, 1, 1), C::new(x, -x));
+        let mut out = Array2::zeros((1, 1));
+        add_energy_mean(&mut out.view_mut(), &mean, f64::from_bits(1 << 49), -2);
+        let tiny = f64::from_bits(1);
+        assert_eq!(out[[0, 0]], C::new(tiny, -tiny));
+    }
+
+    #[test]
+    fn commuting_spectator_preserves_the_weak_rotating_doublet() {
+        let w = 2.0_f64.powi(-800);
+        let mut h = Array4::zeros((5, 1, 3, 3));
+        h[[1, 0, 1, 0]] = C::from(w);
+        h[[3, 0, 0, 1]] = C::from(w);
+        // An uncoupled third state at harmonic ±2 changes the peak |H/W|
+        // by 700 binary exponents but contributes no first-order correction.
+        for slot in [0, 4] {
+            h[[slot, 0, 2, 2]] = C::from(2.0_f64.powi(-100));
+        }
+        let mut out = Array3::zeros((1, 3, 3));
+        Plan::new(1, 2, 3)
+            .unwrap()
+            .assemble(h.view(), w, out.view_mut())
+            .unwrap();
+        assert_eq!(out[[0, 0, 0]], C::from(-w));
+        assert_eq!(out[[0, 1, 1]], C::from(w));
+        assert_eq!(out[[0, 2, 2]], C::ZERO);
+    }
+
+    #[test]
+    fn cubic_pauli_drive_keeps_the_third_harmonic_at_extreme_energy_scales() {
+        // H_{±1}=a X and H_{±3}=±i a Z give no lower terms and
+        // K3/W³ = (8/3) a⁴/W³ Y. Neither a⁴ nor W³ need fit in f64.
+        let plan = Plan::new(3, 3, 2).unwrap();
+        let mut h = Array4::zeros((7, 1, 2, 2));
+        let mut out = Array3::zeros((1, 2, 2));
+        for (a, w, correction) in [
+            (
+                2.0_f64.powi(200),
+                2.0_f64.powi(600),
+                (8.0 / 3.0) * 2.0_f64.powi(-1000),
+            ),
+            (5e307, 1e308, 5e307 / 3.0),
+            (f64::from_bits(3), f64::from_bits(3), f64::from_bits(8)),
+        ] {
+            for slot in [2, 4] {
+                h[[slot, 0, 0, 1]] = C::new(a, 0.0);
+                h[[slot, 0, 1, 0]] = C::new(a, 0.0);
+            }
+            for (slot, im) in [(0, -a), (6, a)] {
+                h[[slot, 0, 0, 0]] = C::new(0.0, im);
+                h[[slot, 0, 1, 1]] = C::new(0.0, -im);
+            }
+            for sign in [-1.0, 1.0] {
+                plan.assemble(h.view(), sign * w, out.view_mut()).unwrap();
+                assert!((out[[0, 1, 0]].im / correction - sign).abs() < 1e-14);
+                assert_eq!(out[[0, 1, 0]].re, 0.0);
+                assert_eq!(out[[0, 0, 1]], out[[0, 1, 0]].conj());
+                assert_eq!(out[[0, 0, 0]], C::ZERO);
+                assert_eq!(out[[0, 1, 1]], C::ZERO);
+            }
+        }
     }
 
     #[test]

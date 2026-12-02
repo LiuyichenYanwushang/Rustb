@@ -16,7 +16,38 @@ fn checked_position_product(a: f64, b: f64) -> Result<f64> {
     Ok(value)
 }
 
+fn adjoint_mismatch(z: Complex<f64>, y: Complex<f64>) -> bool {
+    let scale = z.re.abs().max(z.im.abs()).max(y.re.abs()).max(y.im.abs());
+    (z.re - y.re).abs().max((z.im - y.im).abs()) > 1e-12 * scale
+}
+
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// After Model::validate, distinguish exact bare adjoints from admissible
+    /// roundoff. A material discrepancy is an invalid physical Hamiltonian.
+    pub(super) fn floquet_hopping_pair_exact(
+        &self,
+        ir: usize,
+        partner: Option<usize>,
+    ) -> Result<bool> {
+        let mut exact = true;
+        for ((i, j), &z) in self.ham.index_axis(Axis(0), ir).indexed_iter() {
+            let y = partner.map_or(Complex::ZERO, |jr| self.ham[[jr, j, i]].conj());
+            if z != y {
+                exact = false;
+                if adjoint_mismatch(z, y) {
+                    return Err(TbError::InvalidModelInvariant {
+                        invariant: "hermitian_hamiltonian",
+                        message: format!(
+                            "non-Hermitian hopping at translation {:?}, state pair ({i}, {j})",
+                            self.hamR.row(ir)
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(exact)
+    }
+
     pub(super) fn validate_floquet_position(&self) -> Result<()> {
         let indices: BTreeMap<_, _> = self
             .hamR
@@ -38,25 +69,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 .ok_or_else(|| {
                     TbError::Other("Floquet position translation cannot be negated".into())
                 })?;
-            let partner = indices.get(&opposite);
-            let mismatch = |z: Complex<f64>, y: Complex<f64>| {
-                let scale = z.re.abs().max(z.im.abs()).max(y.re.abs()).max(y.im.abs());
-                (z.re - y.re).abs().max((z.im - y.im).abs()) > 1e-12 * scale
-            };
-            for ((i, j), &z) in self.ham.index_axis(Axis(0), ir).indexed_iter() {
-                let y = partner.map_or(Complex::ZERO, |&jr| self.ham[[jr, j, i]].conj());
-                if mismatch(z, y) {
-                    return Err(TbError::InvalidModelInvariant {
-                        invariant: "hermitian_hamiltonian",
-                        message: format!(
-                            "non-Hermitian hopping at translation {row:?}, state pair ({i}, {j})"
-                        ),
-                    });
-                }
-            }
+            let partner = indices.get(&opposite).copied();
+            self.floquet_hopping_pair_exact(ir, partner)?;
             for ((d, i, j), &z) in r.index_axis(Axis(0), ir).indexed_iter() {
-                let y = partner.map_or(Complex::ZERO, |&jr| r[[jr, d, j, i]].conj());
-                if mismatch(z, y) {
+                let y = partner.map_or(Complex::ZERO, |jr| r[[jr, d, j, i]].conj());
+                if adjoint_mismatch(z, y) {
                     return Err(TbError::InvalidModelInvariant {
                         invariant: "hermitian_position_matrix",
                         message: format!(

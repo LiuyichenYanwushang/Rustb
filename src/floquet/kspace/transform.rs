@@ -9,7 +9,7 @@ use crate::error::{Result, TbError};
 use ndarray::Array3;
 use ndarray::parallel::prelude::*;
 use ndarray::{Array1, Array4, ArrayView3, ArrayViewMut3, ArrayViewMut4, Axis, Zip, s};
-use ndrustfft::{FftHandler, ndfft_inplace, ndfft_inplace_par};
+use ndrustfft::{FftHandler, ndfft_inplace};
 use std::f64::consts::TAU;
 
 /// Harmonic blocks on one slice of the streaming axis.
@@ -42,13 +42,13 @@ pub(super) fn slice_harmonics(
         nsta,
         nsta,
     ));
-    slice_harmonics_into(cache, harmonic_max, nsta, grid, kz, out.view_mut())?;
+    slice_harmonics_into(cache, harmonic_max, nsta, grid, kz, out.view_mut(), false)?;
     Ok(out)
 }
 
 /// Write one harmonic slice into a caller-provided buffer.
 ///
-/// The output has the same shape and content as slice_harmonics. The buffer
+/// With `paired = false` the output matches `slice_harmonics`. The buffer
 /// must be a standard-layout (n_harm, points_per_slice, nsta, nsta) array;
 /// every element of it is overwritten, so stale data from an earlier slice
 /// never leaks into the result.
@@ -56,7 +56,8 @@ pub(super) fn slice_harmonics(
 /// Harmonics outside the cache's stored range are written as exact zeros: the
 /// streaming driver always requests the full van Vleck window, while the cache
 /// only stores the range that window can read (an order-0 run caches H_0
-/// alone).
+/// alone). For a validated Hermitian model with a symmetric cache, `paired`
+/// transforms only m >= 0 and fills H_-m(k) from H_m(k)† at the same k.
 pub(super) fn slice_harmonics_into(
     cache: &FloquetHarmonicCache,
     harmonic_max: isize,
@@ -64,6 +65,7 @@ pub(super) fn slice_harmonics_into(
     grid: &KspaceGrid,
     kz: usize,
     mut out: ArrayViewMut4<'_, C>,
+    paired: bool,
 ) -> Result<()> {
     let slots = harmonic_count(harmonic_max)?;
     let lanes = grid.points_per_slice();
@@ -96,7 +98,9 @@ pub(super) fn slice_harmonics_into(
     let (first, second) = padded_transform_axes(grid);
     let first_handler = FftHandler::<f64>::new(first);
     let second_handler = FftHandler::<f64>::new(second);
-    for (slot, mut plane) in out.outer_iter_mut().enumerate() {
+    let h = harmonic_max as usize;
+    let start = if paired { h } else { 0 };
+    for (slot, mut plane) in out.outer_iter_mut().enumerate().skip(start) {
         let harmonic = slot as isize - harmonic_max;
         if harmonic < cache.harmonic_min || harmonic > cache.harmonic_max {
             plane.fill(C::new(0.0, 0.0));
@@ -111,6 +115,31 @@ pub(super) fn slice_harmonics_into(
             &first_handler,
             &second_handler,
         )?;
+    }
+    if paired {
+        let (mut negative, mut nonnegative) = out.split_at(Axis(0), h);
+        for (dst, src) in negative
+            .outer_iter_mut()
+            .rev()
+            .zip(nonnegative.outer_iter().skip(1))
+        {
+            Zip::from(dst)
+                .and(src.permuted_axes([0, 2, 1]))
+                .for_each(|d, &z| *d = z.conj());
+        }
+        // The zero mode is its own partner. Average both triangles; midpoint
+        // avoids overflow for finite extremes and does not mask nonfinite input.
+        for mut block in nonnegative.index_axis_mut(Axis(0), 0).outer_iter_mut() {
+            for i in 0..nsta {
+                for j in i..nsta {
+                    let a = block[[i, j]];
+                    let b = block[[j, i]].conj();
+                    let z = C::new(a.re.midpoint(b.re), a.im.midpoint(b.im));
+                    block[[i, j]] = z;
+                    block[[j, i]] = z.conj();
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -360,18 +389,13 @@ fn padded_workspace<'a>(
 /// skipped because their transform is the identity. The handlers are built
 /// once by the caller so the harmonics of one slice share their FFT plans.
 ///
-/// Above one thread the parallel entry point fans out over the lanes of the
-/// untransformed axes on the pool of the calling thread (the global pool in
-/// production, because rustfft's Fft is Send + Sync and one plan feeds every
-/// lane); a single-thread pool keeps the serial entry point, which reuses one
-/// temporary instead of allocating per lane. Both entry points run the same
-/// plan, so their results are bitwise identical. FFT never touches BLAS, so
-/// the fan-out is safe for every backend feature, including the serial Netlib
-/// policy used by the matrix products.
-///
-/// ndrustfft's parallel in-place branch for NON-standard layouts never copies
-/// the lane into its temporary (upstream bug), so the workspace must stay
-/// standard layout; every caller builds it that way.
+/// Every caller runs inside a slab task of `inverse_polynomial`, so the pool is
+/// already busy with disjoint slices and k points. A per-lane fan-out here
+/// would nest a third parallel region around transforms that are only a few
+/// megabytes each; measured on the 49-point benchmark grid it cost more in
+/// thread wake-ups than it saved below roughly 150 states, and gained only a
+/// few percent at 180. The serial entry point reuses one temporary and gives
+/// bitwise-identical results, so this stays serial by design.
 fn forward_transform(
     workspace: &mut ArrayViewMut4<'_, C>,
     grid: &KspaceGrid,
@@ -381,20 +405,11 @@ fn forward_transform(
     debug_assert!(workspace.is_standard_layout());
     let axes = grid.slice_axes();
     let (first, second) = padded_transform_axes(grid);
-    let parallel = rayon::current_num_threads() > 1;
     if axes >= 1 && first > 1 {
-        if parallel {
-            ndfft_inplace_par(workspace, first_handler, 0);
-        } else {
-            ndfft_inplace(workspace, first_handler, 0);
-        }
+        ndfft_inplace(workspace, first_handler, 0);
     }
     if axes >= 2 && second > 1 {
-        if parallel {
-            ndfft_inplace_par(workspace, second_handler, 1);
-        } else {
-            ndfft_inplace(workspace, second_handler, 1);
-        }
+        ndfft_inplace(workspace, second_handler, 1);
     }
 }
 
@@ -505,9 +520,8 @@ mod tests {
 
     fn assert_blocks_close(actual: ArrayView2<'_, C>, expected: &Array2<C>) {
         assert_eq!(actual.dim(), expected.dim());
-        let scale = actual
+        let scale = expected
             .iter()
-            .chain(expected.iter())
             .map(|value| value.norm())
             .fold(f64::MIN_POSITIVE, f64::max);
         for (a, b) in actual.iter().zip(expected.iter()) {
@@ -566,6 +580,43 @@ mod tests {
                         &expected,
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_harmonics_match_bloch_sums_and_are_exact_adjoints() {
+        let support = array![[0_isize, 0], [1, -1], [-1, 1]];
+        let grid = KspaceGrid::for_polynomial(&support, 2, 1).unwrap();
+        let at_r = |slot: usize, i: usize, j: usize| {
+            C::new(
+                (1 + slot * (slot + i) + j) as f64,
+                (2 * slot + i + 3 * j) as f64,
+            )
+        };
+        let cache = FloquetHarmonicCache {
+            harmonic_min: -2,
+            harmonic_max: 2,
+            blocks: Array4::from_shape_fn((5, 3, 2, 2), |(slot, r, i, j)| match r {
+                0 => C::default(),
+                1 => at_r(slot, i, j),
+                _ => at_r(4 - slot, j, i).conj(), // T_m(-R) = T_-m(R)†
+            }),
+            used_time_grid: false,
+        };
+        let kz = 1;
+        let mut out = Array4::zeros((5, grid.points_per_slice(), 2, 2));
+        slice_harmonics_into(&cache, 2, 2, &grid, kz, out.view_mut(), true).unwrap();
+        for (slot, harmonic) in (-2..=2).enumerate() {
+            for lane in 0..grid.points_per_slice() {
+                let block = out.slice(s![slot, lane, .., ..]);
+                let expected = direct_bloch_sum(&cache, harmonic, &grid, &[lane, kz]);
+                assert_blocks_close(block, &expected);
+                // At m = 0, this also requires real diagonals and a Hermitian block.
+                assert_eq!(
+                    out.slice(s![4 - slot, lane, .., ..]),
+                    block.t().mapv(|z| z.conj())
+                );
             }
         }
     }
@@ -765,7 +816,7 @@ mod tests {
         let mut out = Array4::from_shape_fn((slots, lanes, nsta, nsta), |(slot, lane, i, j)| {
             C::new(3.5 + slot as f64, -2.0 + (lane + i + j) as f64)
         });
-        slice_harmonics_into(&cache, harmonic_max, nsta, &grid, 1, out.view_mut()).unwrap();
+        slice_harmonics_into(&cache, harmonic_max, nsta, &grid, 1, out.view_mut(), false).unwrap();
         for (slot, harmonic) in (-harmonic_max..=harmonic_max).enumerate() {
             if harmonic != 0 {
                 assert!(
@@ -810,8 +861,16 @@ mod tests {
                 .expect("a rayon pool");
             pool.install(|| {
                 let mut harmonics = Array4::<C>::zeros((slots, lanes, nsta, nsta));
-                slice_harmonics_into(&cache, harmonic_max, nsta, &grid, kz, harmonics.view_mut())
-                    .unwrap();
+                slice_harmonics_into(
+                    &cache,
+                    harmonic_max,
+                    nsta,
+                    &grid,
+                    kz,
+                    harmonics.view_mut(),
+                    false,
+                )
+                .unwrap();
                 let k_blocks = Array3::from_shape_fn((lanes, nsta, nsta), |(lane, i, j)| {
                     C::new(
                         0.25 + (lane % 5) as f64 + i as f64,

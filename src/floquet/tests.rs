@@ -2145,7 +2145,10 @@ fn floquet_drive_and_method_controls_are_validated_separately() {
             ),
             FloquetEffectiveOptions::new(),
         ),
-        (drive.clone(), FloquetEffectiveOptions::new().with_order(4)),
+        (
+            drive.clone(),
+            FloquetEffectiveOptions::new().with_order(usize::MAX),
+        ),
         (
             drive.clone(),
             FloquetEffectiveOptions::new().with_harmonic_max(-1),
@@ -3438,28 +3441,33 @@ fn floquet_effective_q_model_matches_center_momentum_oracle() {
 
     let amplitude = array![Complex::new(0.24, 0.05), Complex::new(-0.08, 0.19)];
     let drive = FloquetDrive::with_modes(3.7, vec![LightMode::new(1, amplitude.clone())]);
-    let options = FloquetEffectiveOptions::new().with_harmonic_max(1);
     let q = array![8.0e-4, -6.0e-4];
     let k = array![0.17, 0.29];
-
-    let baseline = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
-    let finite_q = model
-        .floquet_effective_q_model(&drive, Some(&options), &q)
-        .unwrap();
-    let implemented = finite_q.gen_ham(&k, Gauge::Atom) - baseline.gen_ham(&k, Gauge::Atom);
     let expected =
         independent_q_linear_commutator_odd_part(&model, &k, &q, &amplitude, 1, drive.omega0_ev);
-    let error = (&implemented - &expected)
-        .iter()
-        .map(|value| value.norm_sqr())
-        .sum::<f64>()
-        .sqrt();
-    assert!(
-        error < 2.0e-11,
-        "finite-q weak-field correction mismatch: error={error:e}\nimplemented={implemented:?}\nexpected={expected:?}"
-    );
+    assert!(expected.iter().any(|z| z.norm() > 1e-9));
+    // Raising the order extends the uniform baseline, not the A²q/W correction.
+    for order in [1, 4] {
+        let options = FloquetEffectiveOptions::new()
+            .with_order(order)
+            .with_harmonic_max(1);
+        let baseline = model
+            .floquet_effective_model(&drive, Some(&options))
+            .unwrap();
+        let finite_q = model
+            .floquet_effective_q_model(&drive, Some(&options), &q)
+            .unwrap();
+        let implemented = finite_q.gen_ham(&k, Gauge::Atom) - baseline.gen_ham(&k, Gauge::Atom);
+        let error = (&implemented - &expected)
+            .iter()
+            .map(|v| v.norm_sqr())
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            error < 2.0e-11,
+            "order {order}, finite-q mismatch: {error:e}\nimplemented={implemented:?}\nexpected={expected:?}"
+        );
+    }
 }
 
 #[test]
@@ -4103,15 +4111,18 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
         FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])]);
     let n_time = 512;
 
-    // order 3 is supported; higher orders are rejected.
+    // A finite fourth order is valid; an unrepresentable expansion degree is not.
     assert!(
         model
-            .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(3)))
+            .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(4)))
             .is_ok()
     );
     assert!(
         model
-            .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(4)))
+            .floquet_effective_model(
+                &drive,
+                Some(&FloquetEffectiveOptions::new().with_order(usize::MAX))
+            )
             .is_err()
     );
     // target_hamR is rejected on the real-space path.
@@ -4195,7 +4206,7 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
         )
         .unwrap_err();
     assert!(
-        scale_error.to_string().contains("frequency scaling factor"),
+        scale_error.to_string().contains("representable range"),
         "unexpected error: {scale_error}"
     );
     model

@@ -5,12 +5,10 @@
 
 use crate::error::{Result, TbError};
 use crate::model::utils::find_R;
-use ndarray::parallel::prelude::IntoParallelIterator;
 use ndarray::{Array1, Array2, Array3, ArrayBase, ArrayView2, Axis, Data, Ix3};
 use num_complex::Complex;
 #[cfg(test)]
-use rayon::iter::IndexedParallelIterator;
-use rayon::iter::ParallelIterator;
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 #[cfg(test)]
 type RealSpaceBlocks = (Vec<Array2<Complex<f64>>>, Array2<isize>);

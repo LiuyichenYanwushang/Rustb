@@ -1,6 +1,9 @@
 # Floquet order-2 outer-convolution regrouping
 
-Algorithm commit: `bdc2483`; before source base: `f6498d1`. This is the first optimization after the [baseline](benches/FLOQUET_BASELINE.md), not a new public API.
+Historical measurement: algorithm commit `bdc2483`; before source base `f6498d1`.
+This was the first optimization after the [baseline](FLOQUET_BASELINE.md).
+The specialized order-two implementation and its fallback below are not the
+current Bernoulli solver; the timings do not measure the current API implementation.
 
 ## Change and numerical contract
 

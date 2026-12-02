@@ -741,9 +741,11 @@ fn sparse_static_delta_has_no_fft_radius_limit() {
         )],
     );
     let reference = effective(&model, &drive, 0, 2);
-    let cache = model.floquet_harmonic_cache(&drive, 0, 0, &BESSEL);
+    let options = FloquetEffectiveOptions::new()
+        .with_order(2)
+        .with_harmonic_max(2);
     let (delta, rows) = model
-        .floquet_effective_delta_kspace(&drive, &cache, 2, 2, false)
+        .floquet_effective_blocks(&drive, &options, true)
         .unwrap();
     assert_eq!(rows.nrows(), 25);
     assert_eq!(rows.row(0), array![0, 0]);

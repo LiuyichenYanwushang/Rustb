@@ -419,7 +419,8 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
         ))
     }
 
-    /// Apply the same spin-conserving uniform drive to both channels.
+    /// Apply [`Model::floquet_effective_model`] independently to both channels,
+    /// with the same coherent uniform drive, finite order and input harmonic cutoff.
     pub fn floquet_effective_model(
         &self,
         drive: &FloquetDrive,
@@ -428,21 +429,6 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
         Ok(Self {
             up: self.up.floquet_effective_model(drive, options)?,
             down: self.down.floquet_effective_model(drive, options)?,
-        })
-    }
-
-    /// Apply the same spin-conserving uniform drive with the experimental
-    /// finite-order Bernoulli recursion in each channel.
-    pub fn floquet_effective_recursive_model(
-        &self,
-        drive: &FloquetDrive,
-        options: Option<&FloquetEffectiveOptions>,
-    ) -> Result<Self> {
-        Ok(Self {
-            up: self.up.floquet_effective_recursive_model(drive, options)?,
-            down: self
-                .down
-                .floquet_effective_recursive_model(drive, options)?,
         })
     }
 
