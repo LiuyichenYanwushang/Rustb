@@ -225,22 +225,32 @@ fn resolve_fourier_budget(
     bytes.clamp(1, isize::MAX as u64) as usize
 }
 
-// Per-node process count exported by common launchers: SLURM, Open MPI,
-// MVAPICH2 and Intel MPI. Every rank measures the same node, so the share has to
-// be divided between them rather than granted once per rank. A launcher that
-// reports nothing leaves the default of one process; threads are not ranks.
+// Per-node process count exported by Slurm steps, Open MPI, MVAPICH2 and
+// Intel MPI. Every rank measures the same node, so divide the share among them.
+// Slurm job allocations alone do not prove ranks were launched: prefer the step's
+// per-node count, otherwise bound its global count by the job's per-node count
+// (or use the global count as a conservative upper bound when that is absent).
+// Without step counts Slurm contributes one; threads and rank IDs are not counts.
 // Conflicting launchers use the largest count, so Slurm cannot hide MPI ranks.
+// The positive decimal parser ignores composite Slurm strings such as `6(x2)`.
 pub(crate) fn local_process_count(read: impl Fn(&str) -> Option<u64>) -> u64 {
+    let positive = |name| read(name).filter(|count| *count > 0);
+    let slurm = positive("SLURM_STEP_TASKS_PER_NODE")
+        .or_else(|| {
+            positive("SLURM_STEP_NUM_TASKS")
+                .map(|step| positive("SLURM_NTASKS_PER_NODE").map_or(step, |job| step.min(job)))
+        })
+        .unwrap_or(1);
     [
-        "SLURM_NTASKS_PER_NODE",
         "OMPI_COMM_WORLD_LOCAL_SIZE",
         "MV2_COMM_WORLD_LOCAL_SIZE",
         "MPI_LOCALNRANKS",
     ]
     .into_iter()
-    .filter_map(read)
+    .filter_map(positive)
     .max()
     .unwrap_or(1)
+    .max(slurm)
 }
 
 // Budget for Bloch phase matrices and H(k) batches, resolved once per process:
@@ -1300,26 +1310,49 @@ mod tests {
     }
 
     #[test]
-    fn local_process_count_uses_largest_launcher_count() {
+    fn local_process_count_uses_step_counts_and_largest_mpi_count() {
+        // Step per-node, step global, job per-node, Open MPI, MVAPICH2, Intel MPI.
         for (counts, expected) in [
-            ([None, None, None, None], 1),
-            ([Some(1), Some(16), None, None], 16),
-            ([Some(16), Some(1), None, None], 16),
-            ([Some(1), Some(2), Some(8), Some(4)], 8),
-            ([Some(1), Some(2), Some(4), Some(8)], 8),
+            ([None, None, None, None, None, None], 1),
+            ([None, None, None, Some(8), None, None], 8),
+            ([None, None, None, None, None, Some(4)], 4),
+            ([None, None, Some(192), None, None, None], 1),
+            ([None, Some(2), Some(192), None, None, None], 2),
+            ([None, Some(32), Some(16), None, None, None], 16),
+            ([Some(6), Some(16), Some(192), None, None, None], 6),
+            ([None, Some(2), Some(192), Some(8), None, None], 8),
+            ([None, Some(1), Some(192), None, None, None], 1),
+            ([None, Some(32), None, None, None, None], 32),
+            ([Some(16), None, None, Some(1), None, None], 16),
+            ([Some(1), None, None, Some(2), Some(8), Some(4)], 8),
+            ([Some(1), None, None, Some(2), Some(4), Some(8)], 8),
+            ([Some(0), Some(2), Some(192), None, None, None], 2),
+            ([None, Some(2), Some(0), None, None, None], 2),
+            ([Some(0), Some(0), Some(192), Some(0), Some(0), Some(0)], 1),
         ] {
             assert_eq!(
                 local_process_count(|name| match name {
-                    "SLURM_NTASKS_PER_NODE" => counts[0],
-                    "OMPI_COMM_WORLD_LOCAL_SIZE" => counts[1],
-                    "MV2_COMM_WORLD_LOCAL_SIZE" => counts[2],
-                    "MPI_LOCALNRANKS" => counts[3],
+                    "SLURM_STEP_TASKS_PER_NODE" => counts[0],
+                    "SLURM_STEP_NUM_TASKS" => counts[1],
+                    "SLURM_NTASKS_PER_NODE" => counts[2],
+                    "OMPI_COMM_WORLD_LOCAL_SIZE" => counts[3],
+                    "MV2_COMM_WORLD_LOCAL_SIZE" => counts[4],
+                    "MPI_LOCALNRANKS" => counts[5],
                     _ => None,
                 }),
                 expected,
                 "launcher counts: {counts:?}"
             );
         }
+        // A direct launch may inherit a large allocation and rank-zero IDs.
+        assert_eq!(
+            local_process_count(|name| match name {
+                "SLURM_NTASKS_PER_NODE" | "SLURM_NTASKS" => Some(256),
+                "SLURM_PROCID" | "SLURM_LOCALID" => Some(0),
+                _ => None,
+            }),
+            1
+        );
     }
 
     #[test]

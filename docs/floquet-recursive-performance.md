@@ -2,64 +2,119 @@
 
 **Current implementation.** `Model::floquet_effective_model` and its
 `CollinearModel` counterpart use the finite-order Bernoulli recurrence; there
-is no separate low-order production solver. On MKL and OpenBLAS, workers
-normally process disjoint ranges of spatial FFT slices. When slices underfill
-the pool, the driver can instead stream one slice at a time and partition its
-independent k points. It does not parallelize the FFT inside a slice or mix
-both schedules. The inverse along the last physical axis can still run in
+is no separate low-order production solver. With MKL or OpenBLAS, when the
+transformed harmonic volume fits its budget, the sweep uses three sequential
+parallel stages:
+(slice, harmonic) transforms, independent k-point ranges, and (request, slice)
+inverse transforms. Otherwise it falls back to disjoint slice ranges or streams
+one slice at a time with parallel k-point ranges. These stages do not nest
+Rayon regions. The inverse along the last physical axis can still run in
 parallel across independent columns. Consecutive positive orders at fixed input
 cutoff can share one highest-order recurrence; different cutoffs can share
 compatible forward FFTs, not the recurrence coefficients. Measure your own grid,
 order, `harmonic_max` and worker counts; this schedule is not always faster.
 See [Measure the current implementation](#measure-the-current-implementation).
 
-## 256-core SR sweep: recursive against the retired closed form
+## Withdrawn Sr comparison (2026-12-03 audit)
 
-Same probe, same callback, one `heavyQ` node, 256 Rayon workers, one MKL
-thread, 56 states per channel, one circular drive of 0.2. The sweep is
-`(order, h)` for orders 1..3 and `h = 1..3`, so nine requests share one
-harmonic cache. "Closed form" is the retired `4dbe930` backend, built from the
-same probe with only the Rustb path changed.
+The previously reported 129.7 s specialized versus 99.2 s recursive comparison
+is invalid. Job 616741 compiled `floquet_scale_old` but its copied submission
+script executed `target/release/floquet_scale_test`, an existing copied binary,
+not the newly built specialized executable. These numbers do not establish a
+specialized/recursive speed ratio; the claimed 1.31x speedup and its proposed
+mechanisms are withdrawn.
 
-| key | closed form (s) | recursive (s) | ratio |
-|---|---:|---:|---:|
-| (1,1) | 9.8 | 8.8 | 1.11x |
-| (1,3) | 23.0 | 18.9 | 1.22x |
-| (2,1) | 26.0 | 20.3 | 1.28x |
-| (2,2) | 44.0 | 34.2 | 1.29x |
-| (3,1) | 82.0 | 64.0 | 1.28x |
-| (3,3) | 129.5 | 99.0 | 1.31x |
-| **total** | **129.7** | **99.2** | **1.31x** |
+The printed per-key `wall` values were cumulative sweep completion times, not
+individual-request durations. The CPU sampler also divided cumulative CPU time
+by cumulative wall time, so it did not measure instantaneous occupancy. A
+missing wall-time category is not evidence of page faults or cache-build cost.
+The earlier probe omitted production symmetrization and both band-solver
+callbacks (1000 path points and a 32-cubed mesh), so it cannot establish
+end-to-end production performance.
 
-The recursive kernel is faster at every key here, not merely close. Two
-effects dominate: the closed form evaluates two `W^-2` families separately
-while the recursion reuses one commutator table, and the paired order-two FFT
-halves those transforms. Whole-process average occupancy rose from 41.6 to
-54.0 cores; the three flat stages are why it is no longer capped by the slice
-count.
+Git source `4dbe930` does contain the retired specialized production sweep
+(`vanvleck::assemble_sweep_pointwise`) with the same input-only harmonic cutoff
+contract as the current recursion. A replacement benchmark must execute distinct
+verified binaries from those sources on identical input/centres, report numerical
+agreement, and separate assembly from callback costs on the same allocation.
 
-The remaining serial cost is the one-time link cache (about 5 s) and the
-per-stage allocation of the correction volume, which the sweep now reuses
-between batches. On this fixture the k-space stages of `(1,1)` take 1.5 s of
-its 8.8 s; the rest is cache construction and the visitor's own work.
+## Verified Sr audit, 2026-12-03
+
+The replacement audit (job 616929, node b01) ran distinct, SHA-256-checked
+executables built from specialized `4dbe930` and recursive `da3f966` sources.
+Both used the current Sr input files, 56 states per channel, zero energy
+3.95792879 eV, photon energy W=1 eV, circular amplitude 0.2, the same pair
+symmetrization, MKL=OMP=1 and
+256 Rayon workers. Raw and symmetrized supports had 1193 and 2277 translations
+per channel; the order-three outputs had 125565 translations in both versions.
+The only manifest adaptation was the same local cryspglib dependency for both.
+
+For the nine-request sweep (orders 1..3, input h=1..3), assembly excluding the
+diagnostic callbacks took 146.81 s specialized and 144.90 s recursive (one
+process sample each, not a statistically established speedup). Full complex
+Hamiltonians at three fixed k points differed by at most 1.34e-14 eV across all
+requests/channels. This is a fixed-k smoke check, not a full-support proof.
+
+A separate order-three h=1 pilot included the 1000-point band path and 32-cubed
+band mesh, but no plotting or production band-file output. Two independent
+process samples per backend were run in specialized/recursive/recursive/
+specialized order on the same allocation:
+
+| Boundary | Specialized range (s) | Recursive range (s) |
+|---|---:|---:|
+| Sweep excluding callbacks | 22.44–23.56 | 25.88–26.08 |
+| Sweep including diagnostic dump, path and mesh | 68.06–68.72 | 71.38–72.06 |
+
+This small h=1 pilot is about 5% slower end-to-end with recursion; it does not
+establish the relative performance at large h or the full production workflow.
+
+Job 616938 isolated the k-space budget on one node with 192 Rayon workers:
+order three, h=11 and 12, omega=3 eV, same recursive executable, no band
+callbacks. Only `RUSTB_KSPACE_MEMORY_GIB` changed:
+
+| Explicit budget | Assembly (s) | Peak process RSS (GiB) |
+|---|---:|---:|
+| 64 GiB | 918.675 | 44.18 |
+| 512 GiB | 761.349 | 271.83 |
+
+Each budget has one process sample. At 512 GiB the flat-stage trace was present;
+the solve phases still took 336.47 and 342.81 s per channel. The fixed-k
+outputs were identical between budgets. This demonstrates a budget-sensitive
+execution-path effect on this fixture, not general safety of a 512 GiB budget.
+The existing flat admission accounts only for the transformed harmonic volume,
+not the complete peak working set; that separate limitation is not fixed by
+finer task scheduling.
+
+The ten-minute read-only production sample (job 616782, process 3854266 on b04)
+collected 600 intervals: 86.55 mean user cores on 192 allocated CPUs, about
+261 s below 10 cores and 199 s above 180. Representative low-CPU perf windows
+showed ndarray assignment and spatial FFTs, while high-CPU windows showed
+recurrence GEMMs. There were no major faults or process I/O during that
+interval. Whole-run CPU sample shares are not wall-time shares.
+
+A two-CPU Slurm environment check (job 617030) verified the launcher distinction:
+the batch shell inherits job task counts and rank-zero IDs without step counts;
+`srun -n2` sets step-local/global counts for its two workers. Thus a direct
+multithreaded launch must not divide memory by the job allocation's task count
+alone. The current helper uses Slurm step counts or MPI local-size declarations,
+with one process as the Slurm default when no step count is available.
 
 ## Concurrency budget
 
-The scheduler used to allow a fixed 64 GiB working set. On a host with far
-more memory that floor, not the grid, decided the worker count: the admitted
-slabs dropped to one or two and most cores idled for the whole run. The budget
-now comes from the memory the OS and cgroup report as available, divided by the
-ranks the launcher announces, and keeps the old 64 GiB as a floor for small
-machines. `RUSTB_KSPACE_MEMORY_GIB` overrides it, and
-`RUSTB_FLOQUET_SCHEDULE=1` prints, once per process, the schedule the first
-executed batch really used (not a planning probe), with its request count, the
-grid shape and the resolved budget.
+The earlier scheduler used a fixed 64 GiB working-set guard. The invalid
+historical comparison did not establish its performance effect; the controlled
+experiment above now demonstrates budget sensitivity on this Sr fixture.
+The current allowance comes from available OS/cgroup memory divided by
+step-local Slurm or MPI rank declarations, with a 64 GiB floor;
+`RUSTB_KSPACE_MEMORY_GIB` overrides it. It is a scheduler allowance, not a
+resident-memory cap or a guarantee that the complete process fits.
 
-The schedule itself is still one parallel level: whole slices, or one slice at
-a time with disjoint k ranges. A grid with `Z` slices and `L` points per slice
-therefore cannot use more than `max(Z, L)` workers without either nesting or
-storing every transformed slice; the tail of a `9`-slice run on `8` workers is
-also bounded by the integer number of slices per worker.
+`RUSTB_FLOQUET_SCHEDULE=1` currently reports the streaming schedule selected
+before `inverse_into` decides whether to use the full-volume three-stage path.
+It therefore does not reliably identify the actual execution path. Use actual
+phase timings and interval CPU samples, not this label, to diagnose occupancy.
+The three-stage path stores all transformed slices, allowing point-range tasks
+across slices; the streaming fallback retains the slice/point tradeoff.
 
 ## Thread scaling when the last axis is thin
 
