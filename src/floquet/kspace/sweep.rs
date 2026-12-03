@@ -429,7 +429,9 @@ impl Batch<'_> {
         let slots = (2 * used_h + 1) as usize;
         let block = (nsta * nsta) * size_of::<C>();
         let flat_bytes = (slices as u128) * (slots as u128) * (lanes as u128) * block as u128;
-        if flat_bytes <= super::kspace_memory_limit() {
+        if !cfg!(any(feature = "netlib-static", feature = "netlib-system"))
+            && flat_bytes <= super::kspace_memory_limit()
+        {
             return self.inverse_flat(
                 cache,
                 omega,
@@ -570,7 +572,7 @@ impl Batch<'_> {
         }
         let after_transform = start.elapsed().as_secs_f64();
         let threads = rayon::current_num_threads().max(1);
-        let per_slice = threads.div_ceil(slices).clamp(1, lanes.max(1));
+        let per_slice = flat_point_parts(slices, lanes, threads);
         let mut tasks = Vec::with_capacity(slices * per_slice);
         for (kz, mut slab) in volumes.axis_iter_mut(Axis(1)).enumerate() {
             let mut first = 0;
@@ -582,13 +584,9 @@ impl Batch<'_> {
                 first += length;
             }
         }
-        let tables: Vec<_> = (0..tasks.len())
-            .map(|_| recursive::SlabScratch::default())
-            .collect();
-        tasks
-            .into_par_iter()
-            .zip(tables.into_par_iter())
-            .try_for_each(|((kz, first, last, mut dst), mut table)| {
+        tasks.into_par_iter().try_for_each_init(
+            recursive::SlabScratch::default,
+            |table, (kz, first, last, mut dst)| {
                 let window = harmonics.index_axis(Axis(0), kz);
                 match &self.plans {
                     Plans::Prefix(plan) => plan.assemble_prefix_slab(
@@ -596,7 +594,7 @@ impl Batch<'_> {
                         omega,
                         self.keys,
                         dst.view_mut(),
-                        &mut table,
+                        table,
                     ),
                     Plans::Independent(plans) => {
                         for (index, plan) in plans.iter().enumerate() {
@@ -605,13 +603,14 @@ impl Batch<'_> {
                                 window.slice(s![used_h - h..=used_h + h, first..last, .., ..]),
                                 omega,
                                 dst.index_axis_mut(Axis(0), index),
-                                &mut table,
+                                table,
                             )?;
                         }
                         Ok(())
                     }
                 }
-            })?;
+            },
+        )?;
         let after_solve = start.elapsed().as_secs_f64();
         {
             let mut flat = volumes
@@ -636,10 +635,43 @@ impl Batch<'_> {
     }
 }
 
+// Leave several waves of work for stealing instead of one coarse range per
+// worker (e.g. 210 ranges on 192 workers otherwise need a nearly empty second
+// wave). Keep small grids coarse enough to amortize per-job scratch setup.
+fn flat_point_parts(slices: usize, points: usize, threads: usize) -> usize {
+    if threads <= 1 {
+        return 1;
+    }
+    threads
+        .saturating_mul(8)
+        .div_ceil(slices.max(1))
+        .clamp(1, (points / 8).max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn flat_point_parts_leave_work_to_steal_without_tiny_chunks() {
+        assert_eq!(flat_point_parts(35, 5625, 192), 44);
+        assert_eq!(flat_point_parts(35, 5625, 1), 1);
+        for slices in [1, 9, 35, 257] {
+            for points in [1, 7, 8, 9, 17, 162, 5625] {
+                for threads in [1, 2, 3, 8, 64, 192, 256, usize::MAX] {
+                    let parts = flat_point_parts(slices, points, threads);
+                    assert!((1..=points).contains(&parts));
+                    let lengths: Vec<_> = (0..parts)
+                        .map(|part| points / parts + usize::from(part < points % parts))
+                        .collect();
+                    assert_eq!(lengths.iter().sum::<usize>(), points);
+                    assert!(lengths.iter().all(|&len| len >= points.min(8)));
+                    assert!(lengths[0] - lengths[parts - 1] <= 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn shared_fft_batch_solves_centered_windows_without_a_singleton_retry() {
@@ -763,7 +795,12 @@ mod tests {
                 .unwrap()
         });
         let netlib = cfg!(any(feature = "netlib-static", feature = "netlib-system"));
-        for (keys, slices) in [([(1, 2), (1, 1), (1, 2)], 5), ([(2, 1), (1, 1), (2, 1)], 7)] {
+        for (keys, slices) in [
+            ([(1, 2), (1, 1), (1, 2)], 5),
+            ([(2, 1), (1, 1), (2, 1)], 7),
+            ([(3, 2), (3, 1), (3, 2)], 9),
+            ([(3, 1), (1, 1), (3, 1)], 9),
+        ] {
             let [reference, tiled] = pools.each_ref().map(|pool| {
                 pool.install(|| {
                     let bytes = cache.blocks.len() as u128 * size_of::<C>() as u128;
@@ -775,8 +812,10 @@ mod tests {
                         batch.schedule,
                         if netlib || pool.current_num_threads() == 1 {
                             Schedule::Slabs(1)
-                        } else {
+                        } else if slices < pool.current_num_threads() {
                             Schedule::Points(8)
+                        } else {
+                            Schedule::Slabs(8)
                         }
                     );
                     batch.inverse(&cache, 4., false).unwrap()
