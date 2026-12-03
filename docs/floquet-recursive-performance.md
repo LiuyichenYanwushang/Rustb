@@ -99,6 +99,78 @@ multithreaded launch must not divide memory by the job allocation's task count
 alone. The current helper uses Slurm step counts or MPI local-size declarations,
 with one process as the Slurm default when no step count is available.
 
+## Point-task and default-budget fixes (2026-12-03)
+
+Job 617029 measured the previous recursive driver against the fine-task driver
+on node b01 with the same Sr data, W=3 eV, 192 Rayon workers, MKL=OMP=1,
+order-three requests h=11 and 12, and an explicit 512 GiB allowance. Callbacks
+only checked/dumped three fixed k points; their wall time is excluded below.
+Neither input loading/symmetrization nor band solving is in this boundary.
+Both ELF hashes were checked before and after the allocation. The run order was
+coarse/fine/fine/coarse, with a fresh process each time:
+
+| Run | Assembly (s) | Mean CPU cores during assembly | Peak process RSS (GiB) |
+|---|---:|---:|---:|
+| Coarse 1 | 762.356 | 111.03 | 271.85 |
+| Fine 1 | 536.047 | 158.24 | 271.90 |
+| Fine 2 | 535.799 | 158.67 | 271.82 |
+| Coarse 2 | 761.283 | 111.06 | 271.84 |
+
+The two-sample medians are 761.819 s and 535.923 s: **1.4215x speedup, or
+29.65% less wall time**, for this recursive-driver comparison, not a
+specialized/recursive comparison. The assembly CPU work remained similar (about
+84,550–85,015 CPU-seconds per measured sweep); the gain is better occupancy, not a new
+formula or a smaller input window. Fixed-k complex Hamiltonians agreed exactly
+in both fine runs and in the repeated coarse run. That smoke check is not a
+full Sr real-space comparison; unit tests separately compare every complex
+entry of mixed-h/prefix/duplicate outputs across one and eight workers.
+
+The driver now aims for several waves of disjoint point ranges, amortizing
+scratch setup over at least eight points where possible. For the measured
+35-slice, 5625-point/slice grid, 192 workers receive 1540 ranges rather than
+210. Scratch is Rayon-job-local, not one permanently pinned table per worker;
+it can be initialized more than once on a worker. Each point retains the same
+recurrence and floating-point summation order. Reference Netlib is excluded
+from the flat path, preserving its serial pointwise BLAS constraint.
+
+Job 617032 then exercised the combined fixes on b01 without either memory
+budget override: one directly launched 192-thread process in a Slurm allocation
+that declared 192 tasks. It included the same two requests plus each output's
+1000-point path and 32-cubed band mesh, but not plotting or production band-file
+writes. The detected k-space allowance was 1176.1 GiB, not the legacy 64 GiB
+floor, and the actual flat-stage traces were present:
+
+| Measured boundary | Seconds |
+|---|---:|
+| Sweep excluding callbacks | 535.765 |
+| Callbacks including fixed-k dump, paths and meshes | 90.569 |
+| Sweep including those callbacks | 626.333 |
+
+The two mesh callbacks took 37.872 and 37.816 s; peak RSS including callbacks
+was 335.00 GiB. Fixed-k outputs matched the coarse reference exactly. This
+single default-policy run establishes that the intended path is selected on
+this allocation; it is not a repeated end-to-end speedup claim against the
+historical production executable. Slurm step counts remain a launcher-declared
+heuristic: missing/composite or contradictory declarations and overcommitted
+layouts are not a general proof of the number of resident processes.
+
+A follow-up 256-worker check (job 617066, b01) ran only the optimized binary
+twice at W=1 eV, order three, h=1, with the same path/mesh callbacks and no
+budget overrides. Assembly took 25.266/25.471 s and sweep-plus-callbacks took
+71.575/70.987 s. This is close to the earlier unoptimized recursive pilot,
+not a compelling small-h speedup; the archived specialized pilot was
+68.06–68.72 s. Those cross-job observations are not a newly interleaved
+specialized/recursive comparison. No old executable was rerun for this check.
+Fixed-k matrices differed from the archived specialized output by at most
+7.11e-15 eV. Thus the measured benefit is concentrated in the large-h workload,
+not a claim that every cutoff or thread count becomes faster.
+
+The final source was validated with release MKL tests both without and with
+`cryspglib`: respectively 736/833 library tests, 14/20 integration tests and
+78/83 doctests passed; 9/15 tests were ignored. Physics coefficients,
+input-only harmonic cutoff semantics and public APIs are unchanged; there are
+no nested Rayon regions.
+
 ## Concurrency budget
 
 The earlier scheduler used a fixed 64 GiB working-set guard. The invalid
