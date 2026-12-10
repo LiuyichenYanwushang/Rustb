@@ -139,6 +139,7 @@ mod tb2j;
 
 pub use self::exchange::{ExchangeParams, MagnonContour, ToMagnon};
 pub use self::floquet::{MagnonFloquet, MagnonSambe};
+pub use self::physics::MagnonModes;
 
 use crate::atom_struct::Atom;
 use crate::error::{Result, TbError};
@@ -747,7 +748,9 @@ impl<const DIM: usize> Magnon<DIM> {
 /// `nspin()` frequencies per $\mathbf q$-point in non-decreasing order, and
 /// preserves the
 /// input order. The frequencies are the positive paraunitary (Colpa)
-/// eigenvalues of [`Magnon::gen_bdg`], in eV.
+/// eigenvalues of [`Magnon::gen_bdg`], in eV; use
+/// [`Magnon::gen_bdg_modes`] when the Bogoliubov eigenvectors are needed as
+/// well.
 pub trait MagnonSolve {
     /// Frequencies at one q-point, shape `(nspin,)`, ascending.
     fn magnon_band_onek<S: Data<Elem = f64>>(&self, q: &ArrayBase<S, Ix1>) -> Result<Array1<f64>>;

@@ -87,6 +87,13 @@
 
 ### New APIs
 
+- Add magnon eigenstates: `Magnon::gen_bdg_modes`, `gen_bdg_modes_all` and
+  `gen_bdg_modes_all_parallel` return `MagnonModes` with the ascending positive
+  frequencies and the paraunitarily normalized eigenvectors of `gH` in the
+  Nambu basis `(a, a^dagger)`, shape `(n, 2n)`. Phase is fixed by the
+  largest-modulus component. Zero-frequency modes are returned as unit null
+  vectors of the BdG matrix, since a gapless mode cannot be paraunitarily
+  normalized.
 - Add `CenterResolvedBasis`, a `BasisSymmetryRepresentation` that maps
   displaced Wannier centres through parent-atom images and can optionally
   refine atom-local frames from the onsite Hamiltonian. Add
@@ -183,6 +190,15 @@
 
 ### Safety and numerical fixes
 
+- The Colpa factorization treats eigenvalues of the BdG matrix within the
+  relative roundoff floor (`8 * 2n * EPSILON * max|lambda|`) as numerically
+  null before building `K dagger g K`, and reports mode frequencies at that
+  floor as exact zero. A roundoff-level eigenvalue in a Goldstone reference can
+  no longer split a zero mode into `+/- sqrt(eps * gap)` noise. A physical gap
+  is lost only when its underlying `H` eigenvalue is itself at the floor; the
+  bound on the affected frequency is `sqrt(8 * 2n * EPSILON) * max|lambda|`
+  (about `1e-7` for a small matrix, growing as `sqrt(2n)`), i.e. the
+  double-precision limit of this factorization.
 - `Wannier90::from_hr` now assigns orbital owners and characters in the
   order of the delivered projection block (which matches Wannier90's state order
   when the `.win` file matches the run) instead of the previous atom-major order.

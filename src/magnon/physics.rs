@@ -411,6 +411,72 @@ impl<const DIM: usize> Magnon<DIM> {
         Ok(self.bdg_of(&point)?.0)
     }
 
+    /// Bogoliubov-de Gennes eigenmodes at $\mathbf q$.
+    ///
+    /// Returns the same `n` positive frequencies as
+    /// [`MagnonSolve::magnon_band_onek`]
+    /// together with their paraunitarily normalized eigenvectors. See
+    /// [`MagnonModes`] for the Nambu basis, the normalization and the
+    /// zero-frequency convention.
+    pub fn gen_bdg_modes(&self, q: &Array1<f64>) -> Result<MagnonModes> {
+        self.validate()?;
+        let point = self.check_q(q)?;
+        self.modes_of(&point)
+    }
+
+    /// Eigenmodes at every row of `qs`, in input order.
+    pub fn gen_bdg_modes_all<S: Data<Elem = f64>>(
+        &self,
+        qs: &ArrayBase<S, Ix2>,
+    ) -> Result<Vec<MagnonModes>> {
+        self.validate()?;
+        if qs.ncols() != DIM {
+            return Err(TbError::DimensionMismatch {
+                context: "magnon q-point block".into(),
+                expected: DIM,
+                found: qs.ncols(),
+            });
+        }
+        let mut out = Vec::with_capacity(qs.nrows());
+        for q in qs.axis_iter(Axis(0)) {
+            let point = self.check_q(&q)?;
+            out.push(self.modes_of(&point)?);
+        }
+        Ok(out)
+    }
+
+    /// Same as [`Self::gen_bdg_modes_all`], solved in parallel over
+    /// $\mathbf q$-points.
+    pub fn gen_bdg_modes_all_parallel<S: Data<Elem = f64>>(
+        &self,
+        qs: &ArrayBase<S, Ix2>,
+    ) -> Result<Vec<MagnonModes>> {
+        self.validate()?;
+        if qs.ncols() != DIM {
+            return Err(TbError::DimensionMismatch {
+                context: "magnon q-point block".into(),
+                expected: DIM,
+                found: qs.ncols(),
+            });
+        }
+        let points: Vec<Array1<f64>> = qs.axis_iter(Axis(0)).map(|q| q.to_owned()).collect();
+        let rows: Vec<Result<MagnonModes>> = points
+            .par_iter()
+            .map(|q| {
+                let point = self.check_q(q)?;
+                self.modes_of(&point)
+            })
+            .collect();
+        // Report the error at the first failing q-row, matching the serial path
+        // instead of rayon's race-dependent `Result` collection order.
+        rows.into_iter().collect()
+    }
+
+    fn modes_of(&self, q: &[f64; 3]) -> Result<MagnonModes> {
+        let (h, scale) = self.bdg_of(q)?;
+        paraunitary_modes(&h, self.nspin(), &scale)
+    }
+
     fn bdg_of(&self, q: &[f64; 3]) -> Result<(Array2<Complex<f64>>, Vec<f64>)> {
         let (jq, mut noise) = self.jq_of(q, true);
         let (j0, noise_0) = self.jq_of(&[0.0; 3], true);
@@ -635,17 +701,90 @@ impl<const DIM: usize> MagnonSolve for Magnon<DIM> {
     }
 }
 
-/// Positive paraunitary eigenvalues of $gH$ via Colpa's factorization.
+/// Spin-wave eigenmodes at one wavevector $\mathbf q$.
 ///
-/// $H$ must be positive semidefinite (a stable reference structure). The
-/// Hermitian eigenfactorization $H = ULU^\dagger$ gives $K = UL^{1/2}$ and the
-/// spectrum of the Hermitian $K^\dagger gK$; zero eigenvalues of $H$ produce
-/// exact zero frequencies.
-pub(crate) fn paraunitary_frequencies(
-    h: &Array2<Complex<f64>>,
-    n: usize,
-    formation_noise: &[f64],
-) -> Result<Array1<f64>> {
+/// [`Self::frequencies`] holds the same `n` positive paraunitary frequencies as
+/// [`MagnonSolve::magnon_band_onek`],
+/// in eV and ascending. [`Self::vectors`] stores the matching Bogoliubov
+/// eigenvectors as rows with the Nambu ordering
+///
+/// $$
+/// \psi = (a\_0,\dots,a\_{n-1},a\_0^\dagger,\dots,a\_{n-1}^\dagger)^T,
+/// $$
+///
+/// so row `m` is $\phi\_m=(u\_m,v\_m)$ with
+/// $u\_{m,i}=\phi\_{m,i}$ and $v\_{m,i}=\phi\_{m,n+i}$. Both blocks use the same
+/// local spin frame as the Bogoliubov matrix, i.e. the Holstein-Primakoff
+/// bosons of the local triad built from [`Magnon::axis`] and the reference
+/// quantization axis.
+///
+/// Each row satisfies the paraunitary eigenvalue problem
+///
+/// $$
+/// gH(\mathbf q)\,\phi\_m = \omega\_m\,\phi\_m,
+/// \qquad g = \operatorname{diag}(1\_n,-1\_n),
+/// $$
+///
+/// is normalized to $\phi\_m^\dagger g\,\phi\_m=1$, and is
+/// $g$-orthogonal to every other positive mode. A degenerate positive multiplet
+/// is re-orthogonalized in the metric, so these rows are paraunitary even
+/// though a bare eigenvector basis of $K^\dagger gK$ inside the multiplet is
+/// only Euclidean-orthogonal. The mode operator is the linear combination
+/// $b\_m=\phi\_m^\dagger g\,\psi$, which annihilates the mode of frequency
+/// $\omega\_m$ for the quadratic form $\psi^\dagger H\psi$. The overall phase
+/// is fixed so that the largest-modulus component is real and positive;
+/// rotations inside a degenerate multiplet are an arbitrary unitary choice.
+///
+/// A zero-frequency mode cannot be paraunitarily normalized. Its row is a
+/// unit-Euclidean null vector of $H(\mathbf q)$: for a nondegenerate Goldstone
+/// direction this vector has zero $g$ norm. When several zero modes coexist
+/// (or $H=0$), the rows are an arbitrary orthonormal basis of the kernel, may
+/// have nonzero $g$ norm, and are not $g$-orthogonal to one another.
+/// Like the band frequencies, the eigenvectors are never tracked or phase
+/// aligned across $\mathbf q$-points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MagnonModes {
+    /// Nonnegative paraunitary frequencies of the positive branch in eV,
+    /// ascending, length `n`. Numerical zero modes are exactly zero.
+    pub frequencies: Array1<f64>,
+    /// Eigenvectors, shape `(n, 2n)`; row `m` belongs to `frequencies[m]`.
+    pub vectors: Array2<Complex<f64>>,
+}
+
+/// Hermitian eigenpairs of $H$ and of the Colpa matrix $M=K^\dagger gK$.
+///
+/// Both the frequency-only and the eigenvector path build this once, so they
+/// report the same spectrum and apply the same positive-semidefiniteness
+/// guard.
+struct ColpaBasis {
+    /// Eigenvalues of $H$, ascending.
+    h_values: Array1<f64>,
+    /// Eigenvectors of $H$ as rows, `h_vectors[[k, alpha]]`.
+    h_vectors: Array2<Complex<f64>>,
+    /// Eigenvalues of $M$, ascending.
+    spectrum: Array1<f64>,
+    /// Eigenvectors of $M$ as rows, `m_vectors[[m, k]]`.
+    m_vectors: Array2<Complex<f64>>,
+    /// Largest `|lambda|` of $H$, the scale of the relative tolerances.
+    largest: f64,
+    /// Relative spectral floor, `8 * size * f64::EPSILON`.
+    relative: f64,
+}
+
+impl ColpaBasis {
+    fn size(&self) -> usize {
+        self.h_values.len()
+    }
+
+    /// Eigenvalues of $H$ at or below this magnitude are treated as zero modes.
+    fn zero_tolerance(&self) -> f64 {
+        self.relative * self.largest
+    }
+}
+
+/// Hermitian eigenfactorization, stability guard and Colpa matrix of one BdG
+/// matrix.
+fn colpa_basis(h: &Array2<Complex<f64>>, n: usize, formation_noise: &[f64]) -> Result<ColpaBasis> {
     let size = h.nrows();
     if n == 0 || n.checked_mul(2) != Some(size) || h.ncols() != size {
         return Err(TbError::InvalidMagnonInvariant {
@@ -700,29 +839,277 @@ pub(crate) fn paraunitary_frequencies(
             metric[[row, column]] = sum;
         }
     }
-    // M[n, m] = sqrt(lambda_n lambda_m) metric[n, m]; zero eigenvalues give an
-    // exactly zero row and column, so gapless modes are not perturbed.
+    // Directions below the relative spectral floor are numerically null. Drop
+    // them before factorizing so a roundoff-level H eigenvalue cannot split a
+    // Goldstone pair into +/- sqrt(eps * gap) noise. Exact zeros already give an
+    // exactly zero row and column of M.
+    let zero_tolerance = relative * largest;
+    let roots = values
+        .iter()
+        .map(|value| {
+            if *value <= zero_tolerance {
+                0.0
+            } else {
+                value.sqrt()
+            }
+        })
+        .collect::<Vec<f64>>();
+    // M[n, m] = sqrt(lambda_n lambda_m) metric[n, m].
     let mut m = Array2::<Complex<f64>>::zeros((size, size));
     for row in 0..size {
-        let root_row = values[row].max(0.0).sqrt();
         for column in 0..size {
-            let root_column = values[column].max(0.0).sqrt();
-            m[[row, column]] = metric[[row, column]] * root_row * root_column;
+            m[[row, column]] = metric[[row, column]] * roots[row] * roots[column];
         }
     }
-    let (spectrum, _) = eigh_full(&m, UPLO::Lower)?;
+    let (spectrum, m_vectors) = eigh_full(&m, UPLO::Lower)?;
+    Ok(ColpaBasis {
+        h_values: values,
+        h_vectors: vectors,
+        spectrum,
+        m_vectors,
+        largest,
+        relative,
+    })
+}
+
+/// Positive branch of the Colpa spectrum, clamped at zero.
+fn positive_branch(basis: &ColpaBasis, n: usize) -> Result<Array1<f64>> {
+    let size = basis.size();
+    let zero_tolerance = basis.zero_tolerance();
     let mut out = Array1::<f64>::zeros(n);
-    for (index, &value) in spectrum.iter().skip(size - n).enumerate() {
+    for (index, &value) in basis.spectrum.iter().skip(size - n).enumerate() {
         // A PSD input has at most n negative Colpa eigenvalues by inertia.
-        if value < 0.0 && value / largest < -relative {
+        if value < 0.0 && value / basis.largest < -basis.relative {
             return Err(TbError::InvalidMagnonInvariant {
                 invariant: "nonnegative_magnon_energy",
                 message: format!("invalid positive-branch magnon energy {value:e} eV"),
             });
         }
-        out[index] = value.max(0.0);
+        // Below the spectral floor the value is a zero-mode residual, not a
+        // frequency. Clamp it so the mode path can classify it consistently.
+        out[index] = if value <= zero_tolerance { 0.0 } else { value };
     }
     Ok(out)
+}
+
+/// Metric norm `phi^dagger g phi` of one Nambu vector.
+fn metric_norm<S: Data<Elem = Complex<f64>>>(phi: &ArrayBase<S, Ix1>, n: usize) -> f64 {
+    phi.iter()
+        .enumerate()
+        .map(|(alpha, z)| {
+            let sign = if alpha < n { 1.0 } else { -1.0 };
+            sign * z.norm_sqr()
+        })
+        .sum()
+}
+
+/// Metric inner product `a^dagger g b`.
+fn metric_pair<S: Data<Elem = Complex<f64>>, T: Data<Elem = Complex<f64>>>(
+    a: &ArrayBase<S, Ix1>,
+    b: &ArrayBase<T, Ix1>,
+    n: usize,
+) -> Complex<f64> {
+    (0..a.len())
+        .map(|alpha| {
+            let sign = if alpha < n { 1.0 } else { -1.0 };
+            a[alpha].conj() * Complex::new(sign, 0.0) * b[alpha]
+        })
+        .sum()
+}
+
+/// Re-orthogonalize degenerate positive multiplets in the BdG metric.
+///
+/// Eigenvectors of the Colpa matrix are orthonormal in the Euclidean sense, but
+/// within a degenerate multiplet their `g` Gram matrix need not be diagonal.
+/// Diagonalizing that Gram matrix and rotating the rows leaves both the
+/// frequency and the `gH` eigenvalue equation unchanged, and makes the multiplet
+/// paraunitary.
+fn orthonormalize_multiplet(
+    vectors: &mut Array2<Complex<f64>>,
+    frequencies: &Array1<f64>,
+    n: usize,
+    zero_tolerance: f64,
+) -> Result<()> {
+    let size = 2 * n;
+    let mut start = 0;
+    while start < n {
+        if frequencies[start] <= zero_tolerance {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < n && frequencies[end] > zero_tolerance {
+            // Local relative degeneracy: a global scale would group distinct
+            // frequencies in an extreme-dynamic-range model.
+            let tolerance = 32.0 * size as f64 * f64::EPSILON * frequencies[end].abs();
+            if (frequencies[end] - frequencies[start]).abs() > tolerance {
+                break;
+            }
+            end += 1;
+        }
+        if end - start > 1 {
+            let count = end - start;
+            let mut gram = Array2::<Complex<f64>>::zeros((count, count));
+            for a in 0..count {
+                for b in 0..count {
+                    gram[[a, b]] = metric_pair(&vectors.row(start + a), &vectors.row(start + b), n);
+                }
+            }
+            let (_, rotation) = eigh_full(&gram, UPLO::Lower)?;
+            let mut rotated = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut row = Array1::<Complex<f64>>::zeros(size);
+                for a in 0..count {
+                    let weight = rotation[[i, a]];
+                    if weight.re == 0.0 && weight.im == 0.0 {
+                        continue;
+                    }
+                    for alpha in 0..size {
+                        row[alpha] += vectors[[start + a, alpha]] * weight;
+                    }
+                }
+                let norm = metric_norm(&row, n);
+                if !norm.is_finite() || norm <= 0.0 {
+                    return Err(TbError::InvalidMagnonInvariant {
+                        invariant: "bdg_mode_norm",
+                        message: "a degenerate magnon multiplet is not positive definite".into(),
+                    });
+                }
+                row.mapv_inplace(|z| z / norm.sqrt());
+                fix_phase(&mut row);
+                rotated.push(row);
+            }
+            for (offset, row) in rotated.into_iter().enumerate() {
+                vectors.row_mut(start + offset).assign(&row);
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+/// Rotate a vector so that its largest-modulus component is real and positive.
+fn fix_phase(phi: &mut Array1<Complex<f64>>) {
+    let pivot = phi
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.norm().total_cmp(&b.1.norm()))
+        .map(|(index, _)| index);
+    let Some(pivot) = pivot else {
+        return;
+    };
+    let value = phi[pivot];
+    let norm = value.norm();
+    if norm == 0.0 {
+        return;
+    }
+    let phase = value.conj() / norm;
+    phi.mapv_inplace(|z| z * phase);
+}
+
+/// Positive paraunitary eigenvalues of $gH$ via Colpa's factorization.
+///
+/// $H$ must be positive semidefinite (a stable reference structure). The
+/// Hermitian eigenfactorization $H = ULU^\dagger$ gives $K = UL^{1/2}$ and the
+/// spectrum of the Hermitian $K^\dagger gK$; zero eigenvalues of $H$ produce
+/// exact zero frequencies. Use [`paraunitary_modes`] when the eigenvectors are
+/// needed as well.
+pub(crate) fn paraunitary_frequencies(
+    h: &Array2<Complex<f64>>,
+    n: usize,
+    formation_noise: &[f64],
+) -> Result<Array1<f64>> {
+    let basis = colpa_basis(h, n, formation_noise)?;
+    positive_branch(&basis, n)
+}
+
+/// Eigenmodes of $gH$ via Colpa's factorization.
+///
+/// `h` is the BdG matrix and `n` the number of magnetic sites. Positive
+/// frequencies come from the positive branch of $K^\dagger gK$; the eigenvector
+/// of a positive frequency is
+///
+/// $$
+/// \phi\_m = \sqrt{\omega\_m}\,U L^{-1/2} w\_m,
+/// $$
+///
+/// with $w\_m$ the unit eigenvector of $K^\dagger gK$. Zero-frequency modes are
+/// returned as the unit null vectors of $H$ itself, because a gapless mode
+/// cannot be $g$-normalized.
+pub(crate) fn paraunitary_modes(
+    h: &Array2<Complex<f64>>,
+    n: usize,
+    formation_noise: &[f64],
+) -> Result<MagnonModes> {
+    let basis = colpa_basis(h, n, formation_noise)?;
+    let size = basis.size();
+    let frequencies = positive_branch(&basis, n)?;
+    let zero_tolerance = basis.zero_tolerance();
+    let mut null_rows = basis
+        .h_values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value <= zero_tolerance)
+        .map(|(index, _)| index);
+    let mut vectors = Array2::<Complex<f64>>::zeros((n, size));
+    for mode in 0..n {
+        let omega = frequencies[mode];
+        if omega <= zero_tolerance {
+            let Some(row) = null_rows.next() else {
+                return Err(TbError::InvalidMagnonInvariant {
+                    invariant: "bdg_mode_basis",
+                    message: format!(
+                        "mode {mode} has frequency {omega:e} eV but no zero eigenvector of the BdG matrix matches it"
+                    ),
+                });
+            };
+            let mut phi = basis.h_vectors.row(row).to_owned();
+            let norm = phi.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+            if !norm.is_finite() || norm <= 0.0 {
+                return Err(TbError::InvalidMagnonInvariant {
+                    invariant: "bdg_mode_norm",
+                    message: format!("zero mode {mode} has no normalizable eigenvector"),
+                });
+            }
+            phi.mapv_inplace(|z| z / norm);
+            fix_phase(&mut phi);
+            vectors.row_mut(mode).assign(&phi);
+            continue;
+        }
+        // w_m has no component on the zero rows of L: those rows of M vanish,
+        // so omega * w = 0 forces w to be zero there.
+        let spectrum_index = size - n + mode;
+        let mut phi = Array1::<Complex<f64>>::zeros(size);
+        for k in 0..size {
+            let lambda = basis.h_values[k];
+            if lambda <= zero_tolerance {
+                continue;
+            }
+            let weight = basis.m_vectors[[spectrum_index, k]];
+            if weight.re == 0.0 && weight.im == 0.0 {
+                continue;
+            }
+            let scale = (omega / lambda).sqrt();
+            for alpha in 0..size {
+                phi[alpha] += basis.h_vectors[[k, alpha]] * weight * scale;
+            }
+        }
+        let metric = metric_norm(&phi, n);
+        if !metric.is_finite() || metric <= 0.0 {
+            return Err(TbError::InvalidMagnonInvariant {
+                invariant: "bdg_mode_norm",
+                message: format!("positive mode {mode} has no paraunitary normalization"),
+            });
+        }
+        phi.mapv_inplace(|z| z / metric.sqrt());
+        fix_phase(&mut phi);
+        vectors.row_mut(mode).assign(&phi);
+    }
+    orthonormalize_multiplet(&mut vectors, &frequencies, n, zero_tolerance)?;
+    Ok(MagnonModes {
+        frequencies,
+        vectors,
+    })
 }
 
 #[cfg(test)]
@@ -1668,6 +2055,284 @@ mod tests {
             let expected = 4.0 * 0.01 * (1.0 - (std::f64::consts::TAU * q).cos()) / 1.5;
             assert!((omega - expected).abs() < 1e-12, "q = {q}: {omega}");
         }
+    }
+
+    fn largest_residual(
+        h: &Array2<Complex<f64>>,
+        phi: &Array1<Complex<f64>>,
+        omega: f64,
+        n: usize,
+    ) -> f64 {
+        let size = 2 * n;
+        let mut gh = h.dot(phi);
+        for value in gh.iter_mut().skip(n) {
+            *value = -*value;
+        }
+        (0..size)
+            .map(|alpha| (gh[alpha] - Complex::new(omega, 0.0) * phi[alpha]).norm())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn eigenmodes_solve_the_paraunitary_problem() {
+        for (magnon, q) in [
+            (chain(0.05, 2.5), 0.0),
+            (chain(0.05, 2.5), 0.25),
+            (afm_chain(-0.02, 1.5), 0.0),
+            (afm_chain(-0.02, 1.5), 0.5),
+        ] {
+            let n = magnon.nspin();
+            let point = array![q];
+            let h = magnon.gen_bdg(&point).unwrap();
+            let modes = magnon.gen_bdg_modes(&point).unwrap();
+            let bands = magnon.magnon_band_onek(&point).unwrap();
+            assert_eq!(modes.frequencies, bands, "q = {q}");
+            assert_eq!(modes.vectors.dim(), (n, 2 * n));
+            let scale = h.iter().map(|z| z.norm()).fold(0.0, f64::max).max(1.0);
+            let mut positive = Vec::new();
+            for mode in 0..n {
+                let phi = modes.vectors.row(mode).to_owned();
+                let omega = modes.frequencies[mode];
+                let pivot = phi
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.norm().total_cmp(&b.1.norm()))
+                    .unwrap()
+                    .0;
+                assert_eq!(phi[pivot].im, 0.0, "q = {q}, mode = {mode}");
+                assert!(phi[pivot].re > 0.0, "q = {q}, mode = {mode}");
+                let residual = largest_residual(&h, &phi, omega, n);
+                assert!(
+                    residual <= 1e-10 * scale,
+                    "q = {q}, mode = {mode}: residual {residual:e} at omega {omega:e}"
+                );
+                if omega > 0.0 {
+                    let norm = metric_norm(&phi, n);
+                    assert!(
+                        (norm - 1.0).abs() < 1e-10,
+                        "q = {q}, mode = {mode}: g norm {norm}"
+                    );
+                    positive.push(phi);
+                } else {
+                    let norm = phi.iter().map(|z| z.norm_sqr()).sum::<f64>();
+                    assert!(
+                        (norm - 1.0).abs() < 1e-12,
+                        "q = {q}, mode = {mode}: Euclidean norm {norm}"
+                    );
+                    // A Goldstone mode is a null vector of H itself.
+                    let null = h.dot(&phi).iter().map(|z| z.norm()).fold(0.0, f64::max);
+                    assert!(
+                        null <= 1e-10 * scale,
+                        "q = {q}, mode = {mode}: H phi {null:e}"
+                    );
+                }
+            }
+            for (a, phi) in positive.iter().enumerate() {
+                for (b, other) in positive.iter().enumerate() {
+                    let overlap = metric_pair(phi, other, n);
+                    let expected = if a == b {
+                        Complex::new(1.0, 0.0)
+                    } else {
+                        Complex::new(0.0, 0.0)
+                    };
+                    assert!(
+                        (overlap - expected).norm() < 1e-9,
+                        "q = {q}: overlap {overlap} between modes {a} and {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_multiplet_is_reorthogonalized_in_the_metric() {
+        // Two positive-norm Nambu vectors with a complex, non-diagonal g Gram
+        // matrix. The conjugation convention of the rotation is exercised here.
+        let n = 2;
+        let mut vectors = Array2::<Complex<f64>>::zeros((2, 4));
+        vectors[[0, 0]] = Complex::new(1.0, 0.0);
+        vectors[[1, 0]] = Complex::new(0.0, 0.5);
+        vectors[[1, 1]] = Complex::new(0.75_f64.sqrt(), 0.0);
+        let frequencies = array![0.5, 0.5];
+        orthonormalize_multiplet(&mut vectors, &frequencies, n, 0.0).unwrap();
+        for a in 0..2 {
+            let phi = vectors.row(a).to_owned();
+            assert!((metric_norm(&phi, n) - 1.0).abs() < 1e-14);
+            for b in 0..2 {
+                let other = vectors.row(b).to_owned();
+                let expected = if a == b {
+                    Complex::new(1.0, 0.0)
+                } else {
+                    Complex::new(0.0, 0.0)
+                };
+                assert!((metric_pair(&phi, &other, n) - expected).norm() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn complex_degenerate_multiplet_is_paraunitary() {
+        // Generic complex PSD matrix with two degenerate eigenvalue pairs. The
+        // rows must still solve gH phi = omega phi and be g-orthonormal.
+        let n = 2;
+        let size = 2 * n;
+        let rotation = |a: usize, b: usize, theta: f64| {
+            let mut r = Array2::<Complex<f64>>::eye(size);
+            let c = Complex::new(theta.cos(), 0.0);
+            let s = Complex::new(0.0, theta.sin());
+            r[[a, a]] = c;
+            r[[b, b]] = c;
+            r[[a, b]] = s;
+            r[[b, a]] = -s.conj();
+            r
+        };
+        let v = rotation(0, 2, 0.7)
+            .dot(&rotation(1, 3, 1.1))
+            .dot(&rotation(0, 1, 0.4));
+        let diagonal = [1.0, 1.0, 3.0, 3.0];
+        let mut h = Array2::<Complex<f64>>::zeros((size, size));
+        for (k, lambda) in diagonal.iter().enumerate() {
+            for i in 0..size {
+                for j in 0..size {
+                    h[[i, j]] += v[[i, k]] * Complex::new(*lambda, 0.0) * v[[j, k]].conj();
+                }
+            }
+        }
+        let modes = paraunitary_modes(&h, n, &[]).unwrap();
+        assert_eq!(modes.frequencies.len(), n);
+        let scale = h.iter().map(|z| z.norm()).fold(0.0, f64::max);
+        for a in 0..n {
+            let phi = modes.vectors.row(a).to_owned();
+            let omega = modes.frequencies[a];
+            let residual = largest_residual(&h, &phi, omega, n);
+            assert!(
+                residual <= 1e-12 * scale,
+                "mode {a}: residual {residual:e} at omega {omega:e}"
+            );
+            assert!((metric_norm(&phi, n) - 1.0).abs() < 1e-11);
+            for b in 0..n {
+                let other = modes.vectors.row(b).to_owned();
+                let expected = if a == b {
+                    Complex::new(1.0, 0.0)
+                } else {
+                    Complex::new(0.0, 0.0)
+                };
+                assert!(
+                    (metric_pair(&phi, &other, n) - expected).norm() < 1e-11,
+                    "modes {a} and {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eigenmodes_with_anisotropy_and_dmi() {
+        let mut magnon = chain_two_site(0.01, 1.0, 1.5, true);
+        magnon.ham[[0, 2, 2]] = 0.01;
+        magnon.ham[[0, 5, 5]] = 0.013;
+        magnon.ham[[0, 0, 3]] += 0.0002;
+        magnon.ham[[0, 3, 0]] += 0.0002;
+        magnon.ham[[0, 0, 4]] = 0.0007;
+        magnon.ham[[0, 4, 0]] = 0.0007;
+        magnon.ham[[0, 1, 3]] = -0.0007;
+        magnon.ham[[0, 3, 1]] = -0.0007;
+        for q in [0.13, 0.27] {
+            let point = array![q];
+            let h = magnon.gen_bdg(&point).unwrap();
+            let modes = magnon.gen_bdg_modes(&point).unwrap();
+            assert_eq!(modes.frequencies, magnon.magnon_band_onek(&point).unwrap());
+            let scale = h.iter().map(|z| z.norm()).fold(0.0, f64::max);
+            for mode in 0..2 {
+                let phi = modes.vectors.row(mode).to_owned();
+                let residual = largest_residual(&h, &phi, modes.frequencies[mode], 2);
+                assert!(
+                    residual <= 1e-10 * scale,
+                    "q = {q}, mode = {mode}: residual {residual:e}"
+                );
+                assert!((metric_norm(&phi, 2) - 1.0).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn numerical_null_directions_give_exact_zero_frequencies() {
+        // At Gamma the exchange sine terms cancel analytically, but the Fourier
+        // sums leave O(1e-17) eigenvalues in H. Those directions are numerically
+        // null and must not split the two Goldstone branches into
+        // +/- sqrt(eps * gap) noise.
+        let magnon = afm_chain(-0.02, 1.5);
+        let bands = magnon.magnon_band_onek(&array![0.0]).unwrap();
+        assert_eq!(bands[0], 0.0);
+        assert_eq!(bands[1], 0.0);
+        let modes = magnon.gen_bdg_modes(&array![0.0]).unwrap();
+        assert_eq!(modes.frequencies, bands);
+        // A nondegenerate Goldstone direction is a g-null null vector of H.
+        let h = magnon.gen_bdg(&array![0.0]).unwrap();
+        for mode in 0..2 {
+            let phi = modes.vectors.row(mode).to_owned();
+            assert!(metric_norm(&phi, 2).abs() < 1e-12);
+            let null = h.dot(&phi).iter().map(|z| z.norm()).fold(0.0, f64::max);
+            assert!(null < 1e-15, "mode {mode}: H phi {null:e}");
+        }
+    }
+
+    #[test]
+    fn small_resolvable_gap_is_not_clamped_to_zero() {
+        let mut magnon = chain(0.01, 1.5);
+        magnon.ham[[0, 2, 2]] = 1e-7;
+        let omega = magnon.magnon_band_onek(&array![0.0]).unwrap()[0];
+        assert!(omega > 0.0, "gap was clamped to zero: {omega:e}");
+        assert!(
+            (omega - 2.0 * 1e-7 / 1.5).abs() < 1e-12,
+            "unexpected gap {omega:e}"
+        );
+        let modes = magnon.gen_bdg_modes(&array![0.0]).unwrap();
+        assert_eq!(modes.frequencies[0], omega);
+    }
+
+    #[test]
+    fn eigenmodes_all_match_onek() {
+        let magnon = afm_chain(-0.02, 1.5);
+        let qs = array![[0.0], [0.25], [0.5]];
+        let serial = magnon.gen_bdg_modes_all(&qs).unwrap();
+        let parallel = magnon.gen_bdg_modes_all_parallel(&qs).unwrap();
+        assert_eq!(serial.len(), qs.nrows());
+        for (row, q) in qs.axis_iter(Axis(0)).enumerate() {
+            let one = magnon.gen_bdg_modes(&q.to_owned()).unwrap();
+            for other in [&serial[row], &parallel[row]] {
+                for (a, b) in one.frequencies.iter().zip(other.frequencies.iter()) {
+                    assert!((a - b).abs() < 1e-12, "q row {row}: {a} vs {b}");
+                }
+                for (a, b) in one.vectors.rows().into_iter().zip(other.vectors.rows()) {
+                    let overlap: Complex<f64> =
+                        a.iter().zip(b.iter()).map(|(x, y)| x.conj() * y).sum();
+                    let norm = (a.iter().map(|z| z.norm_sqr()).sum::<f64>()
+                        * b.iter().map(|z| z.norm_sqr()).sum::<f64>())
+                    .sqrt();
+                    assert!(
+                        (overlap.norm() / norm - 1.0).abs() < 1e-10,
+                        "q row {row}: |<a|b>| = {}",
+                        overlap.norm() / norm
+                    );
+                }
+            }
+        }
+        assert!(matches!(
+            magnon.gen_bdg_modes_all(&array![[0.0, 0.0]]),
+            Err(TbError::DimensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn eigenmodes_reject_unstable_reference() {
+        let magnon = single_site_sia(-1e-14, 1.0);
+        assert!(matches!(
+            magnon.gen_bdg_modes(&array![0.0]),
+            Err(TbError::InvalidMagnonInvariant {
+                invariant: "positive_semidefinite_bdg",
+                ..
+            })
+        ));
     }
 
     #[test]
