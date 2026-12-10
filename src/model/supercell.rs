@@ -419,7 +419,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 /// Exact determinant of a square integer matrix using fraction-free Gaussian
 /// elimination (Bareiss). Checked arithmetic turns an unrepresentable
 /// transformation into an error instead of wrapping an integer cell label.
-fn checked_integer_determinant(matrix: &[Vec<isize>]) -> Option<isize> {
+pub(crate) fn checked_integer_determinant(matrix: &[Vec<isize>]) -> Option<isize> {
     let n = matrix.len();
     if matrix.iter().any(|row| row.len() != n) {
         return None;
@@ -465,7 +465,7 @@ fn checked_integer_determinant(matrix: &[Vec<isize>]) -> Option<isize> {
 }
 
 /// Exact adjugate satisfying `U * adj(U) = det(U) * I`.
-fn checked_integer_adjugate(matrix: &[Vec<isize>]) -> Option<Vec<Vec<isize>>> {
+pub(crate) fn checked_integer_adjugate(matrix: &[Vec<isize>]) -> Option<Vec<Vec<isize>>> {
     let n = matrix.len();
     if matrix.iter().any(|row| row.len() != n) {
         return None;
@@ -505,7 +505,10 @@ fn checked_integer_adjugate(matrix: &[Vec<isize>]) -> Option<Vec<Vec<isize>>> {
     Some(adjugate)
 }
 
-fn checked_integer_row_product(row: &[isize], matrix: &[Vec<isize>]) -> Option<Vec<isize>> {
+pub(crate) fn checked_integer_row_product(
+    row: &[isize],
+    matrix: &[Vec<isize>],
+) -> Option<Vec<isize>> {
     if row.len() != matrix.len()
         || matrix
             .iter()
@@ -528,7 +531,11 @@ fn checked_integer_row_product(row: &[isize], matrix: &[Vec<isize>]) -> Option<V
 ///
 /// Two primitive-cell labels `a` and `b` represent the same supercell image
 /// exactly when `(a-b) * adj(U)` vanishes modulo `det(U)`.
-fn row_coset_key(row: &[isize], adjugate: &[Vec<isize>], determinant: isize) -> Option<Vec<isize>> {
+pub(crate) fn row_coset_key(
+    row: &[isize],
+    adjugate: &[Vec<isize>],
+    determinant: isize,
+) -> Option<Vec<isize>> {
     (determinant > 0).then_some(())?;
     Some(
         checked_integer_row_product(row, adjugate)?
@@ -541,7 +548,7 @@ fn row_coset_key(row: &[isize], adjugate: &[Vec<isize>], determinant: isize) -> 
 /// Enumerate exactly `det(U)` representatives of the row-vector quotient.
 /// Adding the positive coordinate generators is sufficient because the
 /// quotient is finite; the canonical adjugate key prevents duplicates.
-fn row_coset_representatives(
+pub(crate) fn row_coset_representatives(
     adjugate: &[Vec<isize>],
     determinant: isize,
 ) -> Option<Vec<Vec<isize>>> {
@@ -635,7 +642,7 @@ fn fold_supercell_copy(
 }
 
 /// Solve the exact row equation `new_r * U = primitive_delta`.
-fn supercell_lattice_vector(
+pub(crate) fn supercell_lattice_vector(
     primitive_delta: &[isize],
     adjugate: &[Vec<isize>],
     determinant: isize,

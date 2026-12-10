@@ -1119,12 +1119,20 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 /// }
 /// ```
 pub trait Floquet {
-    /// Static model type produced by [`Floquet::floquet_model`].
+    /// Floquet model or solver type produced by [`Floquet::floquet_model`].
+    ///
+    /// - For electronic [`Model`](crate::Model): returns an enlarged static
+    ///   `Model<SPIN, DIM, R>` in Sambe space (basis size `nsta * (2*n_max + 1)`).
+    /// - For [`Magnon`](crate::Magnon): returns a propagator-based
+    ///   [`MagnonSambe`](crate::MagnonSambe) solver whose quasienergies come from
+    ///   the one-period bosonic BdG propagator $U(T)$.
     type FloquetModel;
 
-    /// Build an enlarged static tight-binding model in Sambe space.
+    /// Build the Floquet representation of a periodically driven model.
     ///
-    /// The returned model has the same spatial lattice as the original,
+    /// For electronic [`Model`](crate::Model), this builds an enlarged static
+    /// tight-binding model in Sambe space: the returned model has the same
+    /// spatial lattice as the original,
     /// but its internal basis is enlarged from
     /// `N_state` to
     ///

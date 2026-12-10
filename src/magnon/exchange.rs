@@ -95,7 +95,7 @@
 //! # }
 //! ```
 
-use super::{Magnon, MagnonReference, SPIN_COMPONENTS};
+use super::{Magnon, SPIN_COMPONENTS};
 use crate::atom_struct::Atom;
 use crate::error::{Result, TbError};
 use crate::kpoints::gen_kmesh;
@@ -569,19 +569,11 @@ impl<const DIM: usize> Magnon<DIM> {
                 }
             }
         }
-        Self::new(
-            lat.clone(),
-            site_positions,
-            spin,
-            axis,
-            ham,
-            r_box,
-            MagnonReference::collinear(),
-        )?
-        // `resolve_sites` consumed the atom table while selecting the magnetic
-        // sites; keep the same atoms and mapping so symmetry, supercells and
-        // atom-resolved output can relate a site back to the crystal.
-        .with_atoms(atoms.to_vec(), atom_of_site)
+        Self::new(lat.clone(), site_positions, spin, axis, ham, r_box)?
+            // `resolve_sites` consumed the atom table while selecting the magnetic
+            // sites; keep the same atoms and mapping so symmetry, supercells and
+            // atom-resolved output can relate a site back to the crystal.
+            .with_atoms(atoms.to_vec(), atom_of_site)
     }
 }
 
@@ -1538,7 +1530,7 @@ mod tests {
 
     #[test]
     fn test_extracted_magnon_has_a_gapped_spectrum() {
-        use crate::magnon::MagnonSolve;
+        use crate::Solve;
         // Two-sublattice antiferromagnet; the contour choice only shifts the
         // couplings, and the semicircle keeps this reference a minimum.
         let model = spinful_model(0.3, [1.0, -1.0], [[0.0, 0.0, 3.0], [0.0, 0.0, -3.0]]);
@@ -1547,7 +1539,7 @@ mod tests {
             .with_semicircle_contour();
         let magnon = Magnon::from_model(&model, &params).unwrap();
         // The ferromagnetic Goldstone mode is zero at the Gamma point.
-        let omega = magnon.magnon_band_onek(&array![0.0]).unwrap();
+        let omega = magnon.solve_band_onek(&array![0.0]).unwrap();
         for value in omega.iter() {
             assert!(
                 value.abs() < 1e-8,
@@ -1555,7 +1547,7 @@ mod tests {
             );
         }
         // Away from Gamma the modes are real and positive.
-        let gapped = magnon.magnon_band_onek(&array![0.5]).unwrap();
+        let gapped = magnon.solve_band_onek(&array![0.5]).unwrap();
         assert!(gapped.iter().all(|value| value.is_finite() && *value > 0.0));
     }
 

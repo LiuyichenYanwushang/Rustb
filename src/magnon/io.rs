@@ -1,6 +1,6 @@
-//! hr-style real-space exchange input/output for [`Magnon`].
+//! hr-style real-space exchange input/output and plotting for [`Magnon`].
 //!
-//! [`Magnon::write_hr`] writes a pair of files:
+//! [`Magnon::output_hr`] writes a pair of files:
 //!
 //! * `<prefix>_magnon_hr.dat` — a wannier90-`_hr.dat`-style matrix element
 //!   list. The first content line holds `nsta nR`; every following line is
@@ -33,33 +33,20 @@
 //! # Examples
 //!
 //! ```rust
-//! use ndarray::{array, Array3};
-//! use Rustb::magnon::{Magnon, MagnonReference};
+//! use ndarray::array;
+//! use Rustb::magnon::Magnon;
 //!
 //! # fn main() -> Rustb::Result<()> {
 //! let lat = array![[1.0]];
 //! let orb = array![[0.0]];
 //! let spin = array![1.5];
 //! let axis = array![[0.0, 0.0, 1.0]];
-//! let ham_r = array![[0isize], [1], [-1]];
-//! let mut ham = Array3::<f64>::zeros((3, 3, 3));
-//! for d in 0..3 {
-//!     ham[[1, d, d]] = 0.01;
-//!     ham[[2, d, d]] = 0.01;
-//! }
-//! let magnon = Magnon::<1>::new(
-//!     lat,
-//!     orb,
-//!     spin,
-//!     axis,
-//!     ham,
-//!     ham_r,
-//!     MagnonReference::collinear(),
-//! )?;
+//! let mut magnon = Magnon::<1>::empty(lat, orb, spin, axis)?;
+//! magnon.add_iso_exchange(0.01, 0, 0, &array![1])?;
 //!
 //! let dir = std::env::temp_dir().join(format!("rustb-magnon-doc-{}", std::process::id()));
 //! let dir = dir.to_string_lossy().into_owned();
-//! magnon.write_hr(&dir, "model")?;
+//! magnon.output_hr(&dir, "model")?;
 //! let restored = Magnon::<1>::read(&dir, "model")?;
 //! std::fs::remove_dir_all(&dir).ok();
 //! assert_eq!(restored.ham, magnon.ham);
@@ -67,16 +54,19 @@
 //! # }
 //! ```
 
-use super::{Magnon, MagnonReference, SPIN_COMPONENTS};
+use super::{Magnon, SPIN_COMPONENTS, SpiralOrder};
 use crate::atom_struct::Atom;
 use crate::error::{Result, TbError};
-use ndarray::{Array1, Array2, Array3};
+use crate::kpath::Kpath;
+use crate::solve_ham::Solve;
+use ndarray::{Array1, Array2, Array3, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Version of the Rustb magnon hr format written by [`Magnon::write_hr`].
+/// Version of the Rustb magnon hr format written by [`Magnon::output_hr`].
 ///
 /// Version 2 adds the optional atom table and site-to-atom mapping. Version 1
 /// files are still read; they simply carry no atom metadata.
@@ -85,13 +75,21 @@ pub const MAGNON_FORMAT_VERSION: u32 = 2;
 /// Oldest metadata version accepted by [`Magnon::read`].
 const MAGNON_MIN_FORMAT_VERSION: u32 = 1;
 
-/// Files produced by [`Magnon::write_hr`].
+/// Files produced by [`Magnon::output_hr`].
 #[derive(Clone, Debug)]
 pub struct MagnonFiles {
     /// Path of the `_magnon_hr.dat` matrix element list.
     pub hr: PathBuf,
     /// Path of the `_magnon_meta.toml` metadata file.
     pub meta: PathBuf,
+}
+
+fn default_rotation_axis() -> Vec<f64> {
+    vec![1.0, 0.0, 0.0]
+}
+
+fn default_quantization_axis() -> Vec<f64> {
+    vec![0.0, 0.0, 1.0]
 }
 
 /// Metadata half of an hr pair.
@@ -108,8 +106,12 @@ struct MagnonMeta {
     orb: Vec<Vec<f64>>,
     spin: Vec<f64>,
     axis: Vec<Vec<f64>>,
-    q: Vec<f64>,
+    #[serde(default)]
+    q: Option<Vec<f64>>,
+    #[serde(default = "default_rotation_axis")]
     rotation_axis: Vec<f64>,
+    /// Kept for compatibility with v1/v2 metadata files; ignored by the solver.
+    #[serde(default = "default_quantization_axis")]
     quantization_axis: Vec<f64>,
     /// Crystal atoms, present from format version 2 when the model has them.
     #[serde(default)]
@@ -120,14 +122,15 @@ struct MagnonMeta {
 }
 
 impl<const DIM: usize> Magnon<DIM> {
-    /// Write the hr pair for this model into `dir` with the given file prefix.
+    /// Write the hr pair for this model into `dir` with the given file prefix,
+    /// mirroring [`OutPut::output_hr`](crate::OutPut::output_hr).
     ///
     /// The prefix is checked first, then the model is validated; nothing is
     /// written when either fails. Both files are written, and existing files
     /// with the same names are replaced. `prefix` is a plain file stem: empty
     /// names, `.`/`..` and names containing path separators are rejected so
     /// that the pair cannot escape `dir`.
-    pub fn write_hr(&self, dir: &str, prefix: &str) -> Result<MagnonFiles> {
+    pub fn output_hr(&self, dir: &str, prefix: &str) -> Result<MagnonFiles> {
         check_prefix(prefix)?;
         self.validate()?;
         fs::create_dir_all(dir).map_err(|e| TbError::DirectoryCreation {
@@ -141,7 +144,7 @@ impl<const DIM: usize> Magnon<DIM> {
         Ok(MagnonFiles { hr, meta })
     }
 
-    /// Read an hr pair written by [`Magnon::write_hr`].
+    /// Read an hr pair written by [`Magnon::output_hr`].
     pub fn read(dir: &str, prefix: &str) -> Result<Self> {
         check_prefix(prefix)?;
         let meta_path = meta_path(dir, prefix);
@@ -230,12 +233,19 @@ impl<const DIM: usize> Magnon<DIM> {
             });
         }
         let spin = Array1::from(meta.spin.clone());
-        let reference = MagnonReference {
-            q: Array1::from(meta.q.clone()),
-            rotation_axis: Array1::from(meta.rotation_axis.clone()),
-            quantization_axis: Array1::from(meta.quantization_axis.clone()),
+        let mut magnon = Self::from_hr(dir, prefix, lat, orb, spin, axis)?;
+        let q_vec = match meta.q {
+            Some(q) => q,
+            None => vec![0.0; DIM],
         };
-        let magnon = Self::from_hr(dir, prefix, lat, orb, spin, axis, reference)?;
+        let spiral = SpiralOrder {
+            q: Array1::from(q_vec),
+            rotation_axis: Array1::from(meta.rotation_axis.clone()),
+        };
+        spiral.validate()?;
+        if spiral.q.iter().any(|&v| v != 0.0) {
+            magnon.spiral = Some(spiral);
+        }
         if meta.atoms.is_empty() && meta.atom_of_site.is_empty() {
             return Ok(magnon);
         }
@@ -259,10 +269,9 @@ impl<const DIM: usize> Magnon<DIM> {
     /// Read `<prefix>_magnon_hr.dat` with caller-supplied geometry.
     ///
     /// This is the metadata-free entry point: the lattice, site positions,
-    /// spin quantum numbers, reference axes and reference structure are not
-    /// stored in the matrix file, exactly as Wannier90 keeps its geometry
-    /// outside `_hr.dat`. A mismatched geometry cannot be detected here beyond
-    /// the matrix dimension `nsta = 3 * orb.nrows()`.
+    /// spin quantum numbers and reference axes are not stored in the matrix
+    /// file, exactly as Wannier90 keeps its geometry outside `_hr.dat`. Chain
+    /// [`Self::with_spiral`] when a single-Q spiral order is needed.
     pub fn from_hr(
         dir: &str,
         prefix: &str,
@@ -270,7 +279,6 @@ impl<const DIM: usize> Magnon<DIM> {
         orb: Array2<f64>,
         spin: Array1<f64>,
         axis: Array2<f64>,
-        reference: MagnonReference<DIM>,
     ) -> Result<Self> {
         check_prefix(prefix)?;
         let path = hr_path(dir, prefix);
@@ -279,7 +287,191 @@ impl<const DIM: usize> Magnon<DIM> {
             message: e.to_string(),
         })?;
         let (hamR, ham) = parse_hr_body::<DIM>(&text, &path, 3 * orb.nrows())?;
-        Self::new(lat, orb, spin, axis, ham, hamR, reference)
+        Self::new(lat, orb, spin, axis, ham, hamR)
+    }
+
+    /// Write the crystal structure to `POSCAR` inside `path`, mirroring
+    /// [`OutPut::output_POSCAR`](crate::OutPut::output_POSCAR).
+    ///
+    /// Requires atom metadata ([`Self::has_atoms`]); returns
+    /// [`TbError::MissingAtomicStructure`] otherwise.
+    #[allow(non_snake_case)]
+    pub fn output_POSCAR(&self, path: &str) -> Result<()> {
+        self.validate()?;
+        if !self.has_atoms() {
+            return Err(TbError::MissingAtomicStructure);
+        }
+        fs::create_dir_all(path).map_err(|e| TbError::DirectoryCreation {
+            path: path.to_string(),
+            message: e.to_string(),
+        })?;
+        let poscar_path = PathBuf::from(path).join("POSCAR");
+        let mut file = File::create(&poscar_path)?;
+        writeln!(file, "Generate by Rustb")?;
+        writeln!(file, "1.0")?;
+        let lat_block = match DIM {
+            3 => format!(
+                "    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",
+                self.lat[[0, 0]],
+                self.lat[[0, 1]],
+                self.lat[[0, 2]],
+                self.lat[[1, 0]],
+                self.lat[[1, 1]],
+                self.lat[[1, 2]],
+                self.lat[[2, 0]],
+                self.lat[[2, 1]],
+                self.lat[[2, 2]],
+            ),
+            2 => format!(
+                "    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",
+                self.lat[[0, 0]],
+                self.lat[[0, 1]],
+                0.0,
+                self.lat[[1, 0]],
+                self.lat[[1, 1]],
+                0.0,
+                0.0,
+                0.0,
+                10.0,
+            ),
+            1 => format!(
+                "    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",
+                self.lat[[0, 0]],
+                0.0,
+                0.0,
+                0.0,
+                10.0,
+                0.0,
+                0.0,
+                0.0,
+                10.0,
+            ),
+            _ => {
+                return Err(TbError::InvalidDimension {
+                    dim: DIM,
+                    supported: vec![1, 2, 3],
+                });
+            }
+        };
+        writeln!(file, "{lat_block}")?;
+        let mut atom_types = Vec::new();
+        let mut atom_nums = Vec::new();
+        let mut grouped_positions: Vec<Vec<Array1<f64>>> = Vec::new();
+        let positions = self.atom_position();
+        for (i, atom) in self.atoms.iter().enumerate() {
+            if let Some(idx) = atom_types.iter().position(|t| *t == atom.atom_type()) {
+                atom_nums[idx] += 1;
+                grouped_positions[idx].push(positions.row(i).to_owned());
+            } else {
+                atom_types.push(atom.atom_type());
+                atom_nums.push(1usize);
+                grouped_positions.push(vec![positions.row(i).to_owned()]);
+            }
+        }
+        let mut species_line = String::new();
+        for atom_type in &atom_types {
+            species_line.push_str(&format!("   {atom_type}"));
+        }
+        writeln!(file, "{species_line}")?;
+        let mut counts_line = String::new();
+        for count in &atom_nums {
+            counts_line.push_str(&format!("{count:>4}"));
+        }
+        writeln!(file, "{counts_line}")?;
+        writeln!(file, "Direct")?;
+        for group in &grouped_positions {
+            for pos in group {
+                let (x, y, z) = match DIM {
+                    3 => (pos[0], pos[1], pos[2]),
+                    2 => (pos[0], pos[1], 0.0),
+                    1 => (pos[0], 0.0, 0.0),
+                    _ => unreachable!(),
+                };
+                writeln!(file, "    {:>15.8}    {:>15.8}    {:>15.8}", x, y, z)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute and plot the magnon band structure along a high-symmetry path,
+    /// mirroring [`OutPut::show_band`](crate::OutPut::show_band).
+    ///
+    /// Writes `BAND.dat`, `KLABELS`, `print.py`, and `plot.pdf` into `name`.
+    #[allow(non_snake_case)]
+    pub fn show_band(
+        &self,
+        path: &Array2<f64>,
+        label: &[&str],
+        nk: usize,
+        name: &str,
+    ) -> Result<()> {
+        use gnuplot::AutoOption::*;
+        use gnuplot::AxesCommon;
+        use gnuplot::Tick::*;
+        use gnuplot::{Color, Figure, Font, LineStyle, Solid};
+
+        self.validate()?;
+        if path.len_of(Axis(0)) != label.len() {
+            return Err(TbError::PathLengthMismatch {
+                expected: path.len_of(Axis(0)),
+                actual: label.len(),
+            });
+        }
+        let (k_vec, k_dist, k_node) = self.k_path(path, nk)?;
+        let eval = self.solve_band_all_parallel(&k_vec)?;
+        fs::create_dir_all(name).map_err(|e| TbError::DirectoryCreation {
+            path: name.to_string(),
+            message: e.to_string(),
+        })?;
+        let out_dir = PathBuf::from(name);
+
+        let mut file = File::create(out_dir.join("BAND.dat"))?;
+        for i in 0..nk {
+            let mut line = format!("{:.6}", k_dist[[i]]);
+            for j in 0..self.nspin() {
+                if eval[[i, j]] >= 0.0 {
+                    line.push_str("     ");
+                } else {
+                    line.push_str("    ");
+                }
+                line.push_str(&format!("{:.6}", eval[[i, j]]));
+            }
+            writeln!(file, "{line}")?;
+        }
+
+        let mut file = File::create(out_dir.join("KLABELS"))?;
+        for i in 0..path.len_of(Axis(0)) {
+            writeln!(file, "{:.6}      {}", k_node[[i]], label[i])?;
+        }
+
+        let mut file = File::create(out_dir.join("print.py"))?;
+        writeln!(
+            file,
+            "import numpy as np\nimport matplotlib.pyplot as plt\ndata=np.loadtxt('BAND.dat')\nk_nodes=[]\nlabel=[]\nf=open('KLABELS')\nfor i in f.readlines():\n    k_nodes.append(float(i.split()[0]))\n    label.append(i.split()[1])\nfig,ax=plt.subplots()\nax.plot(data[:,0],data[:,1:],c='b')\nfor x in k_nodes:\n    ax.axvline(x,c='k')\nax.set_xticks(k_nodes)\nax.set_xticklabels(label)\nax.set_ylabel('Energy (eV)')\nax.set_xlim([0,k_nodes[-1]])\nfig.savefig('band.pdf')"
+        )?;
+
+        let mut fg = Figure::new();
+        let x: Vec<f64> = k_dist.to_vec();
+        let axes = fg.axes2d();
+        for i in 0..self.nspin() {
+            let y: Vec<f64> = eval.slice(s![.., i]).to_owned().to_vec();
+            axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
+        }
+        let axes = axes.set_x_range(Fix(0.0), Fix(k_node[[k_node.len() - 1]]));
+        let mut show_ticks = Vec::new();
+        for i in 0..k_node.len() {
+            show_ticks.push(Major(k_node[[i]], Fix(label[i])));
+        }
+        axes.set_x_ticks_custom(
+            show_ticks.into_iter(),
+            &[],
+            &[Font("Times New Roman", 24.0)],
+        );
+        let pdf_path = out_dir.join("plot.pdf");
+        fg.set_terminal("pdfcairo", &pdf_path.to_string_lossy());
+        fg.show()
+            .map_err(|e| TbError::Other(format!("gnuplot: {e}")))?;
+        Ok(())
     }
 
     fn write_hr_body(&self, path: &Path) -> Result<()> {
@@ -311,6 +503,10 @@ impl<const DIM: usize> Magnon<DIM> {
     }
 
     fn write_meta(&self, path: &Path) -> Result<()> {
+        let (q, rotation_axis) = match &self.spiral {
+            Some(spiral) => (spiral.q.to_vec(), spiral.rotation_axis.to_vec()),
+            None => (vec![0.0; DIM], default_rotation_axis()),
+        };
         let meta = MagnonMeta {
             format_version: MAGNON_FORMAT_VERSION,
             dim: DIM,
@@ -322,9 +518,9 @@ impl<const DIM: usize> Magnon<DIM> {
             orb: rows_of(&self.orb),
             spin: self.spin.to_vec(),
             axis: rows_of(&self.axis),
-            q: self.reference.q.to_vec(),
-            rotation_axis: self.reference.rotation_axis.to_vec(),
-            quantization_axis: self.reference.quantization_axis.to_vec(),
+            q: Some(q),
+            rotation_axis,
+            quantization_axis: default_quantization_axis(),
             atoms: self.atoms.clone(),
             atom_of_site: self.atom_of_site.clone(),
         };
@@ -628,16 +824,7 @@ mod tests {
             ham[[1, d, d]] = j;
             ham[[2, d, d]] = j;
         }
-        Magnon::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap()
+        Magnon::new(lat, orb, spin, axis, ham, ham_r).unwrap()
     }
 
     /// Nine matrix elements of the single translation `R = 0`.
@@ -684,7 +871,7 @@ mod tests {
                 vec![0],
             )
             .unwrap();
-        let files = magnon.write_hr(&dir, "chain").unwrap();
+        let files = magnon.output_hr(&dir, "chain").unwrap();
         assert!(files.hr.exists());
         assert!(files.meta.exists());
 
@@ -708,15 +895,7 @@ mod tests {
         // A non-site atom survives round the trip without becoming a site.
         assert_eq!(restored.atoms[1].atom_type(), AtomType::O);
         assert_eq!(restored.atoms[1].position().to_vec(), vec![0.25]);
-        assert_eq!(restored.reference.q, magnon.reference.q);
-        assert_eq!(
-            restored.reference.quantization_axis,
-            magnon.reference.quantization_axis
-        );
-        assert_eq!(
-            restored.reference.rotation_axis,
-            magnon.reference.rotation_axis
-        );
+        assert_eq!(restored.spiral, magnon.spiral);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -755,7 +934,7 @@ mod tests {
         let with_crystal = chain(0.01)
             .with_atoms(vec![Atom::new(array![0.0], AtomType::Fe)], vec![0])
             .unwrap();
-        with_crystal.write_hr(&dir, "downgraded").unwrap();
+        with_crystal.output_hr(&dir, "downgraded").unwrap();
         let path = meta_path(&dir, "downgraded");
         let text = std::fs::read_to_string(&path).unwrap();
         let downgraded = text.replace(
@@ -794,15 +973,15 @@ mod tests {
                 }
             }
         }
-        let mut reference = MagnonReference::<2>::collinear();
-        reference.q = array![0.25, 0.0];
-        reference.quantization_axis = array![0.0, 1.0, 0.0];
-        let magnon = Magnon::<2>::new(lat, orb, spin, axis, ham, ham_r, reference).unwrap();
-        magnon.write_hr(&dir, "square").unwrap();
+        let magnon = Magnon::<2>::new(lat, orb, spin, axis, ham, ham_r)
+            .unwrap()
+            .with_spiral(&array![0.25, 0.0], [1.0, 0.0, 0.0])
+            .unwrap();
+        magnon.output_hr(&dir, "square").unwrap();
         let restored = Magnon::<2>::read(&dir, "square").unwrap();
         assert_eq!(restored.hamR, magnon.hamR);
         assert_eq!(restored.ham, magnon.ham);
-        assert_eq!(restored.reference.q, magnon.reference.q);
+        assert_eq!(restored.spiral, magnon.spiral);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -810,7 +989,7 @@ mod tests {
     fn test_from_hr_with_explicit_metadata() {
         let dir = temp_dir("explicit-meta");
         let magnon = chain(-0.02);
-        magnon.write_hr(&dir, "afm").unwrap();
+        magnon.output_hr(&dir, "afm").unwrap();
 
         let restored = Magnon::<1>::from_hr(
             &dir,
@@ -819,7 +998,6 @@ mod tests {
             magnon.orb.clone(),
             magnon.spin.clone(),
             magnon.axis.clone(),
-            MagnonReference::collinear(),
         )
         .unwrap();
         assert_eq!(restored.ham, magnon.ham);
@@ -829,7 +1007,7 @@ mod tests {
     #[test]
     fn test_read_rejects_wrong_dimension() {
         let dir = temp_dir("wrong-dim");
-        chain(0.01).write_hr(&dir, "model").unwrap();
+        chain(0.01).output_hr(&dir, "model").unwrap();
         let error = Magnon::<2>::read(&dir, "model").unwrap_err();
         assert!(matches!(error, TbError::FileParse { .. }));
         std::fs::remove_dir_all(&dir).ok();
@@ -845,7 +1023,7 @@ mod tests {
     #[test]
     fn test_read_rejects_broken_toml() {
         let dir = temp_dir("broken-toml");
-        chain(0.01).write_hr(&dir, "model").unwrap();
+        chain(0.01).output_hr(&dir, "model").unwrap();
         std::fs::write(meta_path(&dir, "model"), "format_version = [").unwrap();
         let error = Magnon::<1>::read(&dir, "model").unwrap_err();
         assert!(matches!(error, TbError::FileParse { .. }));
@@ -856,7 +1034,7 @@ mod tests {
     fn test_meta_rejects_wrong_conventions() {
         for (old, new) in [("eV", "meV"), ("hbar", "muB"), ("unit-vector", "operator")] {
             let dir = temp_dir(&format!("convention-{old}"));
-            chain(0.01).write_hr(&dir, "model").unwrap();
+            chain(0.01).output_hr(&dir, "model").unwrap();
             let path = meta_path(&dir, "model");
             let text = std::fs::read_to_string(&path).unwrap();
             std::fs::write(&path, text.replace(old, new)).unwrap();
@@ -873,7 +1051,7 @@ mod tests {
     #[test]
     fn test_meta_rejects_wrong_format_version() {
         let dir = temp_dir("format-version");
-        chain(0.01).write_hr(&dir, "model").unwrap();
+        chain(0.01).output_hr(&dir, "model").unwrap();
         let path = meta_path(&dir, "model");
         let text = std::fs::read_to_string(&path).unwrap();
         let current = format!("format_version = {MAGNON_FORMAT_VERSION}");
@@ -890,7 +1068,7 @@ mod tests {
         let dir = temp_dir("prefix");
         for prefix in ["", ".", "..", "a/b", "a\\b", "../x"] {
             assert!(matches!(
-                magnon.write_hr(&dir, prefix),
+                magnon.output_hr(&dir, prefix),
                 Err(TbError::InvalidMagnonInvariant { .. })
             ));
         }
@@ -899,7 +1077,7 @@ mod tests {
     #[test]
     fn test_hr_rejects_wrong_matrix_dimension() {
         let dir = temp_dir("wrong-nsta");
-        chain(0.01).write_hr(&dir, "model").unwrap();
+        chain(0.01).output_hr(&dir, "model").unwrap();
         let error = Magnon::<1>::from_hr(
             &dir,
             "model",
@@ -907,7 +1085,6 @@ mod tests {
             array![[0.0], [0.5]],
             array![1.5, 1.5],
             array![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
-            MagnonReference::collinear(),
         )
         .unwrap_err();
         assert!(
@@ -1042,12 +1219,12 @@ mod tests {
             axis: array![[0.0, 0.0, 1.0]],
             ham: Array3::<f64>::zeros((1, 3, 3)),
             hamR: array![[0isize], [1]],
-            reference: MagnonReference::collinear(),
+            spiral: None,
             atoms: Vec::new(),
             atom_of_site: Vec::new(),
         };
         assert!(matches!(
-            magnon.write_hr(&dir, "model"),
+            magnon.output_hr(&dir, "model"),
             Err(TbError::InvalidMagnonInvariant { .. })
         ));
         assert!(!std::path::Path::new(&dir).exists());
@@ -1106,17 +1283,8 @@ mod tests {
                 }
             }
         }
-        let magnon = Magnon::<3>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap();
-        magnon.write_hr(&dir, "bulk").unwrap();
+        let magnon = Magnon::<3>::new(lat, orb, spin, axis, ham, ham_r).unwrap();
+        magnon.output_hr(&dir, "bulk").unwrap();
         let restored = Magnon::<3>::read(&dir, "bulk").unwrap();
         assert_eq!(restored.ham, magnon.ham);
         assert_eq!(restored.hamR, magnon.hamR);
@@ -1126,14 +1294,15 @@ mod tests {
     #[test]
     fn test_read_rejects_bad_reference_in_meta() {
         let dir = temp_dir("bad-reference");
-        chain(0.01).write_hr(&dir, "model").unwrap();
+        chain(0.01).output_hr(&dir, "model").unwrap();
         let path = meta_path(&dir, "model");
         let text = std::fs::read_to_string(&path).unwrap();
         for (old, new, needle) in [
             ("q = [0.0]", "q = []", "propagation_vector_shape"),
+            ("q = [0.0]", "q = [0.0, 0.0]", "propagation_vector_shape"),
             (
-                "quantization_axis = [0.0, 0.0, 1.0]",
-                "quantization_axis = [0.0, 0.0, 4.0]",
+                "rotation_axis = [1.0, 0.0, 0.0]",
+                "rotation_axis = [4.0, 0.0, 0.0]",
                 "reference_axis_norm",
             ),
         ] {
@@ -1141,6 +1310,62 @@ mod tests {
             let message = Magnon::<1>::read(&dir, "model").unwrap_err().to_string();
             assert!(message.contains(needle), "{message}");
         }
+        // Omitting q altogether is accepted with spiral = None, while bad rotation_axis is still rejected.
+        let without_q = text.replace("q = [0.0]\n", "");
+        std::fs::write(&path, &without_q).unwrap();
+        let restored = Magnon::<1>::read(&dir, "model").unwrap();
+        assert!(restored.spiral.is_none());
+        std::fs::write(
+            &path,
+            without_q.replace(
+                "rotation_axis = [1.0, 0.0, 0.0]",
+                "rotation_axis = [0.0, 0.0, 0.0]",
+            ),
+        )
+        .unwrap();
+        assert!(Magnon::<1>::read(&dir, "model").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_show_band_rejects_mismatched_labels_and_short_nk() {
+        let magnon = chain(0.01);
+        let path = array![[0.0], [0.5], [0.0]];
+        assert!(matches!(
+            magnon.show_band(&path, &["G", "X"], 11, "unused_dir"),
+            Err(TbError::PathLengthMismatch { .. })
+        ));
+        assert!(
+            magnon
+                .show_band(&path, &["G", "X", "G"], 2, "unused_dir")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_output_poscar_requires_atoms_and_writes_direct_coords() {
+        use crate::atom_struct::AtomType;
+        let dir = temp_dir("poscar");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bare = chain(0.01);
+        assert!(matches!(
+            bare.output_POSCAR(&dir),
+            Err(TbError::MissingAtomicStructure)
+        ));
+        let with_atoms = bare
+            .with_atoms(
+                vec![
+                    Atom::new(array![0.0], AtomType::Fe),
+                    Atom::new(array![0.5], AtomType::O),
+                ],
+                vec![0],
+            )
+            .unwrap();
+        with_atoms.output_POSCAR(&dir).unwrap();
+        let text = std::fs::read_to_string(PathBuf::from(&dir).join("POSCAR")).unwrap();
+        assert!(text.contains("Fe"));
+        assert!(text.contains("O"));
+        assert!(text.contains("Direct"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

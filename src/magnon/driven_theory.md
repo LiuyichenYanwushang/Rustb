@@ -41,27 +41,21 @@ $J\mapsto J+(F-1)\,\operatorname{tr}(J)I/3$；两个互易方向共用同一 $F$
 ```rust
 use ndarray::array;
 use num_complex::Complex;
-use Rustb::{FloquetDrive, LightMode, Magnon, MagnonReference};
-use Rustb::magnon::MagnonSolve;
+use Rustb::{FloquetDrive, LightMode, Magnon, Solve};
 
 # fn main() -> Rustb::Result<()> {
 // TB2J's negative J is antiferromagnetic; the magnetic cell has two sites.
 let j = -0.02;
-let mut exchange = ndarray::Array3::zeros((3, 6, 6));
-for a in 0..3 {
-    for (row, from, to) in [(0, a, 3 + a), (0, 3 + a, a), (1, 3 + a, a), (2, a, 3 + a)] {
-        exchange[[row, from, to]] = j;
-    }
-}
-let baseline = Magnon::<1>::new(
+let mut baseline = Magnon::<1>::empty(
     array![[2.0]], array![[0.0], [0.5]], array![0.5, 0.5],
     array![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
-    exchange, array![[0], [1], [-1]], MagnonReference::collinear(),
 )?;
+baseline.add_iso_exchange(j, 0, 1, &array![0])?;
+baseline.add_iso_exchange(j, 1, 0, &array![1])?;
 let drive = FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.0)])]);
 let dressed = baseline.floquet_superexchange(&drive, 4.2, 4)?;
 let q = array![0.5];
-assert!(dressed.magnon_band_onek(&q)?[0] > baseline.magnon_band_onek(&q)?[0]);
+assert!(dressed.solve_band_onek(&q)?[0] > baseline.solve_band_onek(&q)?[0]);
 # Ok(())
 # }
 ```

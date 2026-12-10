@@ -67,14 +67,23 @@
 //! <details open>
 //! <summary>Exchange and magnons</summary>
 //!
-//! - [`Magnon<DIM>`](Magnon), a separate spin model:
+//! - [`Magnon<DIM>`](Magnon), a separate spin model mirroring [`Model`]:
+//!   - **Build and edit:** [`Magnon::empty`], [`Magnon::new`],
+//!     [`set_exchange`](Magnon::set_exchange), [`add_exchange`](Magnon::add_exchange),
+//!     [`add_iso_exchange`](Magnon::add_iso_exchange), [`add_dmi`](Magnon::add_dmi),
+//!     [`set_onsite`](Magnon::set_onsite), [`del_exchange`](Magnon::del_exchange),
+//!     optional [`with_spiral`](Magnon::with_spiral) ([`SpiralOrder`]).
+//!   - **Structure transforms:** [`make_supercell`](Magnon::make_supercell),
+//!     [`cut_piece`](CutModel::cut_piece), [`cut_dot`](CutModel::cut_dot).
 //!   - **Extract and store exchange:** [`Magnon::from_model`],
-//!     [`from_hr`](Magnon::from_hr),
-//!     [`write_hr`](Magnon::write_hr).
+//!     [`from_hr`](Magnon::from_hr), [`read`](Magnon::read),
+//!     [`output_hr`](Magnon::output_hr), [`output_POSCAR`](Magnon::output_POSCAR),
+//!     [`show_band`](Magnon::show_band).
 //!   - **Spin waves:** [`gen_jq`](Magnon::gen_jq), [`gen_bdg`](Magnon::gen_bdg),
-//!     [`gen_bdg_modes`](Magnon::gen_bdg_modes), [`MagnonModes`],
-//!     [`magnon_band_onek`](magnon::MagnonSolve::magnon_band_onek), [`magnon_dos`](Magnon::magnon_dos).
+//!     [`Solve`] (`solve_band_onek`, `solve_onek`, `solve_all_parallel`, ...),
+//!     [`dos`](Magnon::dos).
 //!   - **Driven magnons:** [`floquet_superexchange`](Magnon::floquet_superexchange),
+//!     [`Floquet::floquet_model`] → [`MagnonSambe`],
 //!     [`MagnonSambe::new_aharonov_casher`].
 //!
 //! </details>
@@ -284,8 +293,7 @@ pub use crate::kplane::*;
 pub use crate::kpoints::*;
 pub use crate::magnetic_field::*;
 pub use crate::magnon::{
-    ExchangeParams, Magnon, MagnonContour, MagnonFloquet, MagnonModes, MagnonReference,
-    MagnonSambe, ToMagnon,
+    ExchangeParams, Magnon, MagnonContour, MagnonSambe, SpiralOrder, ToMagnon,
 };
 pub use crate::math::*;
 pub use crate::model::*;

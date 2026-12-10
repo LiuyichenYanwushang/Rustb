@@ -1,6 +1,6 @@
-use Rustb::TbError;
 use Rustb::floquet::{FloquetDrive, FloquetTruncation, LightMode, fold_quasienergy};
-use Rustb::magnon::{Magnon, MagnonReference, MagnonSambe, MagnonSolve};
+use Rustb::magnon::{Magnon, MagnonSambe};
+use Rustb::{Solve, TbError};
 use ndarray::{Array1, Array2, Array3, array};
 use num_complex::Complex;
 
@@ -65,7 +65,6 @@ fn instantaneous_model([ex, ey, _]: [f64; 3]) -> Rustb::Result<Magnon<3>> {
         array![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
         ham,
         ham_r,
-        MagnonReference::collinear(),
     )
 }
 
@@ -184,7 +183,7 @@ fn ac_dark_propagation_recovers_both_spin_sectors() -> Rustb::Result<()> {
     let mut actual = [sectors[0][0], sectors[1][0]];
     actual.sort_by(f64::total_cmp);
     let mut expected = dark
-        .magnon_band_onek(&q)?
+        .solve_band_onek(&q)?
         .mapv(|energy| fold_quasienergy(energy, W))
         .to_vec();
     expected.sort_by(f64::total_cmp);
@@ -206,7 +205,6 @@ fn ac_phase_inactive_ising_bond_does_not_call_the_harmonic_backend() -> Rustb::R
         array![[n, n, n]],
         ham,
         array![[0], [1], [-1]],
-        MagnonReference::collinear(),
     )?;
     let electric = drive([[0.0; 2], [40000.0, 0.0], [0.0; 2]]);
     let ac =
@@ -234,7 +232,6 @@ fn ac_spin_labels_and_folding_follow_the_moment_orientation() -> Rustb::Result<(
         array![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
         ham,
         array![[0, 0, 0]],
-        MagnonReference::collinear(),
     )?;
     let q = array![0.17, 0.09, 0.23];
     let ac = MagnonSambe::new_aharonov_casher(
@@ -261,7 +258,6 @@ fn ac_finite_large_photon_energy_keeps_dark_quasienergy_finite() -> Rustb::Resul
         array![[0.0, 0.0, 1.0]],
         ham,
         array![[0]],
-        MagnonReference::collinear(),
     )?;
     let ac = MagnonSambe::new_aharonov_casher(
         &magnon,
@@ -288,7 +284,6 @@ fn ac_averages_reciprocal_roundoff_without_hiding_onsite_anisotropy() -> Rustb::
         array![[0.0, 0.0, 1.0]],
         ham,
         array![[0], [1], [-1]],
-        MagnonReference::collinear(),
     )?;
     let q = array![0.25];
     let ac = MagnonSambe::new_aharonov_casher(
@@ -364,9 +359,9 @@ fn probe_mgfe6ge6_ac() -> Rustb::Result<()> {
     let q = array![0.13, 0.29, 0.09];
     println!(
         "static Gamma: {:?}",
-        dark.magnon_band_onek(&array![0.0, 0.0, 0.0])
+        dark.solve_band_onek(&array![0.0, 0.0, 0.0])
     );
-    println!("static q={q:?} in eV: {:?}", dark.magnon_band_onek(&q)?);
+    println!("static q={q:?} in eV: {:?}", dark.solve_band_onek(&q)?);
     let dark_ac = MagnonSambe::new_aharonov_casher(
         &dark,
         &FloquetDrive::new(PHOTON_EV),
@@ -442,7 +437,7 @@ fn scan_mgfe6ge6_ac_helicity() -> Rustb::Result<()> {
     let values = points
         .par_iter()
         .map(|(qz, i, phi, q)| -> Rustb::Result<_> {
-            dark.magnon_band_onek(q)?;
+            dark.solve_band_onek(q)?;
             let value = helicity_odd(&primary, q)?;
             // Include the extremes of the measured C6 residual (3 and 9).
             let refinement = if matches!(i, 0 | 3 | 9) {
