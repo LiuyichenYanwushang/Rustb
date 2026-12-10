@@ -1440,14 +1440,38 @@ let (omega_grid, dos) =
     magnon.magnon_dos(&array![16usize], 0.0, 0.2, 401, 0.002)?;
 ```
 
+`gen_bdg_modes(&q)` returns the matching `MagnonModes`: the same ascending
+frequencies plus the paraunitarily normalized eigenvectors of `gH`, shape
+`(n, 2n)`. Row `m` is `phi_m = (u_m, v_m)` in the Nambu order
+`(a_0..a_{n-1}, a_0^dagger..a_{n-1}^dagger)`, with `phi_m^dagger g phi_m = 1`
+for positive modes and `phi_m` the mode operator's coefficient vector
+(`b_m = phi_m^dagger g psi`). Zero-frequency modes are returned as unit null
+vectors of the BdG matrix because a gapless (Goldstone) mode cannot be
+paraunitarily normalized. `gen_bdg_modes_all` and `gen_bdg_modes_all_parallel`
+evaluate a q block.
+
+```rust
+let modes = magnon.gen_bdg_modes(&q)?;
+assert_eq!(modes.frequencies, magnon.magnon_band_onek(&q)?);
+let phi = modes.vectors.row(0); // (2n,), [u | v]
+```
+
 The `MagnonSolve` trait mirrors `Solve`: `magnon_band_onek`,
 `magnon_band_all` and `magnon_band_all_parallel`. `Magnon` also implements
 `Kpath`, so `magnon.k_path(&path, 101)` samples a band path with the same
 node-preserving rule as `Model`. The solver uses Colpa's method through a
 Hermitian eigenfactorization (not a Cholesky factor), so positive-semidefinite
-Goldstone references do not require a positive-definite matrix. Numerical zero
-modes may retain a small roundoff residual; this is not evidence of a physical
-gap. A reference whose BdG matrix is indefinite beyond tolerance returns
+Goldstone references do not require a positive-definite matrix. Directions of
+the BdG spectrum below the relative roundoff floor `8·2n·EPSILON·max|lambda|`
+are treated as numerically null before the Colpa factorization, and mode
+frequencies at that floor are reported as exact zero. A roundoff-level `H`
+eigenvalue therefore cannot split a Goldstone pair into `±sqrt(eps * gap)`
+noise. A physical gap is lost only when its underlying `H` eigenvalue is at the
+floor; the bound on the affected frequency is `sqrt(8·2n·EPSILON)` times the
+largest BdG eigenvalue (about `1e-7` for a small matrix, growing as `sqrt(2n)`).
+That is the double-precision limit of this factorization, not a physical
+statement. A reference whose BdG matrix is indefinite beyond
+tolerance returns
 `InvalidMagnonInvariant { invariant: "positive_semidefinite_bdg", .. }` instead
 of a complex frequency.
 

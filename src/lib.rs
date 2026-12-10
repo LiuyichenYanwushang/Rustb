@@ -72,6 +72,7 @@
 //!     [`from_hr`](Magnon::from_hr),
 //!     [`write_hr`](Magnon::write_hr).
 //!   - **Spin waves:** [`gen_jq`](Magnon::gen_jq), [`gen_bdg`](Magnon::gen_bdg),
+//!     [`gen_bdg_modes`](Magnon::gen_bdg_modes), [`MagnonModes`],
 //!     [`magnon_band_onek`](magnon::MagnonSolve::magnon_band_onek), [`magnon_dos`](Magnon::magnon_dos).
 //!   - **Driven magnons:** [`floquet_superexchange`](Magnon::floquet_superexchange),
 //!     [`MagnonSambe::new_aharonov_casher`].
@@ -283,7 +284,8 @@ pub use crate::kplane::*;
 pub use crate::kpoints::*;
 pub use crate::magnetic_field::*;
 pub use crate::magnon::{
-    ExchangeParams, Magnon, MagnonContour, MagnonFloquet, MagnonReference, MagnonSambe, ToMagnon,
+    ExchangeParams, Magnon, MagnonContour, MagnonFloquet, MagnonModes, MagnonReference,
+    MagnonSambe, ToMagnon,
 };
 pub use crate::math::*;
 pub use crate::model::*;
