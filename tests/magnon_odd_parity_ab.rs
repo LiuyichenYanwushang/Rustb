@@ -14,8 +14,8 @@
 //! `cargo test --release --features openblas-system --test magnon_odd_parity_ab -- --nocapture`
 
 use Rustb::Kpath;
+use Rustb::Solve;
 use Rustb::floquet::{FloquetDrive, LightMode};
-use Rustb::magnon::MagnonSolve;
 use Rustb::magnon::floquet::{DrivenExchange, DrivenHubbardParams};
 use ndarray::{arr2, array};
 use num_complex::Complex;
@@ -127,7 +127,7 @@ fn honeycomb_ab_recovers_second_order_but_not_odd_parity_splitting() -> Rustb::R
     let kp = [2.0 / 3.0, 1.0 / 3.0];
     let m = [0.5, 0.5];
     let (points, _, _) = right.k_path(&arr2(&[gamma, k, m, gamma]), 73)?;
-    let bands = right.magnon_band_all(&points)?;
+    let bands = right.solve_band_all(&points)?;
     let mut max_error: f64 = 0.0;
     for (q, energies) in points.rows().into_iter().zip(bands.rows()) {
         let expected = nn_band(j_reference, [q[0], q[1]]);
@@ -169,8 +169,8 @@ fn honeycomb_ab_recovers_second_order_but_not_odd_parity_splitting() -> Rustb::R
         "point    dark[meV]    AB2 band 1[meV]    AB2 band 2[meV]    full AB signed split[meV]"
     );
     for (label, q) in [("Gamma", gamma), ("K", k), ("M", m), ("K'", kp)] {
-        let bare = dark.magnon_band_onek(&array![q[0], q[1]])?;
-        let energy = right.magnon_band_onek(&array![q[0], q[1]])?;
+        let bare = dark.solve_band_onek(&array![q[0], q[1]])?;
+        let energy = right.solve_band_onek(&array![q[0], q[1]])?;
         assert!((energy[0] - energy[1]).abs() < TOL);
         println!(
             "{label:5}  {:12.6}  {:17.6}  {:17.6}  {:+.9}",

@@ -1356,40 +1356,46 @@ ordered-pair double counting, eV); `spin` holds the spin quantum numbers
 directions.
 
 ```rust
-use ndarray::{array, Array3};
-use Rustb::magnon::{Magnon, MagnonReference};
+use ndarray::array;
+use Rustb::{Magnon, Solve};
 
 let lat = array![[3.0]];
 let orb = array![[0.0]];
 let spin = array![1.5];
 let axis = array![[0.0, 0.0, 1.0]];
-let ham_r = array![[0isize], [1], [-1]];
-let mut ham = Array3::<f64>::zeros((3, 3, 3));
-for d in 0..3 {
-    ham[[1, d, d]] = 0.02; // J(R = +1)
-    ham[[2, d, d]] = 0.02; // J(R = -1)
-}
-let magnon =
-    Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r, MagnonReference::collinear())?;
+
+// Empty model + incremental bond/onsite edits, mirroring Model::tb_model
+let mut magnon = Magnon::<1>::empty(lat, orb, spin, axis)?;
+magnon.add_iso_exchange(0.02, 0, 0, &array![1])?;
+magnon.add_onsite_diag(0, [0.0, 0.0, 0.001])?;
 magnon.validate()?;
 assert_eq!((magnon.nspin(), magnon.nsta(), magnon.nR()), (1, 3, 3));
 
 // hr round trip: <prefix>_magnon_hr.dat + <prefix>_magnon_meta.toml
-magnon.write_hr("magnon_out", "chain")?;
+magnon.output_hr("magnon_out", "chain")?;
 let restored = Magnon::<1>::read("magnon_out", "chain")?;
 assert_eq!(restored.ham, magnon.ham);
 ```
 
+Incremental bond/anisotropy editors automatically maintain `hamR` and the
+reciprocal transpose invariant `J_ji(-R) = J_ij(R)^T`:
+`set_exchange`, `add_exchange`, `set_iso_exchange`, `add_iso_exchange`,
+`add_dmi`, `set_onsite`, `add_onsite`, `add_onsite_diag`, and `del_exchange`.
+`Magnon::new(lat, orb, spin, axis, ham, hamR)` remains available for assembling
+from pre-built arrays.
+
 The `_hr` file is a `nsta nR` header followed by `Rx Ry Rz a b J` lines
 (1-based indices, real `J`, eV, every entry exactly once). The metadata sidecar
-stores the lattice, site positions, spins, reference axes, the `q`/`n`/`uz`
-reference structure, and the `eV` / `hbar` / `unit-vector` conventions.
+stores the lattice, site positions, spins, reference axes, optional single-Q
+spiral `(q, rotation_axis)`, and the `eV` / `hbar` / `unit-vector` conventions.
 Format version 2 additionally stores the optional atom table and the
 site-to-atom mapping; version 1 files still read with no atom metadata.
 
-A magnon model can keep the crystal it belongs to:
+A magnon model can keep the crystal it belongs to, build supercells, cut
+slabs/dots, and plot bands just like `Model`:
 
 ```rust
+use Rustb::{CutModel, Kpath};
 use Rustb::atom_struct::{Atom, AtomType};
 
 let with_crystal = magnon
@@ -1397,69 +1403,65 @@ let with_crystal = magnon
     .with_atoms(vec![Atom::new(array![0.0], AtomType::Fe)], vec![0])?;
 assert_eq!(with_crystal.natom(), 1);
 assert!(with_crystal.has_atoms());
+
+let sc = with_crystal.make_supercell(&array![[3.0]])?;
+let slab = with_crystal.cut_piece(5, 0)?;
+with_crystal.output_POSCAR("magnon_out")?;
+with_crystal.show_band(&array![[0.0], [0.5], [0.0]], &["G", "X", "G"], 101, "magnon_band")?;
 ```
 
 `Magnon::from_model(&source, &params)` extraction and the TB2J reader fill
 `atoms` and `atom_of_site` automatically from their atom tables, so
-symmetry and atom-resolved analysis can relate a magnetic site back to its
-crystal site; those consumers are separate work, the spin-wave solver only uses
-positions, spins and reference axes. A TB2J label that is not a known element
+symmetry, supercells, `output_POSCAR`, and atom-resolved analysis can relate a
+magnetic site back to its crystal site. A TB2J label that is not a known element
 keeps the exchange model readable but leaves the atom metadata empty.
 `with_atoms` validates that the mapping is injective, in range, and that every
 site centre equals its atom position modulo a lattice vector.
 
-`Magnon::from_hr(dir, prefix, lat, orb, spin, axis, reference)` reads the matrix
-alone when the geometry is already known.
+`Magnon::from_hr(dir, prefix, lat, orb, spin, axis)` reads the matrix alone when
+the geometry is already known. For an incommensurate (or primitive-cell)
+single-Q spiral order, chain `.with_spiral(&q, rotation_axis)?` (`SpiralOrder`).
+Commensurate `make_supercell` automatically rotates each copy's moment axis and
+simplifies `spiral` to `None` once `U * q` is integer.
 
 `validate()` enforces the invariants the solver and writer rely on: shapes,
 finite data, positive spins, unit reference axes, unique translations with
 `R = 0` first, the presence of every `-R`, and
 `J_ij^ab(R) = J_ji^ba(-R)`. Direct field edits require re-validating.
 
-`axis[i]` fixes the physical longitudinal spin direction. In contrast,
-`MagnonReference::with_quantization_axis(&uz)` selects only the transverse
-local-frame gauge: any finite unit `uz` must give identical energies (including
-single-Q references and anisotropic exchange). Bogoliubov matrices may change
-by a diagonal Nambu phase transformation. Parallel/antiparallel and nearly
-parallel choices use an orthonormal, right-handed frame; `uz` does not rotate
-the material's anisotropy or moment direction.
-
 Spin-wave frequencies follow TB2J: the stored landscape `J` is converted to the
 operator exchange `J / (S_i S_j)` before linear spin-wave theory, so a
 ferromagnetic chain disperses as `omega(q) = (2 / S) [J(0) - J(q)]`.
+`Magnon<DIM>` implements the shared [`Solve`] trait directly:
 
 ```rust
-use Rustb::magnon::MagnonSolve;
+use Rustb::Solve;
 
 let q = array![0.25];
-let omega = magnon.magnon_band_onek(&q)?;   // (nspin,), ascending, eV
-let bands = magnon.magnon_band_all(&points)?; // (nq, nspin)
-let h = magnon.gen_bdg(&q)?;                // 2n x 2n Hermitian Bogoliubov matrix
-let jq = magnon.gen_jq(&q)?;                // 3n x 3n J(q), eV
+let omega = magnon.solve_band_onek(&q)?;       // (nspin,), ascending, eV
+let bands = magnon.solve_band_all_parallel(&points)?; // (nq, nspin)
+let (evals, evecs) = magnon.solve_onek(&q)?;   // (nspin,), (nspin, 2*nspin)
+let (all_w, all_v) = magnon.solve_all_parallel(&points)?; // (nq, nspin), (nq, nspin, 2*nspin)
+let h = magnon.gen_bdg(&q)?;                   // 2n x 2n Hermitian Bogoliubov matrix
+let jq = magnon.gen_jq(&q)?;                   // 3n x 3n J(q), eV
 let (omega_grid, dos) =
-    magnon.magnon_dos(&array![16usize], 0.0, 0.2, 401, 0.002)?;
+    magnon.dos(&array![16usize], 0.0, 0.2, 401, 0.002)?;
 ```
 
-`gen_bdg_modes(&q)` returns the matching `MagnonModes`: the same ascending
+`solve_onek(&q)` returns `(frequencies, vectors)`: the ascending positive
 frequencies plus the paraunitarily normalized eigenvectors of `gH`, shape
 `(n, 2n)`. Row `m` is `phi_m = (u_m, v_m)` in the Nambu order
 `(a_0..a_{n-1}, a_0^dagger..a_{n-1}^dagger)`, with `phi_m^dagger g phi_m = 1`
 for positive modes and `phi_m` the mode operator's coefficient vector
 (`b_m = phi_m^dagger g psi`). Zero-frequency modes are returned as unit null
 vectors of the BdG matrix because a gapless (Goldstone) mode cannot be
-paraunitarily normalized. `gen_bdg_modes_all` and `gen_bdg_modes_all_parallel`
-evaluate a q block.
+paraunitarily normalized. `solve_all` / `solve_all_parallel` evaluate a q block,
+and `solve_band_range_onek` / `solve_range_onek` filter to a half-open
+frequency window `(low, high]`.
 
-```rust
-let modes = magnon.gen_bdg_modes(&q)?;
-assert_eq!(modes.frequencies, magnon.magnon_band_onek(&q)?);
-let phi = modes.vectors.row(0); // (2n,), [u | v]
-```
-
-The `MagnonSolve` trait mirrors `Solve`: `magnon_band_onek`,
-`magnon_band_all` and `magnon_band_all_parallel`. `Magnon` also implements
-`Kpath`, so `magnon.k_path(&path, 101)` samples a band path with the same
-node-preserving rule as `Model`. The solver uses Colpa's method through a
+`Magnon` also implements `Kpath`, so `magnon.k_path(&path, 101)` samples a band
+path with the same node-preserving rule as `Model`. The solver uses Colpa's
+method through a
 Hermitian eigenfactorization (not a Cholesky factor), so positive-semidefinite
 Goldstone references do not require a positive-definite matrix. Directions of
 the BdG spectrum below the relative roundoff floor `8·2n·EPSILON·max|lambda|`
@@ -1635,7 +1637,7 @@ establish stability of the retained magnetic reference.
 
 ```rust
 use Rustb::floquet::{FloquetDrive, LightMode};
-use Rustb::magnon::{Magnon, MagnonSolve};
+use Rustb::{Magnon, Solve};
 use ndarray::array;
 use num_complex::Complex;
 
@@ -1647,8 +1649,8 @@ let dressed = dark.floquet_superexchange(&drive, 4.0, 8)?;
 // within your tolerance before using the result.
 let higher_cutoff = dark.floquet_superexchange(&drive, 4.0, 12)?;
 let q = array![0.25, 0.0];
-let bands = dressed.magnon_band_onek(&q)?;
-let bands_check = higher_cutoff.magnon_band_onek(&q)?;
+let bands = dressed.solve_band_onek(&q)?;
+let bands_check = higher_cutoff.solve_band_onek(&q)?;
 ```
 
 See the [theory](<src/magnon/driven_theory.md>) for the bond factor and its scope.
@@ -1749,7 +1751,7 @@ state, so `K` must be non-positive and `j1 > 0` (antiferromagnetic).
 ```rust
 let exchange = DrivenExchange::honeycomb(&params)?;
 let magnon = exchange.honeycomb_magnon(1.5, -0.01)?;
-let bands = magnon.magnon_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])?;
+let bands = magnon.solve_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])?;
 ```
 
 ### AA-stacked bilayer
@@ -1796,18 +1798,18 @@ Net ferromagnetic intralayer coupling is the usual A-type condition; the bare
 
 ### Floquet–Sambe driving of a magnon model
 
-The existing `MagnonFloquet` API applies a **phenomenological exchange-bond
+The `Floquet` trait on `Magnon` applies a **phenomenological exchange-bond
 drive**, not the Aharonov–Bohm superexchange dressing above. It is not a
 required second step: do not use both to model the same optical process. It
-reuses electronic Floquet parameter types, but the outputs differ:
-`MagnonFloquet::floquet_model` returns the propagator-based `MagnonSambe` solver;
+reuses electronic Floquet parameter types and the shared `Floquet` trait, but
+the outputs differ:
+`Floquet::floquet_model` returns the propagator-based `MagnonSambe` solver;
 `Magnon::floquet_effective_model` returns the time-averaged model (order 0 only).
 `fold_quasienergy` folds into `[-W/2, W/2)`, where `W = drive.omega0_ev`. The
 phenomenological drive dresses exchange bonds with `exp[-i a(t) · d]`.
 
 ```rust
-use Rustb::floquet::{FloquetDrive, FloquetTruncation, LightMode};
-use Rustb::magnon::{MagnonFloquet, MagnonSolve};
+use Rustb::floquet::{Floquet, FloquetDrive, FloquetTruncation, LightMode};
 
 let drive = FloquetDrive {
     omega0_ev: 0.05,
@@ -1815,7 +1817,7 @@ let drive = FloquetDrive {
 };
 let sambe = magnon.floquet_model(&drive, &FloquetTruncation { n_max: 2 })?;
 let quasi = sambe.quasienergies_at(&array![0.25])?;      // folded, n_band values
-let bands = sambe.quasienergy_bands(&kpoints)?;
+let bands = sambe.quasienergy_bands_parallel(&kpoints)?;
 let averaged = magnon.floquet_effective_model(&drive, None)?;  // order 0
 ```
 
@@ -1835,7 +1837,7 @@ With no drive the folded quasienergies reproduce the undriven bands exactly; as
 model. Higher van Vleck orders mix particle and hole components, so
 `floquet_effective_model` rejects them with `magnon_effective_order`. The drive
 must satisfy the same amplitude/length checks as the electronic path, and the
-current implementation requires a collinear reference (`reference.q = 0`)
+current implementation requires `spiral = None` (or `q = 0`)
 because the harmonics do not carry the single-Q rotation.
 
 ### Aharonov–Casher drive for collinear magnets

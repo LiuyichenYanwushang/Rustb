@@ -285,7 +285,7 @@
 //!
 //! ```rust
 //! use Rustb::floquet::{FloquetDrive, FloquetTruncation, LightMode};
-//! use Rustb::magnon::{Magnon, MagnonReference, MagnonSambe};
+//! use Rustb::magnon::{Magnon, MagnonSambe};
 //! use ndarray::{Array3, array};
 //! use num_complex::Complex64;
 //!
@@ -313,7 +313,6 @@
 //!         array![[0.0, 0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0, 0.0]],
 //!         array![1.0, 1.0], array![[0.0, 0.0, 1.0], [0.0, 0.0, sign]],
 //!         exchange, array![[0, 0, 0], [-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0]],
-//!         MagnonReference::collinear(),
 //!     )?;
 //!     let ac = MagnonSambe::new_aharonov_casher(
 //!         &magnon, &drive, [0.0, 0.0, 1.0], &FloquetTruncation::new(6),
@@ -833,7 +832,6 @@ impl DrivenExchange {
             ndarray::array![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
             ham,
             ham_r,
-            crate::magnon::MagnonReference::collinear(),
         )
     }
 }
@@ -1332,7 +1330,7 @@ mod tests {
 
     #[test]
     fn honeycomb_magnon_reproduces_the_paper_dispersion() {
-        use crate::magnon::MagnonSolve;
+        use crate::Solve;
         use ndarray::array;
         let params = DrivenHubbardParams {
             hopping_ev: 0.05,
@@ -1410,7 +1408,7 @@ mod tests {
                 assert!(d.abs() > 1e-6, "oracle must resolve labelled splitting");
                 assert!((h[[0, 0]].re - h[[1, 1]].re - 2.0 * d).abs() < 1e-12);
             }
-            let bands = magnon.magnon_band_onek(&array![k[0], k[1]]).unwrap();
+            let bands = magnon.solve_band_onek(&array![k[0], k[1]]).unwrap();
             let (up, down) = exchange.honeycomb_dispersion(spin, anisotropy, &k).unwrap();
             let expected = if up < down { [up, down] } else { [down, up] };
             for band in 0..2 {
@@ -1422,10 +1420,10 @@ mod tests {
         }
         // The valley splitting changes sign between K and K'.
         let at_k = magnon
-            .magnon_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])
+            .solve_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])
             .unwrap();
         let at_prime = magnon
-            .magnon_band_onek(&array![2.0 / 3.0, 1.0 / 3.0])
+            .solve_band_onek(&array![2.0 / 3.0, 1.0 / 3.0])
             .unwrap();
         // Odd parity swaps the spin branches between the valleys, so the
         // *sorted* spectrum is identical at K and K' while it is split. A
@@ -1747,11 +1745,13 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 use crate::floquet::{
-    FloquetDrive, FloquetEffectiveOptions, FloquetTruncation, bessel_peierls_coeffs,
+    Floquet, FloquetDrive, FloquetEffectiveOptions, FloquetTruncation, bessel_peierls_coeffs,
 };
+use crate::kpath::Kpath;
 use crate::magnon::Magnon as MagnonModel;
-use ndarray::{Array1, Array2, Array3, Axis};
+use ndarray::{Array1, Array2, Array3, ArrayBase, Axis, Data, Ix1, Ix2};
 use ndarray_linalg::Eig;
+use rayon::prelude::*;
 
 /// Floquet–Sambe model of a periodically driven magnon Hamiltonian.
 ///
@@ -1788,21 +1788,7 @@ pub struct MagnonSambe<const DIM: usize = 3> {
     ac_axis: Option<[f64; 3]>,
 }
 
-/// Periodic driving of a magnon model, mirroring the electronic
-/// [`crate::floquet::Floquet`] trait.
-pub trait MagnonFloquet {
-    /// Static Sambe-space model produced by [`MagnonFloquet::floquet_model`].
-    type FloquetModel;
-
-    /// Build the Floquet–Sambe model of a periodically driven magnon.
-    fn floquet_model(
-        &self,
-        drive: &FloquetDrive,
-        truncation: &FloquetTruncation,
-    ) -> Result<Self::FloquetModel>;
-}
-
-impl<const DIM: usize> MagnonFloquet for MagnonModel<DIM> {
+impl<const DIM: usize> Floquet for MagnonModel<DIM> {
     type FloquetModel = MagnonSambe<DIM>;
 
     fn floquet_model(
@@ -1811,6 +1797,16 @@ impl<const DIM: usize> MagnonFloquet for MagnonModel<DIM> {
         truncation: &FloquetTruncation,
     ) -> Result<Self::FloquetModel> {
         MagnonSambe::new(self, drive, truncation)
+    }
+}
+
+impl<const DIM: usize> Kpath for MagnonSambe<DIM> {
+    fn k_path(
+        &self,
+        path: &Array2<f64>,
+        nk: usize,
+    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
+        self.magnon.k_path(path, nk)
     }
 }
 
@@ -1853,12 +1849,16 @@ impl<const DIM: usize> MagnonSambe<DIM> {
     ) -> Result<Self> {
         magnon.validate()?;
         // The harmonics below rebuild the exchange without the single-Q
-        // reference rotation that `gen_bdg` applies.
-        if magnon.reference.q.iter().any(|value| value.abs() > 0.0) {
+        // spiral rotation that `gen_bdg` applies.
+        if magnon
+            .spiral
+            .as_ref()
+            .is_some_and(|s| s.q.iter().any(|value| value.abs() > 0.0))
+        {
             return Err(TbError::InvalidMagnonInvariant {
                 invariant: "collinear_reference",
                 message: "the Floquet drive currently needs a collinear reference \
-                          (reference.q = 0)"
+                          (spiral = None or q = 0)"
                     .into(),
             });
         }
@@ -2030,7 +2030,11 @@ impl<const DIM: usize> MagnonSambe<DIM> {
     /// holds by construction, and the BdG matrix is then built once per time
     /// step. Building a single Fourier harmonic instead would not be Hermitian,
     /// because only the pair $H^{(m)}$, $H^{(-m)}$ is adjoint-related.
-    pub fn bdg_at_time(&self, q: &Array1<f64>, time: f64) -> Result<Array2<Complex<f64>>> {
+    pub fn bdg_at_time<S: Data<Elem = f64>>(
+        &self,
+        q: &ArrayBase<S, Ix1>,
+        time: f64,
+    ) -> Result<Array2<Complex<f64>>> {
         let point = self.magnon.check_q(q)?;
         if !time.is_finite() {
             return Err(TbError::InvalidMagnonInvariant {
@@ -2082,7 +2086,10 @@ impl<const DIM: usize> MagnonSambe<DIM> {
     }
 
     /// One-period propagator $U(T)$ of $i\\,d\Psi/dt = gH(t)\Psi$.
-    pub fn propagator_at(&self, q: &Array1<f64>) -> Result<Array2<Complex<f64>>> {
+    pub fn propagator_at<S: Data<Elem = f64>>(
+        &self,
+        q: &ArrayBase<S, Ix1>,
+    ) -> Result<Array2<Complex<f64>>> {
         let size = 2 * self.magnon.nspin();
         let period = std::f64::consts::TAU / self.omega_ev;
         let step = period / self.n_time as f64;
@@ -2113,7 +2120,10 @@ impl<const DIM: usize> MagnonSambe<DIM> {
     /// The one-period propagator is diagonalized and only eigenvectors with
     /// positive metric norm are kept, so the result has exactly `n_band`
     /// entries and matches the undriven bands when the drive vanishes.
-    pub fn quasienergies_at(&self, q: &Array1<f64>) -> Result<Array1<f64>> {
+    pub fn quasienergies_at<S: Data<Elem = f64>>(
+        &self,
+        q: &ArrayBase<S, Ix1>,
+    ) -> Result<Array1<f64>> {
         let n = self.magnon.nspin();
         let size = 2 * n;
         let propagator = self.propagator_at(q)?;
@@ -2174,7 +2184,10 @@ impl<const DIM: usize> MagnonSambe<DIM> {
     ///
     /// The ordering within each sector does not track Floquet bands or unfold
     /// photon replicas. Match the corresponding branches before computing a splitting.
-    pub fn ac_spin_quasienergies_at(&self, q: &Array1<f64>) -> Result<[Array1<f64>; 2]> {
+    pub fn ac_spin_quasienergies_at<S: Data<Elem = f64>>(
+        &self,
+        q: &ArrayBase<S, Ix1>,
+    ) -> Result<[Array1<f64>; 2]> {
         let n_axis = self.ac_axis.ok_or_else(|| {
             ac_error(
                 "ac_spin_axis",
@@ -2243,7 +2256,10 @@ impl<const DIM: usize> MagnonSambe<DIM> {
     }
 
     /// Quasienergies of a list of $\mathbf q$ points, shape `(n_q, n_band)`.
-    pub fn quasienergy_bands(&self, qs: &Array2<f64>) -> Result<Array2<f64>> {
+    pub fn quasienergy_bands<S: Data<Elem = f64>>(
+        &self,
+        qs: &ArrayBase<S, Ix2>,
+    ) -> Result<Array2<f64>> {
         if qs.ncols() != DIM {
             return Err(TbError::DimensionMismatch {
                 context: "magnon q-points".into(),
@@ -2254,10 +2270,43 @@ impl<const DIM: usize> MagnonSambe<DIM> {
         let n = self.magnon.nspin();
         let mut out = Array2::<f64>::zeros((qs.nrows(), n));
         for (row, q) in qs.axis_iter(Axis(0)).enumerate() {
-            let values = self.quasienergies_at(&q.to_owned())?;
+            let values = self.quasienergies_at(&q)?;
             for (column, value) in values.iter().enumerate() {
                 out[[row, column]] = *value;
             }
+        }
+        Ok(out)
+    }
+
+    /// Same as [`Self::quasienergy_bands`], solved in parallel over
+    /// $\mathbf q$-points.
+    ///
+    /// Reference Netlib BLAS/LAPACK backends are not thread-safe for concurrent
+    /// complex GEMM/eigensolver calls, so builds using `netlib-static` or
+    /// `netlib-system` fall back to the serial loop automatically.
+    pub fn quasienergy_bands_parallel<S: Data<Elem = f64>>(
+        &self,
+        qs: &ArrayBase<S, Ix2>,
+    ) -> Result<Array2<f64>> {
+        if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
+            return self.quasienergy_bands(qs);
+        }
+        if qs.ncols() != DIM {
+            return Err(TbError::DimensionMismatch {
+                context: "magnon q-points".into(),
+                expected: DIM,
+                found: qs.ncols(),
+            });
+        }
+        let n = self.magnon.nspin();
+        let points: Vec<Array1<f64>> = qs.axis_iter(Axis(0)).map(|q| q.to_owned()).collect();
+        let rows: Vec<Result<Array1<f64>>> = points
+            .par_iter()
+            .map(|q| self.quasienergies_at(q))
+            .collect();
+        let mut out = Array2::<f64>::zeros((qs.nrows(), n));
+        for (row, values) in rows.into_iter().enumerate() {
+            out.row_mut(row).assign(&values?);
         }
         Ok(out)
     }
@@ -2541,27 +2590,26 @@ impl<const DIM: usize> MagnonModel<DIM> {
                 ),
             });
         }
-        MagnonModel::<DIM>::new(
+        let mut out = MagnonModel::<DIM>::new(
             self.lat.clone(),
             self.orb.clone(),
             self.spin.clone(),
             self.axis.clone(),
             ham,
             self.hamR.clone(),
-            self.reference.clone(),
         )?
-        // The effective model keeps the same sites and reference structure,
-        // so it must keep the crystal identity too.
-        .with_atoms(self.atoms.clone(), self.atom_of_site.clone())
+        // The effective model keeps the same sites and crystal identity.
+        .with_atoms(self.atoms.clone(), self.atom_of_site.clone())?;
+        out.spiral = self.spiral.clone();
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod sambe_tests {
     use super::*;
+    use crate::Solve;
     use crate::floquet::{FloquetDrive, FloquetTruncation, LightMode, fold_quasienergy};
-    use crate::magnon::MagnonReference;
-    use crate::magnon::MagnonSolve;
     use ndarray::{Array3, array};
 
     fn chain_magnon() -> MagnonModel<1> {
@@ -2579,7 +2627,6 @@ mod sambe_tests {
             array![[0.0, 0.0, 1.0]],
             ham,
             ham_r,
-            MagnonReference::collinear(),
         )
         .unwrap()
     }
@@ -2667,8 +2714,9 @@ mod sambe_tests {
     #[test]
     fn rejects_spiral_references_mismatched_drives_and_bad_q() {
         // A single-Q reference needs the rotation the harmonics do not apply.
-        let mut spiral = chain_magnon();
-        spiral.reference.q = array![0.25];
+        let spiral = chain_magnon()
+            .with_spiral(&array![0.25], [1.0, 0.0, 0.0])
+            .unwrap();
         let drive = FloquetDrive {
             omega0_ev: 1.0,
             modes: Vec::new(),
@@ -2717,7 +2765,6 @@ mod sambe_tests {
             array![[0.0, 0.0, 1.0]],
             ham,
             ham_r,
-            MagnonReference::collinear(),
         )
         .unwrap();
         let drive = FloquetDrive {
@@ -2777,7 +2824,6 @@ mod sambe_tests {
             array![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]],
             ham,
             ham_r,
-            MagnonReference::collinear(),
         )
         .unwrap()
     }
@@ -2793,8 +2839,15 @@ mod sambe_tests {
             .floquet_model(&drive, &FloquetTruncation { n_max: 1 })
             .unwrap();
         let points = array![[0.0], [0.13], [0.31], [0.5]];
-        let bands = magnon.magnon_band_all(&points).unwrap();
+        let bands = magnon.solve_band_all(&points).unwrap();
         let quasi = sambe.quasienergy_bands(&points).unwrap();
+        let quasi_par = sambe.quasienergy_bands_parallel(&points).unwrap();
+        assert_eq!(quasi.dim(), quasi_par.dim());
+        for (a, b) in quasi.iter().zip(quasi_par.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let (path_pts, _, _) = sambe.k_path(&array![[0.0], [0.5]], 5).unwrap();
+        assert_eq!(path_pts.dim(), (5, 1));
         assert_eq!(quasi.dim().1, 2);
         for row in 0..4 {
             for band in 0..2 {
@@ -2853,7 +2906,7 @@ mod sambe_tests {
             .unwrap();
         assert_eq!(sambe.n_sector(), 5);
         for q in [0.0f64, 0.125, 0.25, 0.5] {
-            let band = magnon.magnon_band_onek(&array![q]).unwrap()[0];
+            let band = magnon.solve_band_onek(&array![q]).unwrap()[0];
             let quasi = sambe.quasienergies_at(&array![q]).unwrap();
             assert_eq!(quasi.len(), 1);
             let expected = fold_quasienergy(band, drive.omega0_ev);
@@ -2888,7 +2941,7 @@ mod sambe_tests {
         let effective = magnon.floquet_effective_model(&drive, None).unwrap();
         for q in [0.125f64, 0.25, 0.375] {
             let quasi = sambe.quasienergies_at(&array![q]).unwrap()[0];
-            let band = effective.magnon_band_onek(&array![q]).unwrap()[0];
+            let band = effective.solve_band_onek(&array![q]).unwrap()[0];
             let expected = fold_quasienergy(band, drive.omega0_ev);
             assert!(
                 (quasi - expected).abs() < 5e-3,

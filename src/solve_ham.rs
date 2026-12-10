@@ -313,7 +313,23 @@ fn check_finite_hamiltonian<S: Data<Elem = Complex<f64>>>(ham: &ArrayBase<S, Ix2
 /// Solve the tight-binding Hamiltonian H(k).
 ///
 /// 本征值按能量升序排列；Rustb 返回的本征矢以“能带为行、基底分量为列”。
-/// 完整的数组轴、共轭、规范及基底变换约定见 [`Solve::solve_onek`] 和
+///
+/// 本 trait 同时为电子模型 [`Model`](crate::Model) 与磁振子模型
+/// [`Magnon`](crate::Magnon) 实现：
+///
+/// - **电子 `Model`**：使用 [`Gauge::Atom`] 求解厄米 $H(\mathbf k)$，返回长度
+///   `nsta` 的本征能量与 `(nsta, nsta)`（或 `(nk, nsta, nsta)`）酉归一化本征矢；
+///   `solve_*_range_onek` 的 `tolerance` 传给 LAPACK 区间特征值求解器。
+/// - **磁振子 `Magnon`**：求解博戈留波夫矩阵 [`Magnon::gen_bdg`](crate::Magnon::gen_bdg)
+///   的正频 paraunitary (Colpa) 本征系，返回长度 `nspin` 的非负频率（eV）与
+///   `(nspin, 2 * nspin)`（或 `(nq, nspin, 2 * nspin)`）的 Nambu 基底本征矢
+///   （正频模满足 $\phi\_m^\dagger g \phi\_m = 1$，零频 Goldstone 模为 $H$ 的单位欧氏核向量）；
+///   `solve_*_range_onek` 校验 `tolerance` 有限性后在完整 Colpa 谱上按 `(low, high]` 筛选。
+///
+/// 泛型代码应使用 [`Solve::nband`] 和 [`Solve::basis_dim`] 分配能带轴与基底轴，
+/// 不要直接假设二者都等于 `nsta`。
+///
+/// 电子模型的完整数组轴、共轭、规范及基底变换约定见 [`Solve::solve_onek`] 和
 /// [`Solve::solve_all`]。
 ///
 /// All methods return errors for invalid models, incorrectly sized or nonfinite
@@ -322,9 +338,26 @@ fn check_finite_hamiltonian<S: Data<Elem = Complex<f64>>>(ham: &ArrayBase<S, Ix2
 /// remains the caller's responsibility. Batched methods validate the model once
 /// per call and preserve input k-point order, including for empty batches.
 pub trait Solve {
+    /// Number of bands returned by the solve methods.
+    ///
+    /// This is the length of the energy arrays and the band axis of the batched
+    /// results. For an electronic [`Model`](crate::Model) it is `nsta`; for a
+    /// [`Magnon`](crate::Magnon) it is `nspin()` (the positive Colpa branch),
+    /// while each eigenvector has [`Self::basis_dim`] components.
+    fn nband(&self) -> usize;
+
+    /// Width of one eigenvector row returned by the solve methods.
+    ///
+    /// For an electronic [`Model`](crate::Model) the eigenvectors are square,
+    /// so this equals [`Self::nband`]. For a [`Magnon`](crate::Magnon) it is
+    /// `2 * nspin()`: the Nambu basis contains both particle and hole blocks.
+    fn basis_dim(&self) -> usize {
+        self.nband()
+    }
+
     /// Solve energy bands at a single k-point.
     ///
-    /// 返回长度为 `nsta` 的实数数组，按能量非递减排列：`E[0] <= E[1] <= ...`。
+    /// 返回长度为 [`Self::nband`] 的实数数组，按能量非递减排列：`E[0] <= E[1] <= ...`。
     /// 这是所有态的统一能量排序，不是轨道顺序、自旋分块顺序或按能量绝对值排序。
     /// Errors follow the shared [`Solve`] contract.
     fn solve_band_onek<S: Data<Elem = f64>>(&self, kvec: &ArrayBase<S, Ix1>)
@@ -332,9 +365,13 @@ pub trait Solve {
     /// Solve only energies in the half-open energy window `(low, high]`.
     ///
     /// `energy_window` bounds use the model's energy units (usually eV).
-    /// `tolerance` is LAPACK's absolute energy convergence tolerance in those
-    /// same units; nonpositive values select LAPACK's default tolerance.
-    /// Returns ascending energies, or an empty array if no band is selected.
+    /// For an electronic model `tolerance` is LAPACK's absolute energy
+    /// convergence tolerance in those same units; nonpositive values select
+    /// LAPACK's default tolerance. For a magnon model the full Colpa spectrum is
+    /// computed and filtered by `(low, high]`, so `tolerance` is only checked
+    /// for finiteness and does not change the result.
+    /// Returns ascending energies of length at most [`Self::nband`], or an empty
+    /// array if no band is selected.
     ///
     /// # Errors
     /// In addition to the shared [`Solve`] errors, rejects nonfinite or unordered
@@ -348,7 +385,7 @@ pub trait Solve {
     ) -> Result<Array1<f64>>;
     /// Solve energy bands at all given k-points.
     ///
-    /// 返回形状 `(nk, nsta)`，`bands[[ik, n]]` 对应输入第 `ik` 个 k 点的
+    /// 返回形状 `(nk, self.nband())`，`bands[[ik, n]]` 对应输入第 `ik` 个 k 点的
     /// 第 `n` 小能量。每个 k 点独立升序排序，不进行跨 k 点的能带追踪。
     /// Batches use the same construction and adaptive memory budget as
     /// [`Solve::solve_band_all_parallel`]. A serial call uses one worker's share
@@ -391,14 +428,21 @@ pub trait Solve {
     ///
     /// # 本征值排序与本征矢的轴
     ///
-    /// 返回 `(energies, evec)`，令 `N = self.nsta()`：
+    /// 返回 `(energies, evec)`，令 `N = self.nband()`、`M = self.basis_dim()`：
     ///
     /// | 返回值 | 形状/索引 | 含义 |
     /// |---|---|---|
     /// | `energies` | `(N,)`，`energies[n]` | 第 `n` 小的能量，单位与模型一致（通常 eV） |
-    /// | `evec` | `(N, N)`，`evec[[n, alpha]]` | 第 `n` 个本征态在第 `alpha` 个基底态上的 ket 系数 |
+    /// | `evec` | `(N, M)`，`evec[[n, alpha]]` | 第 `n` 个本征态在第 `alpha` 个基底态上的 ket 系数 |
     ///
     /// `energies[0] <= energies[1] <= ... <= energies[N-1]`，允许相等。
+    /// 对电子 [`Model`](crate::Model)，`M = N = nsta`，本征矢是普通正交归一基；
+    /// 对 [`Magnon`](crate::Magnon)，`N = nspin()`、`M = 2 * nspin()`，本征矢是
+    /// Nambu 空间的玻色型本征矢，满足 `gH phi = omega phi` 与
+    /// `phi^dagger g phi = 1`（零频 Goldstone 模为 `H` 的单位欧氏零模）。
+    /// 下面“行中存的是 ket 系数”和 `C* C^T = I` 的变换公式仅适用于
+    /// [`Model`](crate::Model)；Magnon 用不定度规 `g`，不能用这些公式。
+    ///
     /// 要求模型的完整 H 为 Hermitian；求解器只使用一个三角，不会验证另一侧是否一致。
     /// 同一索引 `n` 始终配对 `energies[n]` 与 `evec.row(n)`；**一个本征矢是一行，
     /// 不是一列**。不要单独重排能量而不同时重排本征矢的行。
@@ -481,12 +525,15 @@ pub trait Solve {
     /// Solve energies and eigenvectors in the half-open energy window `(low, high]`.
     ///
     /// Returns ascending energies and row ket coefficients with shape
-    /// `(number_of_selected_bands, nsta)`, in the same gauge as [`Self::solve_onek`].
+    /// `(number_of_selected_bands, self.basis_dim())`, in the same convention as
+    /// [`Self::solve_onek`].
     /// `energy_window` and `tolerance` use the model's energy units (usually eV).
-    /// `tolerance` is LAPACK's absolute convergence tolerance; nonpositive values
-    /// select its default. No selected bands gives empty energies and a
-    /// `(0, nsta)` eigenvector matrix. See [`Self::solve_band_range_onek`] for
-    /// the energy-only counterpart.
+    /// For an electronic model `tolerance` is LAPACK's absolute convergence
+    /// tolerance; nonpositive values select its default. For a magnon model the
+    /// full Colpa spectrum is computed and filtered by `(low, high]`, so
+    /// `tolerance` is only checked for finiteness. No selected bands gives empty
+    /// energies and a `(0, self.basis_dim())` eigenvector matrix. See
+    /// [`Self::solve_band_range_onek`] for the energy-only counterpart.
     ///
     /// # Errors
     /// In addition to the shared [`Solve`] errors, rejects nonfinite or unordered
@@ -502,12 +549,17 @@ pub trait Solve {
     /// # 数组排列与逐点排序
     ///
     /// 输入 `kvec` 的形状为 `(nk, DIM)`，每一行是一个分数倒空间坐标。
-    /// 返回 `(energies, evec)`，令 `N = self.nsta()`：
+    /// 返回 `(energies, evec)`，令 `N = self.nband()`、`M = self.basis_dim()`：
     ///
     /// - `energies.shape() == [nk, N]`，索引为 `energies[[ik, n]]`；
-    /// - `evec.shape() == [nk, N, N]`，索引为 `evec[[ik, n, alpha]]`；
-    /// - 轴 0 是**输入 k 点索引**，轴 1 是**能带索引**，轴 2 是**模型基底索引**。
+    /// - `evec.shape() == [nk, N, M]`，索引为 `evec[[ik, n, alpha]]`；
+    /// - 轴 0 是**输入 k 点索引**，轴 1 是**能带索引**，轴 2 是**基底索引**
+    ///   （电子模型 `M = nsta`；磁振子模型 `M = 2 * nspin()`）。
     ///   `evec.slice(s![ik, n, ..])` 才是一个完整本征矢。
+    ///
+    /// 对 [`Magnon`](crate::Magnon)，轴 2 是 Nambu 基底，本征矢满足
+    /// `gH phi = omega phi` 与 `phi^dagger g phi = 1`；下面 `H C^T = C^T D`、
+    /// `C* C^T = I` 等公式仅适用于电子 [`Model`](crate::Model)。
     ///
     /// k 点顺序与输入完全一致，不按坐标或能量重排 k 点；内部如何分批不改变这一点。
     /// 在每个 `ik` 内，`energies[[ik, 0]] <= ... <= energies[[ik, N-1]]`，
@@ -517,8 +569,10 @@ pub trait Solve {
     ///
     /// # 本征矢约定与单点接口一致
     ///
-    /// 使用 [`Gauge::Atom`]；每个 `evec.index_axis(Axis(0), ik)` 都遵循
-    /// [`Solve::solve_onek`] 的“行存 ket 系数”约定。令该二维切片为 C，则：
+    /// 电子模型使用 [`Gauge::Atom`]；每个 `evec.index_axis(Axis(0), ik)` 都遵循
+    /// [`Solve::solve_onek`] 的“行存 ket 系数”约定。对 [`Magnon`](crate::Magnon)，
+    /// 该切片是 Nambu 本征矢矩阵，行仍是 ket，但下面的 `H C^T = C^T D` 不成立；
+    /// 详见 [`Solve::solve_onek`]。电子模型令该二维切片为 C，则：
     ///
     /// ```text
     /// H(k_ik) C^T = C^T diag(energies[ik, :])
@@ -569,14 +623,17 @@ pub trait Solve {
     /// Parallel counterpart of [`Solve::solve_all`], with the same return convention.
     ///
     /// `energies[[ik, n]]` 配对 `evec[[ik, n, alpha]]`，能量在每个 k 点内升序，
-    /// k 点保留输入顺序，本征矢使用 Atom 规范且按行存放 ket 系数。
+    /// k 点保留输入顺序。电子模型的本征矢使用 Atom 规范且按行存放 ket 系数；
+    /// [`Magnon`](crate::Magnon) 的行是 Nambu 本征矢，详见 [`Solve::solve_onek`]。
+
     /// 并行完成顺序不改变输出轴顺序；不进行能带追踪或相位对齐。
     /// 数组形状、变换公式及简并态比较方法详见 [`Solve::solve_all`]、[`Solve::solve_onek`]。
     ///
     /// Batching follows [`Solve::solve_band_all_parallel`], including its adaptive
     /// `RUSTB_FOURIER_MEMORY_MIB` budget; the returned eigenvectors are an
-    /// additional `nk * nsta²` allocation outside that budget and usually dominate
-    /// the peak for a large basis. The serial [`Solve::solve_all`] shares the same
+    /// additional `nk * nband * basis_dim` allocation outside that budget and
+    /// usually dominate the peak for a large basis. The serial
+    /// [`Solve::solve_all`] shares the same
     /// policy and uses one worker's fixed share from the current Rayon pool.
     fn solve_all_parallel<S: Data<Elem = f64>>(
         &self,
@@ -585,6 +642,10 @@ pub trait Solve {
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Solve for Model<SPIN, DIM, R> {
+    fn nband(&self) -> usize {
+        self.nsta()
+    }
+
     #[allow(non_snake_case)]
     #[inline(always)]
     fn solve_band_onek<S: Data<Elem = f64>>(

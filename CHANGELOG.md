@@ -85,15 +85,51 @@
   matrix are unchanged. Explicit edits (`set_*`, `add_hop`, `remove_*`,
   `reorder_atom`) still mutate in place.
 
+### Breaking Changes (Magnon API Unification)
+
+- Align `Magnon<DIM>` with the electronic `Model` API:
+  - Replace `MagnonReference` (and the pure-gauge `quantization_axis`) with an
+    optional `pub spiral: Option<SpiralOrder<DIM>>` field (default `None`),
+    configured via `Magnon::with_spiral(&q, rotation_axis)` / `without_spiral()`.
+    `Magnon::new(lat, orb, spin, axis, ham, hamR)` and `Magnon::from_hr(...)`
+    no longer take a `reference` argument.
+  - Implement the shared `Solve` trait directly on `Magnon<DIM>` (returning
+    `(nspin,)` / `(nspin, 2*nspin)` Nambu eigenvectors for `solve_onek`, and
+    `(nq, nspin)` / `(nq, nspin, 2*nspin)` for `solve_all*`), removing
+    `MagnonSolve`, `MagnonModes`, and `gen_bdg_modes*`. `Solve` gains required
+    `nband()` and defaulted `basis_dim()`; `Magnon` returns `nspin` and
+    `2*nspin`, while `Model` keeps `nsta` for both. Generic code should size
+    band and basis axes from these methods instead of assuming `nsta`.
+  - A zero propagation vector passed to `Magnon::with_spiral` now clears
+    `spiral` (`None`), matching `Magnon::read`; range-method `tolerance` and the
+    fixed-z local-frame gauge are documented per model.
+  - Implement the shared `Floquet` trait directly on `Magnon<DIM>`
+    (`type FloquetModel = MagnonSambe<DIM>`), removing `MagnonFloquet`.
+  - Rename `Magnon::magnon_dos` to `Magnon::dos` and `Magnon::write_hr` to
+    `Magnon::output_hr`.
+- Add electronic-style builders, editors, plotting, and structural transforms
+  for `Magnon<DIM>`:
+  - `Magnon::empty(lat, orb, spin, axis)` plus incremental exchange/anisotropy
+    editors (`set_exchange`, `add_exchange`, `set_iso_exchange`,
+    `add_iso_exchange`, `add_dmi`, `set_onsite`, `add_onsite`,
+    `add_onsite_diag`, `del_exchange`).
+  - `Magnon::make_supercell(&U)`, `CutModel for Magnon<DIM>` (`cut_piece`,
+    `cut_dot`), `Magnon::show_band`, `Magnon::output_POSCAR`,
+    `Magnon::atom_position`, `Kpath for MagnonSambe`, and
+    `MagnonSambe::quasienergy_bands_parallel`.
+- Fix positive-frequency Colpa eigenvector reconstruction on positive
+  semidefinite BdG matrices (`phi = g K w / sqrt(omega)`), preserving required
+  null-space components when Goldstone zero modes coexist with finite modes.
+
 ### New APIs
 
-- Add magnon eigenstates: `Magnon::gen_bdg_modes`, `gen_bdg_modes_all` and
-  `gen_bdg_modes_all_parallel` return `MagnonModes` with the ascending positive
-  frequencies and the paraunitarily normalized eigenvectors of `gH` in the
-  Nambu basis `(a, a^dagger)`, shape `(n, 2n)`. Phase is fixed by the
-  largest-modulus component. Zero-frequency modes are returned as unit null
-  vectors of the BdG matrix, since a gapless mode cannot be paraunitarily
-  normalized.
+- Magnon eigenstates are now exposed through the shared `Solve` trait on
+  `Magnon<DIM>` (`solve_onek`, `solve_range_onek`, `solve_all`,
+  `solve_all_parallel`), returning the ascending positive frequencies and
+  paraunitarily normalized eigenvectors of `gH` in the Nambu basis
+  `(a, a^dagger)`, shape `(n, 2n)`. Phase is fixed by the largest-modulus
+  component. Zero-frequency modes are returned as unit null vectors of the BdG
+  matrix, since a gapless mode cannot be paraunitarily normalized.
 - Add `CenterResolvedBasis`, a `BasisSymmetryRepresentation` that maps
   displaced Wannier centres through parent-atom images and can optionally
   refine atom-local frames from the onsite Hamiltonian. Add

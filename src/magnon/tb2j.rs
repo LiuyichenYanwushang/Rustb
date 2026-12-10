@@ -7,7 +7,7 @@
 //! Supports collinear scalar moments and isotropic exchange. Noncollinear
 //! inputs are rejected rather than silently dropping tensor terms.
 
-use super::{Magnon, MagnonReference};
+use super::Magnon;
 use crate::atom_struct::{Atom, AtomType};
 use crate::error::{Result, TbError};
 use ndarray::{Array1, Array2, Array3};
@@ -31,11 +31,9 @@ impl Magnon<3> {
     /// cell, `spin[i] = |w_magmom| / 2`, and the axes are `+z` for a positive
     /// moment and `-z` for a negative one. Every `J_iso` is converted from meV
     /// to eV and stored as a diagonal `3 x 3` block; the translation list is the
-    /// unique set of integer `R` vectors with `R = 0` first. The reference
-    /// structure is the collinear one ([`MagnonReference::collinear`]). The
-    /// exchange file does not store TB2J's magnon propagation vector, so this
-    /// reader assumes `Q = 0`; replace [`Magnon::reference`] after reading when
-    /// the magnon run used a finite `Q`.
+    /// unique set of integer `R` vectors with `R = 0` first. The model starts
+    /// with `spiral = None`; chain [`Magnon::with_spiral`] after reading when
+    /// the magnon run used a finite single-Q propagation vector.
     ///
     /// The `Atoms:` table is kept as [`Magnon::atoms`] (species from the leading
     /// symbol of names such as `Fe1`, fractional positions, and the collinear
@@ -737,15 +735,7 @@ fn build_model(
     // unreadable; the matrix data is the contract and atom metadata stays
     // optional, so an unknown species drops the metadata instead of failing.
     let site_atoms = parse_tb2j_atoms(atoms, &inverse);
-    let magnon = Magnon::new(
-        lat,
-        orb,
-        spin,
-        axis,
-        ham,
-        ham_r,
-        MagnonReference::collinear(),
-    )?;
+    let magnon = Magnon::new(lat, orb, spin, axis, ham, ham_r)?;
     if site_atoms.is_empty() {
         // Unknown species: keep the matrix data and drop the optional
         // metadata rather than failing a previously readable file.
@@ -811,7 +801,7 @@ fn invert3(matrix: &Array2<f64>) -> Option<Array2<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::magnon::MagnonSolve;
+    use crate::Solve;
     use ndarray::array;
     use std::path::PathBuf;
 
@@ -995,7 +985,7 @@ mod tests {
         assert_eq!(model.atoms[0].position().to_vec(), vec![0.25, 0.25, 0.0]);
         assert_eq!(model.hamR.row(0).to_vec(), vec![0, 0, 0]);
         for q in [0.125, 0.25, 0.37] {
-            let actual = model.magnon_band_onek(&array![q, 0.0, 0.0]).unwrap();
+            let actual = model.solve_band_onek(&array![q, 0.0, 0.0]).unwrap();
             let expected = 4.0 * 0.01 / 2.0 * (1.0 - (std::f64::consts::TAU * q).cos());
             assert!((actual[0] - expected).abs() < 1e-12);
         }
@@ -1074,7 +1064,7 @@ mod tests {
             assert!((magnon.ham[[0, 3 + component, component]] + 0.01).abs() < 1e-12);
         }
         let bands = magnon
-            .magnon_band_onek(&array![0.0, 0.0, 0.0])
+            .solve_band_onek(&array![0.0, 0.0, 0.0])
             .expect("dimer should be a stable antiferromagnetic reference");
         println!("dimer bands (eV) = {bands:?}");
         assert_eq!(bands.len(), 2);

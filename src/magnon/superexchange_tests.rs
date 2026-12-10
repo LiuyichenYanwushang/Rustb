@@ -1,6 +1,7 @@
+use crate::Solve;
 use crate::TbError;
 use crate::floquet::{FloquetDrive, LightMode};
-use crate::magnon::{Magnon, MagnonReference, MagnonSolve};
+use crate::magnon::Magnon;
 use ndarray::{Array3, array};
 use num_complex::Complex;
 use std::f64::consts::TAU;
@@ -63,7 +64,6 @@ fn superexchange_projects_each_bond_and_is_even_under_time_reversal() {
         array![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
         ham,
         array![[0, 0], [0, 1], [0, -1]],
-        MagnonReference::collinear(),
     )
     .unwrap();
     let (u, omega, cut) = (4.0, 3.0, 3);
@@ -132,7 +132,6 @@ fn superexchange_chain_spectrum_and_active_resonance() {
         array![[0.0, 0.0, 1.0]],
         ham,
         array![[0], [1], [-1]],
-        MagnonReference::collinear(),
     )
     .unwrap();
     let (omega, amp) = (3.0, 0.7);
@@ -143,7 +142,7 @@ fn superexchange_chain_spectrum_and_active_resonance() {
         let factor = oracle_factor(u, omega, cut, |theta| amp * theta.cos());
         for q in [0.0, 0.125, 0.37, 0.5] {
             let want = 4.0 * j * factor * (1.0 - (TAU * q).cos()) / spin;
-            let got = dressed.magnon_band_onek(&array![q]).unwrap()[0];
+            let got = dressed.solve_band_onek(&array![q]).unwrap()[0];
             assert!((got - want).abs() < 2e-12, "q={q}: {got} != {want}");
         }
     }

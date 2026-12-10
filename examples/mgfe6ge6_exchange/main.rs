@@ -17,10 +17,10 @@
 //! replace the `mgfe6ge6_static` magnon HR/metadata pair and check the unmodified
 //! isotropic reference at selected fractional q-points.
 
-use Rustb::magnon::{ExchangeParams, Magnon, MagnonSolve};
+use Rustb::magnon::{ExchangeParams, Magnon};
 use Rustb::ndarray_lapack::eigh_x;
 use Rustb::wannier90::Wannier90;
-use Rustb::{AtomType, CollinearModel, Model, TbError};
+use Rustb::{AtomType, CollinearModel, Model, Solve, TbError};
 use ndarray::{Array1, Array2};
 use ndarray_linalg::UPLO;
 
@@ -123,7 +123,7 @@ fn main() -> Rustb::Result<()> {
     );
 
     if let Some(output_dir) = rest.get(5) {
-        let files = magnon.write_hr(output_dir, "mgfe6ge6_static")?;
+        let files = magnon.output_hr(output_dir, "mgfe6ge6_static")?;
         println!("saved {} and {}", files.hr.display(), files.meta.display());
 
         println!("static isotropic check (fractional q; Γ–A and two general points):");
@@ -136,7 +136,7 @@ fn main() -> Rustb::Result<()> {
             [0.17, 0.24, 0.31],
             [0.13, 0.29, 0.09],
         ] {
-            match magnon.magnon_band_onek(&Array1::from_vec(q.to_vec())) {
+            match magnon.solve_band_onek(&Array1::from_vec(q.to_vec())) {
                 Ok(energies) => println!("  q={q:?}: {:.6?} meV", energies.mapv(|ev| 1000.0 * ev)),
                 Err(TbError::InvalidMagnonInvariant {
                     invariant: "positive_semidefinite_bdg",

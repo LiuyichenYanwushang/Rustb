@@ -93,8 +93,8 @@
 //! # Examples
 //!
 //! ```rust
-//! use ndarray::{array, Array3};
-//! use Rustb::magnon::{Magnon, MagnonReference};
+//! use ndarray::array;
+//! use Rustb::magnon::Magnon;
 //!
 //! # fn main() -> Rustb::Result<()> {
 //! // One magnetic site, nearest-neighbour exchange along a 1D chain.
@@ -102,49 +102,36 @@
 //! let orb = array![[0.0]];
 //! let spin = array![1.5];
 //! let axis = array![[0.0, 0.0, 1.0]];
-//! let ham_r = array![[0isize], [1], [-1]];
 //!
-//! let mut ham = Array3::<f64>::zeros((3, 3, 3));
+//! let mut magnon = Magnon::<1>::empty(lat, orb, spin, axis)?;
 //! let j0 = 0.01; // eV, ferromagnetic (J > 0)
-//! for d in 0..3 {
-//!     ham[[1, d, d]] = j0;
-//!     ham[[2, d, d]] = j0;
-//! }
-//!
-//! let magnon = Magnon::<1>::new(
-//!     lat,
-//!     orb,
-//!     spin,
-//!     axis,
-//!     ham,
-//!     ham_r,
-//!     MagnonReference::collinear(),
-//! )?;
+//! magnon.add_iso_exchange(j0, 0, 0, &array![1])?;
 //! magnon.validate()?;
 //! assert_eq!((magnon.nspin(), magnon.nsta(), magnon.nR()), (1, 3, 3));
 //!
 //! // The 3x3 block of a site pair is recovered from the packed matrix.
-//! let j = magnon.jtensor(0, 0, 1).unwrap();
+//! let j = magnon.jtensor(0, 0, 1)?;
 //! assert!((j[0][0] - j0).abs() < 1e-12);
 //! # Ok(())
 //! # }
 //! ```
 
 pub mod driven;
+pub mod edit;
 pub mod exchange;
 pub mod floquet;
 pub mod io;
 pub mod physics;
+pub mod supercell;
 mod tb2j;
 
 pub use self::exchange::{ExchangeParams, MagnonContour, ToMagnon};
-pub use self::floquet::{MagnonFloquet, MagnonSambe};
-pub use self::physics::MagnonModes;
+pub use self::floquet::MagnonSambe;
 
 use crate::atom_struct::Atom;
 use crate::error::{Result, TbError};
 use crate::kpath::Kpath;
-use ndarray::{Array1, Array2, Array3, ArrayBase, Data, Ix1, Ix2};
+use ndarray::{Array1, Array2, Array3, ArrayBase, Data, Ix1};
 use ndarray_linalg::Inverse;
 use std::collections::HashMap;
 
@@ -155,81 +142,44 @@ pub const SPIN_COMPONENTS: usize = 3;
 /// its atom, modulo a lattice vector.
 const MAGNETIC_SITE_POSITION_TOLERANCE: f64 = 1e-6;
 
-/// Reference magnetic structure of a [`Magnon`] model.
+/// Single-Q spiral magnetic order of a [`Magnon`] model.
 ///
-/// TB2J keeps three pieces of information beyond the exchange tensors: the
-/// single-Q propagation vector $\mathbf q$, the global axis $\mathbf n$ the
-/// reference structure rotates about, and the global quantization axis
-/// $\mathbf u\_z$ used to build local frames. $\mathbf q=\mathbf 0$ (the
-/// default) describes a structure that is already fully contained in the unit
-/// cell.
-#[derive(Clone, Debug)]
-pub struct MagnonReference<const DIM: usize = 3> {
+/// Local frames use a fixed global reference axis $\hat{\mathbf z}$ with a
+/// deterministic fallback when a moment is parallel to it. The former
+/// configurable quantization axis was a pure gauge; it is no longer stored on
+/// the model, and v1/v2 metadata still carrying that field is accepted and
+/// ignored.
+///
+/// For commensurate or non-spiral orders that fit inside the unit cell, leave
+/// [`Magnon::spiral`] as `None` and store every moment direction directly in
+/// [`Magnon::axis`]. Attach a `SpiralOrder` via [`Magnon::with_spiral`] when
+/// describing an incommensurate (or primitive-cell) single-Q spiral where cell
+/// translation $\mathbf R$ rotates all moments by $2\pi\,\mathbf q\cdot\mathbf R$
+/// about `rotation_axis`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpiralOrder<const DIM: usize = 3> {
     /// Single-Q propagation vector in reduced reciprocal coordinates.
     pub q: Array1<f64>,
-    /// Global rotation axis of the reference structure, a unit 3-vector.
+    /// Global rotation axis of the spiral, a unit 3-vector.
     pub rotation_axis: Array1<f64>,
-    /// Global quantization axis used to build the local frames, a unit 3-vector.
-    pub quantization_axis: Array1<f64>,
 }
 
-impl<const DIM: usize> MagnonReference<DIM> {
-    /// Collinear/ferromagnetic reference:
-    /// $\mathbf q=\mathbf 0$, $\mathbf n=\hat{\mathbf x}$,
-    /// $\mathbf u\_z=\hat{\mathbf z}$.
-    ///
-    /// TB2J's `Magnon._Q`/`_uz` defaults are matched, but its rotation axis
-    /// (`_n`) defaults to $\hat{\mathbf z}$; this crate uses
-    /// $\hat{\mathbf x}$, which is the transverse axis of the default
-    /// $\hat{\mathbf z}$-polarized moments and therefore the physically
-    /// meaningful spiral axis. With $\mathbf q=\mathbf 0$ the choice is inert.
-    pub fn collinear() -> Self {
-        Self {
-            q: Array1::zeros(DIM),
-            rotation_axis: Array1::from(vec![1.0, 0.0, 0.0]),
-            quantization_axis: Array1::from(vec![0.0, 0.0, 1.0]),
-        }
-    }
-
-    /// Single-Q spiral reference: propagation vector $\mathbf q$, default axes.
-    ///
-    /// The exchange tensors are rotated by $2\pi\\,\mathbf q\cdot\mathbf R$
-    /// about `rotation_axis` when the BdG matrix is built.
-    /// $\mathbf n=\hat{\mathbf x}$ keeps the rotation transverse to the default
-    /// $\hat{\mathbf z}$-polarized moments; use
-    /// [`Self::with_rotation_axis`] for another spiral axis.
-    pub fn single_q<S: Data<Elem = f64>>(q: &ArrayBase<S, Ix1>) -> Result<Self> {
-        let reference = Self {
+impl<const DIM: usize> SpiralOrder<DIM> {
+    /// Construct and validate a single-Q spiral order from propagation vector
+    /// `q` (length `DIM`) and unit `rotation_axis`.
+    pub fn new<S: Data<Elem = f64>>(
+        q: &ArrayBase<S, Ix1>,
+        rotation_axis: [f64; 3],
+    ) -> Result<Self> {
+        let spiral = Self {
             q: q.to_owned(),
-            rotation_axis: Array1::from(vec![1.0, 0.0, 0.0]),
-            quantization_axis: Array1::from(vec![0.0, 0.0, 1.0]),
+            rotation_axis: Array1::from(rotation_axis.to_vec()),
         };
-        reference.validate()?;
-        Ok(reference)
+        spiral.validate()?;
+        Ok(spiral)
     }
 
-    /// Replace the global rotation axis of the spiral, checking that it is a
-    /// unit vector.
-    pub fn with_rotation_axis<S: Data<Elem = f64>>(
-        mut self,
-        axis: &ArrayBase<S, Ix1>,
-    ) -> Result<Self> {
-        self.rotation_axis = axis.to_owned();
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Replace the global quantization axis used to build the local frames.
-    pub fn with_quantization_axis<S: Data<Elem = f64>>(
-        mut self,
-        axis: &ArrayBase<S, Ix1>,
-    ) -> Result<Self> {
-        self.quantization_axis = axis.to_owned();
-        self.validate()?;
-        Ok(self)
-    }
-
-    /// Validate the propagation vector and the two unit axes.
+    /// Validate the propagation vector and rotation axis.
     pub fn validate(&self) -> Result<()> {
         if self.q.len() != DIM {
             return Err(TbError::InvalidMagnonInvariant {
@@ -243,26 +193,21 @@ impl<const DIM: usize> MagnonReference<DIM> {
                 message: "the propagation vector must be finite".into(),
             });
         }
-        for (name, axis) in [
-            ("rotation_axis", &self.rotation_axis),
-            ("quantization_axis", &self.quantization_axis),
-        ] {
-            if axis.len() != SPIN_COMPONENTS {
-                return Err(TbError::InvalidMagnonInvariant {
-                    invariant: "reference_axis_shape",
-                    message: format!(
-                        "{name} needs {SPIN_COMPONENTS} components, found {}",
-                        axis.len()
-                    ),
-                });
-            }
-            let norm_sq: f64 = axis.iter().map(|x| x * x).sum();
-            if !norm_sq.is_finite() || (norm_sq - 1.0).abs() > 1e-6 {
-                return Err(TbError::InvalidMagnonInvariant {
-                    invariant: "reference_axis_norm",
-                    message: format!("{name} has |n|^2 = {norm_sq}, expected 1"),
-                });
-            }
+        if self.rotation_axis.len() != SPIN_COMPONENTS {
+            return Err(TbError::InvalidMagnonInvariant {
+                invariant: "reference_axis_shape",
+                message: format!(
+                    "rotation_axis needs {SPIN_COMPONENTS} components, found {}",
+                    self.rotation_axis.len()
+                ),
+            });
+        }
+        let norm_sq: f64 = self.rotation_axis.iter().map(|x| x * x).sum();
+        if !norm_sq.is_finite() || (norm_sq - 1.0).abs() > 1e-6 {
+            return Err(TbError::InvalidMagnonInvariant {
+                invariant: "reference_axis_norm",
+                message: format!("rotation_axis has |n|^2 = {norm_sq}, expected 1"),
+            });
         }
         Ok(())
     }
@@ -292,9 +237,9 @@ pub struct Magnon<const DIM: usize = 3> {
     /// Cell translations $\mathbf R$ as integer multiples of the lattice
     /// rows, shape `(nR, DIM)`. Row `0` must be the zero vector.
     pub hamR: Array2<isize>,
-    /// Reference magnetic structure (TB2J's $\mathbf Q$, $\mathbf n$ and
-    /// $\mathbf u\_z$).
-    pub reference: MagnonReference<DIM>,
+    /// Optional single-Q spiral propagation order (`None` when the magnetic
+    /// structure is fully contained in the unit cell).
+    pub spiral: Option<SpiralOrder<DIM>>,
     /// Atomic sites of the crystal, empty when the model was built without
     /// atom metadata.
     ///
@@ -313,11 +258,32 @@ pub struct Magnon<const DIM: usize = 3> {
 }
 
 impl<const DIM: usize> Magnon<DIM> {
-    /// Assemble a magnon model and validate it.
+    /// Create an empty magnon model with only the zero translation `R = 0` and
+    /// all exchange tensors initialized to zero, mirroring
+    /// [`Model::tb_model`](crate::Model::tb_model).
     ///
-    /// The result carries no atom metadata; chain [`Magnon::with_atoms`] when
-    /// the crystal is known. Exchange extraction and the TB2J reader already do
-    /// that.
+    /// Populate bonds and single-ion anisotropy with
+    /// [`Self::set_exchange`], [`Self::add_exchange`],
+    /// [`Self::add_iso_exchange`], [`Self::add_dmi`], and [`Self::set_onsite`].
+    /// Chain [`Self::with_atoms`] or [`Self::with_spiral`] when crystal
+    /// metadata or a single-Q spiral order is needed.
+    pub fn empty(
+        lat: Array2<f64>,
+        orb: Array2<f64>,
+        spin: Array1<f64>,
+        axis: Array2<f64>,
+    ) -> Result<Self> {
+        let nsta = SPIN_COMPONENTS * orb.nrows();
+        let ham = Array3::<f64>::zeros((1, nsta, nsta));
+        let hamR = Array2::<isize>::zeros((1, DIM));
+        Self::new(lat, orb, spin, axis, ham, hamR)
+    }
+
+    /// Assemble a magnon model from explicit real-space exchange arrays and
+    /// validate it.
+    ///
+    /// The result carries no atom metadata and `spiral = None`; chain
+    /// [`Magnon::with_atoms`] or [`Magnon::with_spiral`] when needed.
     pub fn new(
         lat: Array2<f64>,
         orb: Array2<f64>,
@@ -325,7 +291,6 @@ impl<const DIM: usize> Magnon<DIM> {
         axis: Array2<f64>,
         ham: Array3<f64>,
         hamR: Array2<isize>,
-        reference: MagnonReference<DIM>,
     ) -> Result<Self> {
         let magnon = Self {
             lat,
@@ -334,12 +299,39 @@ impl<const DIM: usize> Magnon<DIM> {
             axis,
             ham,
             hamR,
-            reference,
+            spiral: None,
             atoms: Vec::new(),
             atom_of_site: Vec::new(),
         };
         magnon.validate()?;
         Ok(magnon)
+    }
+
+    /// Attach a single-Q spiral propagation order `(q, rotation_axis)` and
+    /// validate it.
+    ///
+    /// A zero propagation vector clears the spiral order (`self.spiral == None`),
+    /// matching [`Magnon::read`]: an order already contained in the unit cell
+    /// never needs a rotation.
+    pub fn with_spiral<S: Data<Elem = f64>>(
+        mut self,
+        q: &ArrayBase<S, Ix1>,
+        rotation_axis: [f64; 3],
+    ) -> Result<Self> {
+        let spiral = SpiralOrder::new(q, rotation_axis)?;
+        self.spiral = if spiral.q.iter().all(|&value| value == 0.0) {
+            None
+        } else {
+            Some(spiral)
+        };
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Clear any attached single-Q spiral order.
+    pub fn without_spiral(mut self) -> Self {
+        self.spiral = None;
+        self
     }
 
     /// Attach the crystal's atoms and the site-to-atom mapping.
@@ -396,6 +388,21 @@ impl<const DIM: usize> Magnon<DIM> {
                 invariant: "atom_index",
                 message: format!("atom index {atom_index} is out of range"),
             })
+    }
+
+    /// Fractional positions of all stored crystal atoms, shape `(natom, DIM)`.
+    ///
+    /// Returns an empty `(0, DIM)` array when the model carries no atom
+    /// metadata, matching [`Model::atom_position`](crate::Model::atom_position).
+    pub fn atom_position(&self) -> Array2<f64> {
+        let mut out = Array2::<f64>::zeros((self.atoms.len(), DIM));
+        for (i, atom) in self.atoms.iter().enumerate() {
+            let pos = atom.position_ref();
+            for axis in 0..DIM.min(pos.len()) {
+                out[[i, axis]] = pos[axis];
+            }
+        }
+        out
     }
 
     /// Number of magnetic sites `n` (TB2J calls this `nspin`).
@@ -669,7 +676,9 @@ impl<const DIM: usize> Magnon<DIM> {
                 });
             }
         }
-        self.reference.validate()?;
+        if let Some(spiral) = &self.spiral {
+            spiral.validate()?;
+        }
 
         let mut index_of: HashMap<Vec<isize>, usize> = HashMap::with_capacity(self.nR());
         for iR in 0..self.nR() {
@@ -741,29 +750,6 @@ impl<const DIM: usize> Magnon<DIM> {
     }
 }
 
-/// Solve magnon (spin-wave) frequencies from the real-space exchange tensors.
-///
-/// The contract mirrors [`Solve`](crate::solve_ham::Solve) on the electronic
-/// side: every method validates the model and the input points, returns
-/// `nspin()` frequencies per $\mathbf q$-point in non-decreasing order, and
-/// preserves the
-/// input order. The frequencies are the positive paraunitary (Colpa)
-/// eigenvalues of [`Magnon::gen_bdg`], in eV; use
-/// [`Magnon::gen_bdg_modes`] when the Bogoliubov eigenvectors are needed as
-/// well.
-pub trait MagnonSolve {
-    /// Frequencies at one q-point, shape `(nspin,)`, ascending.
-    fn magnon_band_onek<S: Data<Elem = f64>>(&self, q: &ArrayBase<S, Ix1>) -> Result<Array1<f64>>;
-    /// Frequencies at every row of `qs`, shape `(nq, nspin)`.
-    fn magnon_band_all<S: Data<Elem = f64>>(&self, qs: &ArrayBase<S, Ix2>) -> Result<Array2<f64>>;
-    /// Same as [`MagnonSolve::magnon_band_all`], solved in parallel over
-    /// $\mathbf q$-points.
-    fn magnon_band_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        qs: &ArrayBase<S, Ix2>,
-    ) -> Result<Array2<f64>>;
-}
-
 /// Band paths use the same node-preserving sampler as [`Model`](crate::model::Model).
 ///
 /// Distances are reciprocal-lattice units without a $2\pi$ factor, and the
@@ -795,16 +781,7 @@ mod tests {
             ham[[1, d, d]] = j;
             ham[[2, d, d]] = j;
         }
-        Magnon::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap()
+        Magnon::new(lat, orb, spin, axis, ham, ham_r).unwrap()
     }
 
     #[test]
@@ -848,14 +825,11 @@ mod tests {
                 .is_err()
         );
 
-        let two_site = Magnon::<1>::new(
+        let two_site = Magnon::<1>::empty(
             array![[1.0]],
             array![[0.0], [0.5]],
             array![1.5, 1.5],
             array![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
-            Array3::<f64>::zeros((1, 6, 6)),
-            array![[0isize]],
-            MagnonReference::collinear(),
         )
         .unwrap();
         let atoms = vec![
@@ -941,7 +915,6 @@ mod tests {
             axis.clone(),
             ham.clone(),
             array![[0isize], [1], [-1]],
-            MagnonReference::collinear(),
         )
         .unwrap();
         check_two_site(&one_d);
@@ -953,7 +926,6 @@ mod tests {
             axis,
             ham,
             array![[0isize, 0, 0], [1, 0, 0], [-1, 0, 0]],
-            MagnonReference::collinear(),
         )
         .unwrap();
         check_two_site(&three_d);
@@ -967,16 +939,7 @@ mod tests {
         let axis = array![[0.0, 0.0, 2.0]];
         let ham_r = array![[0isize]];
         let ham = Array3::<f64>::zeros((1, 3, 3));
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("unit_reference_axis"));
     }
 
@@ -988,16 +951,7 @@ mod tests {
         let axis = array![[0.0, 0.0, 1.0]];
         let ham_r = array![[0isize]];
         let ham = Array3::<f64>::zeros((1, 3, 3));
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("positive_spin"));
     }
 
@@ -1009,16 +963,7 @@ mod tests {
         let axis = array![[0.0, 0.0, 1.0]];
         let ham_r = Array2::<isize>::zeros((0, 1));
         let ham = Array3::<f64>::zeros((0, 3, 3));
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("translation_count"));
     }
 
@@ -1030,16 +975,7 @@ mod tests {
         let axis = array![[0.0, 0.0, 1.0]];
         let ham_r = array![[0isize], [isize::MIN]];
         let ham = Array3::<f64>::zeros((2, 3, 3));
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("translation_overflow"));
     }
 
@@ -1054,16 +990,7 @@ mod tests {
         for d in 0..3 {
             ham[[1, d, d]] = 0.01;
         }
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert!(matches!(
             error,
             TbError::MissingHermitianConjugateExchange { .. }
@@ -1080,16 +1007,7 @@ mod tests {
         let mut ham = Array3::<f64>::zeros((3, 3, 3));
         ham[[1, 0, 0]] = 0.01;
         ham[[2, 0, 0]] = 0.02;
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("exchange_hermiticity"));
     }
 
@@ -1101,16 +1019,7 @@ mod tests {
         let axis = array![[0.0, 0.0, 1.0]];
         let ham_r = array![[0isize], [1], [1]];
         let ham = Array3::<f64>::zeros((3, 3, 3));
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("unique_translations"));
     }
 
@@ -1122,48 +1031,32 @@ mod tests {
         let axis = array![[0.0, 0.0, 1.0]];
         let ham_r = array![[1isize], [0], [-1]];
         let ham = Array3::<f64>::zeros((3, 3, 3));
-        let error = Magnon::<1>::new(
-            lat,
-            orb,
-            spin,
-            axis,
-            ham,
-            ham_r,
-            MagnonReference::collinear(),
-        )
-        .unwrap_err();
+        let error = Magnon::<1>::new(lat, orb, spin, axis, ham, ham_r).unwrap_err();
         assert_eq!(invariant_of(&error), Some("zero_translation_first"));
     }
 
     #[test]
     fn test_magnon_rejects_singular_lattice() {
         let lat = array![[1.0, 0.0], [2.0, 0.0]];
-        let error = Magnon::<2>::new(
+        let error = Magnon::<2>::empty(
             lat,
             array![[0.0, 0.0]],
             array![1.0],
             array![[0.0, 0.0, 1.0]],
-            Array3::<f64>::zeros((1, 3, 3)),
-            Array2::<isize>::zeros((1, 2)),
-            MagnonReference::collinear(),
         )
         .unwrap_err();
         assert_eq!(invariant_of(&error), Some("invertible_lattice"));
     }
 
     #[test]
-    fn test_reference_rejects_bad_propagation_vector() {
-        let mut reference = MagnonReference::<2>::collinear();
-        reference.q = array![0.0];
-        let error = reference.validate().unwrap_err();
+    fn test_spiral_rejects_bad_propagation_vector() {
+        let error = SpiralOrder::<2>::new(&array![0.0], [1.0, 0.0, 0.0]).unwrap_err();
         assert_eq!(invariant_of(&error), Some("propagation_vector_shape"));
     }
 
     #[test]
-    fn test_reference_rejects_bad_axis_norm() {
-        let mut reference = MagnonReference::<1>::collinear();
-        reference.quantization_axis = array![0.0, 0.0, 2.0];
-        let error = reference.validate().unwrap_err();
+    fn test_spiral_rejects_bad_axis_norm() {
+        let error = SpiralOrder::<1>::new(&array![0.25], [0.0, 0.0, 2.0]).unwrap_err();
         assert_eq!(invariant_of(&error), Some("reference_axis_norm"));
     }
 
@@ -1182,14 +1075,11 @@ mod tests {
 
     #[test]
     fn test_rec_lat_matches_two_pi_inverse_transpose() {
-        let magnon = Magnon::<2>::new(
+        let magnon = Magnon::<2>::empty(
             array![[1.0, 0.0], [0.5, 1.0]],
             array![[0.0, 0.0]],
             array![1.0],
             array![[0.0, 0.0, 1.0]],
-            Array3::<f64>::zeros((1, 3, 3)),
-            Array2::<isize>::zeros((1, 2)),
-            MagnonReference::collinear(),
         )
         .unwrap();
         let rec = magnon.rec_lat().unwrap();

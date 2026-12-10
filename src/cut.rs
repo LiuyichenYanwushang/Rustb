@@ -100,7 +100,7 @@ pub trait CutModel {
         Self: Sized;
 }
 
-fn position_is_inside_shape(
+pub(crate) fn position_is_inside_shape(
     position: ArrayView1<'_, f64>,
     num: usize,
     shape: usize,
