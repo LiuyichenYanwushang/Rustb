@@ -2,6 +2,15 @@
 
 ## 0.8.0 — Unreleased
 
+### Native scientific plots
+
+- Replaced gnuplot with Plotters, svg2pdf and resvg, including the examples,
+  surface spectra and Fermi surfaces. Existing PDF and data paths are preserved.
+  The optional `print.py` is not executed. PDF and PNG use bundled DejaVu Serif.
+- `plot::Axes` saves bands, spin channels, lines or points to PDF, SVG or PNG;
+  `plot::wannier_centres` draws Wilson phases. Heatmaps use an embedded color
+  image with vector ticks in SVG and PDF.
+
 ### Nonequilibrium exchange
 
 - `Model<true, ..>` and `CollinearModel` now support `keldysh(&mesh)` and

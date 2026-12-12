@@ -373,7 +373,6 @@ static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
 mod tests {
     use super::*;
     use crate::solve_ham::Solve;
-    use gnuplot::{AxesCommon, Color, Figure, Fix, Font, Major, PointSymbol, Rotate, TextOffset};
 
     use ndarray::prelude::*;
     use ndarray_linalg::*;
@@ -1031,18 +1030,13 @@ mod tests {
             conductivity_mu[[100]],
             conductivity
         );
-        //开始绘图
-        let mut fg = Figure::new();
-        let x: Vec<f64> = mu.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = (conductivity_mu * 2.0 * PI).to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Haldan");
-        pdf_name.push_str("/hall_mu.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                mu.as_slice().unwrap(),
+                (conductivity_mu * 2.0 * PI).as_slice().unwrap(),
+                "target/test-output/Haldan/hall_mu.pdf",
+            )
+            .unwrap();
 
         let mu = 0.0;
         let nk: usize = 31;
@@ -1078,17 +1072,13 @@ mod tests {
             temperature_kelvin: T,
         };
         let par_f = mu.mapv(|energy| occupation.minus_derivative(energy, 0.0).unwrap());
-        let mut fg = Figure::new();
-        let x: Vec<f64> = mu.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = par_f.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Haldan");
-        pdf_name.push_str("/par_f.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                mu.as_slice().unwrap(),
+                par_f.as_slice().unwrap(),
+                "target/test-output/Haldan/par_f.pdf",
+            )
+            .unwrap();
 
         //画一下omega_n 随能量的分布
         let kvec: Array2<f64> = gen_kmesh(&kmesh).unwrap();
@@ -1096,25 +1086,13 @@ mod tests {
         let (omega, band) = model
             .berry_curvature_dipole_n(&kvec, &dir_1, &dir_2, &dir_3, None, eta)
             .unwrap();
-        let omega = omega.into_raw_vec_and_offset().0;
-        let omega = Array1::from(omega);
-        let band = band.into_raw_vec_and_offset().0;
-        let band = Array1::from(band);
-        let mut fg = Figure::new();
-        let x: Vec<f64> = band.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = omega.to_vec();
-        axes.points(
-            x.iter(),
-            y.iter(),
-            &[Color("black"), PointSymbol((".").chars().next().unwrap())],
-        );
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Haldan");
-        pdf_name.push_str("/omega_energy.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .points(
+                band.as_slice().unwrap(),
+                omega.as_slice().unwrap(),
+                "target/test-output/Haldan/omega_energy.pdf",
+            )
+            .unwrap();
 
         //画一下表面态
         let nk = 101;
@@ -1141,64 +1119,7 @@ mod tests {
         let wcc = model
             .wannier_centre(&occ, &array![0.0, 0.0], &dir_1, &dir_2, 101, 101)
             .unwrap();
-        let nocc = occ.len();
-
-        let mut fg = Figure::new();
-        let x: Vec<f64> = Array1::<f64>::linspace(0.0, 1.0, 101).to_vec();
-        let axes = fg.axes2d();
-        for j in -1..2 {
-            for i in 0..nocc {
-                let a = wcc.row(i).to_owned() + (j as f64) * 2.0 * PI;
-                let y: Vec<f64> = a.to_vec();
-                axes.points(
-                    &x,
-                    &y,
-                    &[
-                        Color("black"),
-                        gnuplot::PointSymbol('O'),
-                        gnuplot::PointSize(0.2),
-                    ],
-                );
-            }
-        }
-        let axes = axes.set_x_range(Fix(0.0), Fix(1.0));
-        let axes = axes.set_y_range(Fix(0.0), Fix(2.0 * PI));
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(0.5, Fix("π")),
-            Major(1.0, Fix("2π")),
-        ];
-        axes.set_x_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 32.0)],
-        );
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(PI, Fix("π")),
-            Major(2.0 * PI, Fix("2π")),
-        ];
-        axes.set_y_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 32.0)],
-        );
-        axes.set_x_label(
-            "k_x",
-            &[Font("Times New Roman", 32.0), TextOffset(0.0, -0.5)],
-        );
-        axes.set_y_label(
-            "WCC",
-            &[
-                Font("Times New Roman", 32.0),
-                Rotate(90.0),
-                TextOffset(-1.0, 0.0),
-            ],
-        );
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Haldan/wcc.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::wannier_centres(&wcc, "target/test-output/Haldan/wcc.pdf").unwrap();
         //-----------用 berry_flux 算一下
         let C = model
             .berry_flux(
@@ -1433,18 +1354,13 @@ mod tests {
         let (E0, dos) = model
             .dos(&kmesh, &EnergyGrid::new(E_min, E_max, E_n).unwrap(), 1e-2)
             .unwrap();
-        //开始绘制dos
-        let mut fg = Figure::new();
-        let x: Vec<f64> = E0.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = dos.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/graphene");
-        pdf_name.push_str("/dos.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                E0.as_slice().unwrap(),
+                dos.as_slice().unwrap(),
+                "target/test-output/graphene/dos.pdf",
+            )
+            .unwrap();
 
         //开始计算非线性霍尔电导
         let dir_1 = arr1(&[1.0, 0.0]);
@@ -1472,18 +1388,13 @@ mod tests {
         )
         .unwrap();
 
-        //开始绘制非线性电导
-        let mut fg = Figure::new();
-        let x: Vec<f64> = mu.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = sigma.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/graphene");
-        pdf_name.push_str("/nonlinear_ex.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                mu.as_slice().unwrap(),
+                sigma.as_slice().unwrap(),
+                "target/test-output/graphene/nonlinear_ex.pdf",
+            )
+            .unwrap();
     }
 
     #[test]
@@ -1604,55 +1515,7 @@ mod tests {
         let wcc = model
             .wannier_centre(&occ, &array![0.0, 0.0], &dir_1, &dir_2, n, n)
             .unwrap();
-        let nocc = occ.len();
-        let mut fg = Figure::new();
-        let x: Vec<f64> = Array1::<f64>::linspace(0.0, 1.0, n).to_vec();
-        let axes = fg.axes2d();
-        for j in -1..2 {
-            for i in 0..nocc {
-                let a = wcc.row(i).to_owned() + (j as f64) * 2.0 * PI;
-                let y: Vec<f64> = a.to_vec();
-                axes.points(&x, &y, &[Color("black"), gnuplot::PointSymbol('O')]);
-            }
-        }
-        let axes = axes.set_x_range(Fix(0.0), Fix(1.0));
-        let axes = axes.set_y_range(Fix(0.0), Fix(2.0 * PI));
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(0.5, Fix("π")),
-            Major(1.0, Fix("2π")),
-        ];
-        axes.set_x_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 32.0)],
-        );
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(PI, Fix("π")),
-            Major(2.0 * PI, Fix("2π")),
-        ];
-        axes.set_y_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 32.0)],
-        );
-        axes.set_x_label(
-            "k_x",
-            &[Font("Times New Roman", 32.0), TextOffset(0.0, -0.5)],
-        );
-        axes.set_y_label(
-            "WCC",
-            &[
-                Font("Times New Roman", 32.0),
-                Rotate(90.0),
-                TextOffset(-1.0, 0.0),
-            ],
-        );
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/kane/wcc.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::wannier_centres(&wcc, "target/test-output/kane/wcc.pdf").unwrap();
 
         // --- Compute Hall conductivity ---
         let nk: usize = 31;
@@ -1703,18 +1566,13 @@ mod tests {
                 1e-2,
             )
             .unwrap();
-        //开始绘制dos
-        let mut fg = Figure::new();
-        let x: Vec<f64> = E0.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = dos.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/kane");
-        pdf_name.push_str("/dos.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                E0.as_slice().unwrap(),
+                dos.as_slice().unwrap(),
+                "target/test-output/kane/dos.pdf",
+            )
+            .unwrap();
         //绘制非线性霍尔电导的平面图
 
         //画一下贝利曲率的分布
@@ -1784,55 +1642,7 @@ mod tests {
         let wcc = model
             .wannier_centre(&occ, &array![0.0, 0.0], &dir_1, &dir_2, n, n)
             .unwrap();
-        let nocc = occ.len();
-        let mut fg = Figure::new();
-        let x: Vec<f64> = Array1::<f64>::linspace(0.0, 1.0, n).to_vec();
-        let axes = fg.axes2d();
-        for j in -1..2 {
-            for i in 0..nocc {
-                let a = wcc.row(i).to_owned() + (j as f64) * 2.0 * PI;
-                let y: Vec<f64> = a.to_vec();
-                axes.points(&x, &y, &[Color("black"), gnuplot::PointSymbol('O')]);
-            }
-        }
-        let axes = axes.set_x_range(Fix(0.0), Fix(1.0));
-        let axes = axes.set_y_range(Fix(0.0), Fix(2.0 * PI));
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(0.5, Fix("π")),
-            Major(1.0, Fix("2π")),
-        ];
-        axes.set_x_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 32.0)],
-        );
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(PI, Fix("π")),
-            Major(2.0 * PI, Fix("2π")),
-        ];
-        axes.set_y_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 32.0)],
-        );
-        axes.set_x_label(
-            "k_x",
-            &[Font("Times New Roman", 32.0), TextOffset(0.0, -0.5)],
-        );
-        axes.set_y_label(
-            "WCC",
-            &[
-                Font("Times New Roman", 32.0),
-                Rotate(90.0),
-                TextOffset(-1.0, 0.0),
-            ],
-        );
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/kane/magnetic/wcc.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::wannier_centres(&wcc, "target/test-output/kane/magnetic/wcc.pdf").unwrap();
 
         //开始计算角态
         let model = model
@@ -1963,20 +1773,17 @@ mod tests {
         )
         .unwrap();
 
-        //开始绘制非线性电导
-        let mut fg = Figure::new();
-        let x: Vec<f64> = mu.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = sigma.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        axes.set_y_range(Fix(-10.0), Fix(10.0));
-        axes.set_x_range(Fix(E_min), Fix(E_max));
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Enonlinear");
-        pdf_name.push_str("/nonlinear_ex.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        let axes = plot::Axes {
+            x_range: Some((E_min, E_max)),
+            y_range: Some((-10.0, 10.0)),
+            ..Default::default()
+        };
+        axes.line(
+            mu.as_slice().unwrap(),
+            sigma.as_slice().unwrap(),
+            "target/test-output/Enonlinear/nonlinear_ex.pdf",
+        )
+        .unwrap();
 
         let sigma = intrinsic_nonlinear_values(
             &model,
@@ -1989,20 +1796,12 @@ mod tests {
             Integration::Direct,
         )
         .unwrap();
-        //开始绘制非线性电导
-        let mut fg = Figure::new();
-        let x: Vec<f64> = mu.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = sigma.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        axes.set_y_range(Fix(-10.0), Fix(10.0));
-        axes.set_x_range(Fix(E_min), Fix(E_max));
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Enonlinear");
-        pdf_name.push_str("/nonlinear_in.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        axes.line(
+            mu.as_slice().unwrap(),
+            sigma.as_slice().unwrap(),
+            "target/test-output/Enonlinear/nonlinear_in.pdf",
+        )
+        .unwrap();
 
         let (E0, dos) = model
             .dos(
@@ -2011,18 +1810,13 @@ mod tests {
                 1e-2,
             )
             .unwrap();
-        //开始绘制dos
-        let mut fg = Figure::new();
-        let x: Vec<f64> = E0.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = dos.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/Enonlinear");
-        pdf_name.push_str("/dos.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                E0.as_slice().unwrap(),
+                dos.as_slice().unwrap(),
+                "target/test-output/Enonlinear/dos.pdf",
+            )
+            .unwrap();
     }
     #[test]
     fn kagome() {
@@ -2084,18 +1878,13 @@ mod tests {
         let (E0, dos) = model
             .dos(&kmesh, &EnergyGrid::new(E_min, E_max, E_n).unwrap(), 1e-2)
             .unwrap();
-        //start to show DOS
-        let mut fg = Figure::new();
-        let x: Vec<f64> = E0.to_vec();
-        let axes = fg.axes2d();
-        let y: Vec<f64> = dos.to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-        let _show_ticks = Vec::<String>::new();
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/kagome/");
-        pdf_name.push_str("dos.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::Axes::default()
+            .line(
+                E0.as_slice().unwrap(),
+                dos.as_slice().unwrap(),
+                "target/test-output/kagome/dos.pdf",
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2169,35 +1958,7 @@ mod tests {
         let wcc = model
             .wannier_centre(&occ, &array![0.0, 0.0], &dir_1, &dir_2, n, n)
             .unwrap();
-        let nocc = occ.len();
-        let mut fg = Figure::new();
-        let x: Vec<f64> = Array1::<f64>::linspace(0.0, 1.0, n).to_vec();
-        let axes = fg.axes2d();
-        for j in -1..2 {
-            for i in 0..nocc {
-                let a = wcc.row(i).to_owned() + (j as f64) * 2.0 * PI;
-                let y: Vec<f64> = a.to_vec();
-                axes.points(&x, &y, &[Color("black"), gnuplot::PointSymbol('O')]);
-            }
-        }
-        let axes = axes.set_x_range(Fix(0.0), Fix(1.0));
-        let axes = axes.set_y_range(Fix(0.0), Fix(2.0 * PI));
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(0.5, Fix("π")),
-            Major(1.0, Fix("2π")),
-        ];
-        axes.set_x_ticks_custom(show_ticks.into_iter(), &[], &[]);
-        let show_ticks = vec![
-            Major(0.0, Fix("0")),
-            Major(PI, Fix("π")),
-            Major(2.0 * PI, Fix("2π")),
-        ];
-        axes.set_y_ticks_custom(show_ticks.into_iter(), &[], &[]);
-        let mut pdf_name = String::new();
-        pdf_name.push_str("target/test-output/BBH/wcc.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show().expect("failed to draw gnuplot figure");
+        plot::wannier_centres(&wcc, "target/test-output/BBH/wcc.pdf").unwrap();
         //算一下边界态
         let green = SurfGreen::from_model(&model, 0, 1e-3, None).unwrap();
         let E_min = -2.0;
@@ -2316,10 +2077,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hofstadter_butterfly_gnuplot() {
-        use gnuplot::AutoOption::Fix;
-        use gnuplot::{AxesCommon, Color, Figure, PointSize, PointSymbol};
-
+    fn test_hofstadter_butterfly() {
         // 1. 初始化一个标准的 2D 正方晶格
         let t = Complex::new(-1.0, 0.0);
         // 正方晶格基矢 a1=(1,0), a2=(0,1)
@@ -2375,40 +2133,19 @@ mod tests {
             }
         }
 
-        println!(
-            "计算完成，共有 {} 个能级点，正在使用 gnuplot 绘图...",
-            x_data.len()
-        );
-
-        // 3. 使用 Gnuplot 直接输出图像
-        // 确保目录存在
-        create_dir_all("tests").expect("无法创建 tests 文件夹");
-
-        let mut fg = Figure::new();
-        let axes = fg.axes2d();
-
-        axes.set_title("Hofstadter's Butterfly", &[]);
-        axes.set_x_label("Magnetic Flux (\\Phi / \\Phi_0)", &[]);
-        axes.set_y_label("Energy (E/t)", &[]);
-
-        // 固定 x 和 y 的坐标范围
-        let axes = axes.set_x_range(Fix(0.0), Fix(1.0));
-        let axes = axes.set_y_range(Fix(-10.0), Fix(10.0));
-
-        // 使用 .points 绘制散点图
-        // PointSymbol('.') 表示画极小的像素点，最适合用来展示密集的分形结构
-        // Color("navy") 使用深蓝色
-        axes.points(
-            &x_data,
-            &y_data,
-            &[Color("navy"), PointSymbol('.'), PointSize(0.6)],
-        );
-
-        // 将图像渲染为 PDF
-        fg.set_terminal("pdfcairo", "target/test-output/hofstadter_butterfly.pdf");
-        fg.show().expect("Gnuplot 画图失败");
-
-        println!("完美！图像已保存至 tests/hofstadter_butterfly.pdf");
+        create_dir_all("target/test-output").unwrap();
+        let output = "target/test-output/hofstadter_butterfly.pdf";
+        plot::Axes {
+            title: "Hofstadter's Butterfly",
+            x_label: "Magnetic Flux (Φ / Φ₀)",
+            y_label: "Energy (E/t)",
+            x_range: Some((0.0, 1.0)),
+            y_range: Some((-10.0, 10.0)),
+            ..Default::default()
+        }
+        .points(&x_data, &y_data, output)
+        .unwrap();
+        println!("共 {} 个能级点，图像已保存至 {output}", x_data.len());
     }
 
     #[test]

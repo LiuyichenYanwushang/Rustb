@@ -184,10 +184,8 @@ use crate::error::{Result, TbError};
 use crate::kpath::{KPath, Kpath, interpolate_k_path};
 use crate::kpoints::{EnergyGrid, KMesh};
 pub use crate::model::utils::{remove_col, remove_row};
-use crate::plot::{render, validate_labels};
+use crate::plot::{Heatmap, heatmap, save_svg, validate_labels};
 use crate::query::PARALLEL_LINALG;
-use gnuplot::Major;
-use gnuplot::{Auto, AutoOption::Fix, AxesCommon, Custom, Figure, Font};
 use ndarray::prelude::*;
 use ndarray::*;
 use ndarray_linalg::conjugate;
@@ -197,7 +195,7 @@ use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::fs::{File, create_dir_all};
 use std::io::{BufWriter, Write};
-use std::process::Command;
+use std::path::Path;
 
 /// Principal-layer trace spectral densities for both terminations and the bulk.
 /// `T` is `f64` at a point, `Array1<f64>` for an energy sweep and
@@ -541,7 +539,7 @@ impl SurfGreen {
     /// image axes use fractional pixel centers from `0` through `(n-1)/n`.
     /// Both axes require at least two samples. Spectral densities are unscaled
     /// and use [`Self::spectrum_at`]'s 10-step cap (no convergence guarantee).
-    /// Invalid input, file errors and gnuplot failures are returned to the caller.
+    /// Invalid input, file errors and rendering failures are returned to the caller.
     pub fn show_arc_state(&self, name: &str, mesh: &KMesh<2>, energy: f64) -> Result<()> {
         self.validate()?;
         if name.is_empty() {
@@ -596,9 +594,8 @@ impl SurfGreen {
         }
         writer.flush()?;
         for (suffix, data) in [("l", &left), ("r", &right), ("b", &bulk)] {
-            let mut figure = arc_figure(data, mesh);
-            figure.set_terminal("pdfcairo", &format!("surf_state_{suffix}.pdf"));
-            render(&figure, Command::new("gnuplot").current_dir(name))?;
+            let output = Path::new(name).join(format!("surf_state_{suffix}.pdf"));
+            save_svg(&heatmap(data, Heatmap::Arc(mesh))?, &output)?;
         }
         Ok(())
     }
@@ -611,7 +608,7 @@ impl SurfGreen {
     /// even when sample spacing changes at a node. All three data files are
     /// written before rendering. The spectra use [`Self::spectrum`]'s 10-step
     /// cap without a convergence guarantee. Invalid input, nonpositive densities,
-    /// file and gnuplot errors propagate.
+    /// file and rendering errors propagate.
     pub fn show_surf_state(
         &self,
         name: &str,
@@ -655,9 +652,11 @@ impl SurfGreen {
             writer.flush()?;
         }
         for (_, pdf_suffix, data) in surfaces {
-            let mut figure = path_figure(&data, path, label, energy);
-            figure.set_terminal("pdfcairo", &format!("surf_state_{pdf_suffix}.pdf"));
-            render(&figure, Command::new("gnuplot").current_dir(name))?;
+            let output = Path::new(name).join(format!("surf_state_{pdf_suffix}.pdf"));
+            save_svg(
+                &heatmap(&data, Heatmap::Surface(path, label, energy))?,
+                &output,
+            )?;
         }
         Ok(())
     }
@@ -749,101 +748,10 @@ fn log_normalize(data: &Array2<f64>) -> Result<Array2<f64>> {
     Ok(logarithms)
 }
 
-fn surface_axes(figure: &mut Figure) -> &mut gnuplot::Axes2D {
-    let axes = figure.axes2d();
-    axes.set_palette(Custom(&[
-        (-1.0, 0.0, 0.0, 0.0),
-        (-0.9, 65.0 / 255.0, 9.0 / 255.0, 103.0 / 255.0),
-        (0.0, 147.0 / 255.0, 37.0 / 255.0, 103.0 / 255.0),
-        (0.2, 220.0 / 255.0, 80.0 / 255.0, 57.0 / 255.0),
-        (1.0, 252.0 / 255.0, 254.0 / 255.0, 164.0 / 255.0),
-    ]));
-    axes.set_aspect_ratio(Fix(1.0));
-    axes.set_y_ticks(Some((Auto, 0)), &[], &[Font("Times New Roman", 24.0)]);
-    axes
-}
-
-fn arc_figure(data: &Array2<f64>, mesh: &KMesh<2>) -> Figure {
-    let mut figure = Figure::new();
-    let axes = surface_axes(&mut figure);
-    // gnuplot takes first/last pixel centers, not the edges of the cell.
-    let last = mesh.row(mesh.nrows() - 1);
-    axes.set_x_range(Fix(0.0), Fix(last[0]));
-    axes.set_y_range(Fix(0.0), Fix(last[1]));
-    axes.set_x_ticks(Some((Auto, 0)), &[], &[Font("Times New Roman", 24.0)]);
-    // Model grids are (x, y), whereas gnuplot consumes rows of fixed y.
-    axes.image(
-        data.t().iter(),
-        data.ncols(),
-        data.nrows(),
-        Some((0.0, 0.0, last[0], last[1])),
-        &[],
-    );
-    figure
-}
-
-fn path_figure(data: &Array2<f64>, path: &KPath, labels: &[&str], energy: &EnergyGrid) -> Figure {
-    let mut figure = Figure::new();
-    let axes = surface_axes(&mut figure);
-    let min = energy[0];
-    let max = energy[energy.len() - 1];
-    let x = &path.distance;
-    axes.set_x_range(Fix(x[0]), Fix(x[x.len() - 1]));
-    axes.set_y_range(Fix(min), Fix(max));
-    axes.set_x_ticks_custom(
-        path.nodes
-            .iter()
-            .zip(labels)
-            .map(|(&x, &label)| Major(x, Fix(label))),
-        &[],
-        &[Font("Times New Roman", 24.0)],
-    );
-    axes.set_cb_range(Fix(-10.0), Fix(10.0));
-    axes.set_cb_ticks_custom(
-        [
-            Major(-10.0, Fix("low")),
-            Major(0.0, Fix("0")),
-            Major(10.0, Fix("high")),
-        ],
-        &[],
-        &[Font("Times New Roman", 24.0)],
-    );
-    // Each interval gets two half-width pixels, one for each endpoint.
-    // This clips every segment to its nodes, so a wide pixel cannot paint
-    // over a short leg or the next segment even on a very uneven path.
-    for segment in path.node_indices.windows(2) {
-        let (i, j) = (segment[0], segment[1]);
-        let count = 2 * (j - i);
-        let inset = (x[j] - x[i]) / (2.0 * count as f64);
-        let pixels = data
-            .columns()
-            .into_iter()
-            .flat_map(|column| (0..count).map(move |p| column[i + p.div_ceil(2)]));
-        axes.image(
-            pixels,
-            data.ncols(),
-            count,
-            Some((x[i] + inset, min, x[j] - inset, max)),
-            &[],
-        );
-    }
-    figure
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plotting_drains_large_diagnostics_while_writing_large_images() {
-        let figure = arc_figure(&Array2::ones((200, 200)), &KMesh::new([200, 200]).unwrap());
-        let error = render(
-            &figure,
-            Command::new("sh").args(["-c", "head -c 131072 /dev/zero >&2; cat >/dev/null; exit 1"]),
-        )
-        .unwrap_err();
-        assert!(matches!(error, TbError::Other(message) if message.contains("gnuplot exited")));
-    }
+    use std::fs;
 
     fn asymmetric_surface() -> SurfGreen {
         let mut model =
@@ -1003,74 +911,46 @@ mod tests {
     }
 
     #[test]
-    fn nonsquare_arc_preserves_x_y_order_and_fractional_pixel_centers() {
-        let data = array![[11.0, 12.0, 13.0], [21.0, 22.0, 23.0]];
-        let figure = arc_figure(&data, &KMesh::new([2, 3]).unwrap());
-        let mut script = Vec::new();
-        figure.echo(&mut script);
-        let text = String::from_utf8_lossy(&script);
-        assert!(text.contains("array=(2,3)"));
-        assert!(text.contains("set xrange [0.000000000000e0:5.000000000000e-1]"));
-        assert!(text.contains("set yrange [0.000000000000e0:6.666666666667e-1]"));
-        assert!(text.contains("dx=5.000000000000e-1 dy=3.333333333333e-1"));
-        let expected: Vec<u8> = [11.0_f64, 21.0, 12.0, 22.0, 13.0, 23.0]
-            .into_iter()
-            .flat_map(f64::to_le_bytes)
-            .collect();
-        assert!(
-            script
-                .windows(expected.len())
-                .any(|bytes| bytes == expected)
-        );
-    }
-
-    #[test]
-    fn path_images_and_ticks_follow_nonuniform_node_distances() {
-        let path = asymmetric_surface()
-            .kpath(&array![[0.0], [0.0625], [0.8125]], 5)
-            .unwrap();
-        let energy = EnergyGrid::new(-1.0, 1.0, 2).unwrap();
-        let data = array![[1., 2.], [3., 4.], [5., 6.], [7., 8.], [9., 10.]];
-        let figure = path_figure(&data, &path, &["G", "X", "M"], &energy);
-        let mut script = Vec::new();
-        figure.echo(&mut script);
-        let text = String::from_utf8_lossy(&script);
-        assert_eq!(text.matches(" with image").count(), 2);
-        assert!(text.contains("\"X\" 6.250000000000e-2 0"));
-        assert!(text.contains("set cbrange [-1.000000000000e1:1.000000000000e1]"));
-        // G–X spans one interval of width 1/16 and X–M three of width 1/4.
-        assert!(text.contains("origin=(1.562500000000e-2,-1.000000000000e0) dx=3.125000000000e-2"));
-        assert!(text.contains("origin=(1.250000000000e-1,-1.000000000000e0) dx=1.250000000000e-1"));
-        // Interior columns appear twice and the node is shared by both legs.
-        let expected: Vec<u8> = [
-            1.0_f64, 3., 2., 4., 3., 5., 5., 7., 7., 9., 4., 6., 6., 8., 8., 10.,
-        ]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-        assert!(script.windows(expected.len()).any(|b| b == expected));
-    }
-
-    #[test]
-    fn path_image_pixels_do_not_extend_across_short_legs() {
-        let path = asymmetric_surface()
-            .kpath(&array![[0.], [0.5], [0.5625], [0.9375]], 4)
-            .unwrap();
-        let energy = EnergyGrid::new(-1., 1., 2).unwrap();
-        let figure = path_figure(
-            &Array2::zeros((4, 2)),
-            &path,
-            &["A", "B", "C", "D"],
-            &energy,
-        );
-        let mut script = Vec::new();
-        figure.echo(&mut script);
-        let text = String::from_utf8_lossy(&script);
-        assert_eq!(text.matches("array=(2,2)").count(), 3);
-        // Each image spans exactly [origin - dx/2, origin + 3dx/2].
-        assert!(text.contains("origin=(1.250000000000e-1,-1.000000000000e0) dx=2.500000000000e-1"));
-        assert!(text.contains("origin=(5.156250000000e-1,-1.000000000000e0) dx=3.125000000000e-2"));
-        assert!(text.contains("origin=(6.562500000000e-1,-1.000000000000e0) dx=1.875000000000e-1"));
+    fn surface_and_arc_write_all_three_pdfs_and_preserve_arc_coordinates() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rustb-surface-pdf-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let surf = asymmetric_surface();
+        let path = surf.kpath(&array![[0.], [0.0625], [0.8125]], 5)?;
+        let energy = EnergyGrid::new(-1., 1., 3)?;
+        let edge = dir.join("edge");
+        surf.show_surf_state(edge.to_str().unwrap(), &path, &["Γ", "X", "M"], &energy)?;
+        let arc = surface_for_k_path();
+        let mesh = KMesh::new([2, 3])?;
+        arc.show_arc_state(dir.to_str().unwrap(), &mesh, 0.25)?;
+        for output in [&dir, &edge] {
+            for suffix in ["l", "r", "b"] {
+                let pdf = fs::read(output.join(format!("surf_state_{suffix}.pdf")))?;
+                assert!(pdf.starts_with(b"%PDF-"));
+                assert!(String::from_utf8_lossy(&pdf).contains("/Subtype /Image"));
+            }
+        }
+        let table = fs::read_to_string(dir.join("arc.dat"))?;
+        let mut rows = table.lines();
+        assert_eq!(rows.next(), Some("# nk1, nk2, N_L, N_R, N_B"));
+        let mut densities = Vec::new();
+        for k in mesh.rows() {
+            let values: Vec<f64> = rows
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            // The slanted real-space lattice gives (kx, ky - kx) * 2π.
+            assert!((values[0] - 2. * PI * k[0]).abs() < 1e-12);
+            assert!((values[1] - 2. * PI * (k[1] - k[0])).abs() < 1e-12);
+            let point = arc.spectrum_at(&k, 0.25)?;
+            assert_eq!(&values[2..], &[point.left, point.right, point.bulk]);
+            densities.push(values[2]);
+        }
+        assert!(densities.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-8));
+        assert_eq!(rows.next(), None);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -1139,7 +1019,7 @@ mod tests {
         assert!(KMesh::new([2, 0]).is_err());
         std::fs::remove_file(&path).unwrap();
         // Block the third data file. Both prior tables must be complete
-        // before any attempt to launch gnuplot, with round-trip precision.
+        // before any attempt to render, with round-trip precision.
         create_dir_all(path.join("dos.surf_bulk")).unwrap();
         let energy = EnergyGrid::new(-1.0e-8, 1.0, 3).unwrap();
         assert!(matches!(
@@ -1162,23 +1042,35 @@ mod tests {
     }
 
     #[test]
-    fn plotting_reports_spawn_and_exit_errors() {
-        let figure = arc_figure(
-            &array![[1.0, 2.0], [3.0, 4.0]],
-            &KMesh::new([2, 2]).unwrap(),
-        );
+    fn plotting_reports_render_and_pdf_write_errors_after_data_is_complete() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rustb-pdf-errors-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let name = dir.to_str().unwrap();
+        let surface = asymmetric_surface();
+        let path = surface.kpath(&array![[0.], [1.]], 2)?;
+        let energy = EnergyGrid::new(-1., 1., 2)?;
+        // The bundled font cannot render this label; all tables survive.
         assert!(matches!(
-            render(&figure, &mut Command::new("/missing/rustb-gnuplot")),
+            surface.show_surf_state(name, &path, &["G", "界"], &energy),
+            Err(TbError::Other(_))
+        ));
+        for suffix in ["l", "r", "bulk"] {
+            let table = fs::read_to_string(dir.join(format!("dos.surf_{suffix}")))?;
+            assert_eq!(table.split_whitespace().count(), 12);
+        }
+        fs::create_dir(dir.join("surf_state_l.pdf"))?;
+        assert!(matches!(
+            surface.show_surf_state(name, &path, &["G", "M"], &energy),
             Err(TbError::Io(_))
         ));
-        let error = render(
-            &figure,
-            Command::new("sh")
-                .arg("-c")
-                .arg("cat >/dev/null; echo deliberate-plot-error >&2; exit 7"),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("deliberate-plot-error"));
+        assert!(matches!(
+            surface_for_k_path().show_arc_state(name, &KMesh::new([2, 3])?, 0.),
+            Err(TbError::Io(_))
+        ));
+        assert_eq!(fs::read_to_string(dir.join("arc.dat"))?.lines().count(), 7);
+        assert!(!dir.join("surf_state_r.pdf").exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     fn surface_for_k_path() -> SurfGreen {
@@ -1189,6 +1081,10 @@ mod tests {
         )
         .unwrap();
         model.set_hop(1.0, 0, 0, &array![0, 0, 1], None).unwrap();
+        // A complex in-plane hopping distinguishes k and -k in the arc table.
+        model
+            .set_hop(Complex::new(0.37, 0.21), 0, 0, &array![1, 1, 0], None)
+            .unwrap();
         SurfGreen::from_model(&model, 2, 1e-3, None).unwrap()
     }
 

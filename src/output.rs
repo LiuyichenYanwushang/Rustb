@@ -39,7 +39,7 @@
 //! silicon.output_poscar("target/example-output/")?;
 //! silicon.output_xyz("target/example-output/", "seedname")?;
 //!
-//! // Heat maps render a 2D array through gnuplot.
+//! // Heat maps use the first index for x and the second for y.
 //! draw_heatmap(&arr2(&[[1.0, 2.0], [3.0, 4.0]]), "target/example-output/heatmap.pdf")?;
 //! # Ok(())
 //! # }
@@ -505,13 +505,14 @@ pub(crate) fn write_poscar(path: &str, lat: &Array2<f64>, atoms: &[Atom]) -> Res
     Ok(())
 }
 
-/// Render a two-dimensional heatmap to a PDF using gnuplot.
-/// Both axes need at least two samples. NaNs may mask individual cells.
+/// Render `data[(x, y)]` to a heatmap (PDF by default, or `.svg`/`.png`).
+/// Both axes need at least two samples, with `(0, 0)` at the lower left.
+/// NaNs mask individual cells; at least one value must be finite.
 pub fn draw_heatmap<A: Data<Elem = f64>>(data: &ArrayBase<A, Ix2>, name: &str) -> Result<()> {
-    use gnuplot::{AutoOption::Fix, AxesCommon, Figure, RAINBOW};
-    let (height, width) = data.dim();
-    if height < 2
-        || width < 2
+    use crate::plot::{Heatmap, heatmap, save_svg};
+    let (nx, ny) = data.dim();
+    if nx < 2
+        || ny < 2
         || !data.iter().any(|x| x.is_finite())
         || data.iter().any(|x| x.is_infinite())
     {
@@ -524,19 +525,9 @@ pub fn draw_heatmap<A: Data<Elem = f64>>(data: &ArrayBase<A, Ix2>, name: &str) -
         || name.contains('`')
         || name.chars().any(char::is_control)
     {
-        return Err(TbError::Other("invalid gnuplot output path".into()));
+        return Err(TbError::Other("invalid heatmap output path".into()));
     }
-    let mut fg = Figure::new();
-    let axes = fg.axes2d();
-    axes.set_title("Heatmap", &[]);
-    axes.set_cb_label("Values", &[]);
-    axes.set_palette(RAINBOW);
-    axes.image(data.t().iter(), width, height, None, &[]);
-    axes.set_x_range(Fix(0.0), Fix((height - 1) as f64));
-    axes.set_y_range(Fix(0.0), Fix((width - 1) as f64));
-    axes.set_aspect_ratio(Fix(1.0));
-    fg.set_terminal("pdfcairo", name);
-    crate::plot::render(&fg, &mut std::process::Command::new("gnuplot"))
+    save_svg(&heatmap(data, Heatmap::Values)?, name.as_ref())
 }
 
 #[cfg(test)]
@@ -549,7 +540,25 @@ mod tests {
         assert!(draw_heatmap(&Array2::zeros((0, 2)), "unused").is_err());
         assert!(draw_heatmap(&Array2::zeros((2, 1)), "unused").is_err());
         assert!(draw_heatmap(&Array2::from_elem((2, 2), f64::NAN), "unused").is_err());
-        assert!(draw_heatmap(&Array2::ones((2, 2)), "").is_err());
+        assert!(draw_heatmap(&array![[0., 1.], [2., f64::INFINITY]], "unused").is_err());
+        for invalid in ["", "|pipe", "bad`name", "bad\nname"] {
+            assert!(draw_heatmap(&Array2::ones((2, 2)), invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn heatmap_writes_masked_cells_as_a_pdf_image() -> Result<()> {
+        let output = std::env::temp_dir().join(format!("rustb-heatmap-{}.pdf", std::process::id()));
+        draw_heatmap(
+            &array![[7., 7.], [7., f64::NAN]].t(),
+            output.to_str().unwrap(),
+        )?;
+        let bytes = std::fs::read(&output)?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.starts_with("%PDF-") && pdf.trim_end().ends_with("%%EOF"));
+        assert!(pdf.contains("/Subtype /Image") && pdf.contains("/SMask"));
+        std::fs::remove_file(output)?;
+        Ok(())
     }
 
     #[test]

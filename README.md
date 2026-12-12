@@ -31,8 +31,8 @@ allocators `mimalloc` and `jemalloc` are mutually exclusive.
 ## Quick start: graphene
 
 Put this in `src/main.rs` and run `cargo run --release`. The two spinless
-π bands should meet at zero energy at K. The last call uses gnuplot with the
-`pdfcairo` terminal; omit it if you only need the arrays.
+π bands should meet at zero energy at K. The last call plots in-process with
+Rust crates. No plotting program, display server or system font is required.
 
 ```rust
 use Rustb::prelude::*;
@@ -67,7 +67,12 @@ fn main() -> Result<()> {
 ```
 
 `plot::bands` plots the supplied columns without solving again. It writes
-`BAND.dat`, `KLABELS`, `print.py` and `plot.pdf` in the output directory.
+`BAND.dat`, `KLABELS`, `print.py` and a vector `plot.pdf` in the output directory.
+`print.py` is an optional alternative, not part of rendering. For just an image,
+use `plot::Axes::default().bands(&path, &bands, &labels, "bands.svg")?`.
+The file extension selects SVG, PNG or PDF. The same axes support `spin_bands`,
+`line` and `points`; `plot::wannier_centres` draws Wilson phases. PDF and PNG
+use the bundled [DejaVu Serif font](src/plot/FONT-LICENSE).
 The DOS is a k-point average of normalized Gaussians; `0.08` is the standard
 deviation in eV. Integrating over a sufficiently wide, well-resolved grid
 counts the bands, with no implicit spin factor.
@@ -287,7 +292,9 @@ threaded by one flux quantum `h/e`, i.e. `1/16` per primitive cell.
 
 `model.show_fermi_surface(&mesh, ef, name)?` takes a `KMesh<DIM>` in 2D/3D;
 `model.show_fermi_surface_plane(&plane, ef, name)?` takes a `KPlane<3>` for a
-3D slice. The 3D surface plot uses gnuplot 5.4+ polygons.
+3D slice. The native 3D surface plot projects independent triangles. Dense
+surfaces use a raster layer with vector axes; the full triangle table is
+always written. Use BXSF or FRMSF for interactive viewing and large meshes.
 The 3D exporters still take counts: `model.write_bxsf(&[40, 40, 40], ef, name)?`
 records `ef` in the header, while `Rustb::write_spin_frmsf(&up, &down, &[40, 40, 40], ef, name)?`
 subtracts the common Fermi energy and labels the channels +1 and −1.

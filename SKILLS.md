@@ -447,8 +447,34 @@ reciprocal metric **without** `2π`; malformed or singular lattices are errors.
 It plots it as supplied without diagonalizing, shifting or sorting. Give one
 nonempty label per node (`&[&str]`); avoid control characters, double quotes,
 backslashes and backticks. The output directory receives `BAND.dat`, `KLABELS`,
-`print.py` and `plot.pdf`. The PDF requires gnuplot with `pdfcairo`; if only
-gnuplot fails, the tables and Matplotlib script are still available.
+`print.py` and `plot.pdf`. Rustb writes the data and optional Matplotlib script
+first and never runs the script. All plotting works without external programs.
+
+To save just a figure, supply a filename in an existing directory. `.svg` and
+`.png` select those formats; otherwise the output is PDF. PDF and PNG use
+bundled DejaVu Serif; SVG viewers may substitute fonts. Use plain Unicode within
+the font's repertoire, not TeX. For CJK labels or scatter plots approaching
+one million points (the converter's SVG node limit), write standalone SVG.
+The default band label is `E (eV)`.
+
+```rust
+let zoom = plot::Axes { y_range: Some((-1., 1.)), ..Default::default() };
+zoom.bands(&path, &bands, &labels, "zoom.svg")?;
+// For a collinear pair on one path (up red, down blue):
+zoom.spin_bands(&path, &up, &down, &labels, "spins.pdf")?;
+let axes = plot::Axes { x_label: "E (eV)", y_label: "DOS", ..Default::default() };
+axes.line(&x, &y, "dos.png")?;   // paired &[f64]; NaNs break the curve
+axes.points(&x, &y, "samples.pdf")?;
+plot::wannier_centres(&wcc, "wcc.pdf")?; // (n_occ, n_loop), radians
+```
+
+`Axes` also accepts `x_range`, `title`, `square` and `x_ticks`/`y_ticks`
+(position/label pairs). Wannier plots use transverse path fraction `t` from
+0 to 1 along `k_start + t * dir_1`, with vertical phases modulo `2π`.
+`draw_heatmap` treats index 0 as x and index 1 as y,
+masks NaNs and embeds the color layer as an image under vector axes in
+PDF/SVG. Use these formats to inspect fine peaks: the PNG data rectangle
+is 1920 × 1920 pixels and may miss features narrower than a pixel.
 
 ### One k-point and Bloch Hamiltonian
 
@@ -1390,7 +1416,7 @@ model_3d.show_fermi_surface_plane(&plane, ef, "fermi_slice")?;
 ```
 
 For large 3D meshes prefer XCrySDen or FermiSurfer data over rendering a
-3D plot (gnuplot 5.4+). The writers take **mesh counts** (`&[usize; 3]`) and a filename
+3D plot (a static projection of independent triangles). The writers take **mesh counts** (`&[usize; 3]`) and a filename
 prefix. Given a validated `CollinearModel<3>` named `pair`:
 
 ```rust
@@ -2404,6 +2430,6 @@ RUSTDOCFLAGS="--html-in-header docs-header.html" cargo doc --no-deps --features 
 ```
 
 Use release mode for numerical tests. To include the optional symmetry APIs,
-use `--features openblas-system,cryspglib`. Several tests and examples require
-gnuplot with `pdfcairo`. Look in `target/test-output/` for test artifacts and
+use `--features openblas-system,cryspglib`. Plotting works headlessly.
+Look in `target/test-output/` for test artifacts and
 `target/example-output/` for generated example files.
