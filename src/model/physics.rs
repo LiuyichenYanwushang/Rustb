@@ -421,18 +421,33 @@ pub(crate) fn density_of_states(
     let grid = energy.values();
     let mut dos = Array1::zeros(grid.len());
     let peak = (2.0 * PI).sqrt().recip() / sigma;
+    // exp(-39²/2) < 2^-1075: the unscaled term rounds to zero even with
+    // subnormals. For broad peaks a single bound avoids testing every term.
+    const ZERO_TAIL: f64 = 39.0;
+    let largest = bands.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
     // Independent energy bins keep the summation order fixed across thread counts.
     Zip::from(&mut dos).and(grid).par_for_each(|density, &e| {
         let mut sum = 0.0;
-        for &centre in bands {
-            let difference = e - centre;
-            let delta = if difference.is_finite() {
-                difference / sigma
-            } else {
-                // Opposite finite extremes can overflow before division.
-                e / sigma - centre / sigma
-            };
-            sum += (-0.5 * delta * delta).exp();
+        if (e.abs() + largest) / sigma < ZERO_TAIL {
+            // The finite upper bound also rules out subtraction overflow.
+            for &centre in bands {
+                let delta = (e - centre) / sigma;
+                sum += (-0.5 * delta * delta).exp();
+            }
+        } else {
+            for &centre in bands {
+                let difference = e - centre;
+                let delta = if difference.is_finite() {
+                    difference / sigma
+                } else {
+                    // Opposite finite extremes can overflow before division.
+                    e / sigma - centre / sigma
+                };
+                if delta.abs() >= ZERO_TAIL {
+                    continue; // NaNs still reach the final finite check.
+                }
+                sum += (-0.5 * delta * delta).exp();
+            }
         }
         *density = sum / bands.nrows() as f64 * peak;
     });
@@ -549,6 +564,61 @@ mod tests {
             model.dos(&mesh, &same, 0.25),
             Err(TbError::InvalidEnergyRange { .. })
         ));
+    }
+
+    #[test]
+    fn dos_matches_untruncated_scalar_sum_bit_for_bit() {
+        fn check(bands: &Array2<f64>, grid: &EnergyGrid, sigma: f64) {
+            validate_dos(grid, sigma).unwrap();
+            let (_, dos) = density_of_states(bands, grid, sigma).unwrap();
+            let peak = (2.0 * PI).sqrt().recip() / sigma;
+            for (&e, &density) in grid.iter().zip(&dos) {
+                let mut sum = 0.0;
+                for &centre in bands {
+                    let difference = e - centre;
+                    let delta = if difference.is_finite() {
+                        difference / sigma
+                    } else {
+                        e / sigma - centre / sigma
+                    };
+                    sum += (-0.5 * delta * delta).exp();
+                }
+                let expected = sum / bands.nrows() as f64 * peak;
+                assert_eq!(
+                    density.to_bits(),
+                    expected.to_bits(),
+                    "e={e}, sigma={sigma}"
+                );
+            }
+        }
+
+        // At e=0 and sigma=0.01 the two small terms round away only when
+        // accumulated separately after the unit term.
+        let bands = array![[0.0, 0.086, 0.086], [-1.0, 0.75, 1.5]];
+        let grid = EnergyGrid::new(-2.0, 2.0, 129).unwrap();
+        for sigma in [f64::MIN_POSITIVE / 8.0, 0.01, 0.06, 2.0, f64::MAX] {
+            check(&bands, &grid, sigma);
+            check(&bands.clone().slice_move(s![.., ..;-1]), &grid, sigma);
+        }
+
+        // Three subnormal terms at ±38.6 widths survive normalization together.
+        let tails = EnergyGrid::new(-39.0, 39.0, 781).unwrap();
+        check(&Array2::zeros((1, 3)), &tails, 1.0);
+        let huge = EnergyGrid::new(1e308, 1.2e308, 3).unwrap();
+        check(&array![[-f64::MAX, -1e308]], &huge, f64::MAX);
+    }
+
+    #[test]
+    fn dos_rejects_nan_and_overflow_after_normalization() {
+        let grid = EnergyGrid::new(0.0, 1.0, 2).unwrap();
+        let sigma = f64::MIN_POSITIVE / 8.0;
+        validate_dos(&grid, sigma).unwrap(); // One peak fits, but two do not.
+        for bands in [array![[f64::NAN]], array![[0.0, 0.0]]] {
+            assert!(matches!(
+                density_of_states(&bands, &grid, sigma),
+                Err(TbError::Other(_))
+            ));
+        }
     }
 
     #[test]

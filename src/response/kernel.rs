@@ -7,8 +7,8 @@
 //!
 //! | Function | Denominator | Returns |
 //! |----------|-------------|---------|
-//! | `eval_berry_kernel` | $\Delta_{nm}^2 + \eta^2$ | $(g_n, \Omega_n)$ per band (all bands) |
-//! | `eval_berry_band_at_lam_buf` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ (single band at barycentrics) |
+//! | `vertex_berry` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ at one vertex |
+//! | `berry_quadrature` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ at all points of a clipped simplex |
 //! | `eval_berry_complex_at_lam_buf` | $\Delta_{nm}^2 + \eta^2$ | $(g_n, \Omega_n)$ (single band) |
 //! | `eval_intrinsic_G_at_lam` | $\Delta_{nm}^3$ | $G^{ij}_n$ (single band, no $\eta$) |
 //! | `eval_optical_kernel` | $\Delta_{nm}(\Delta_{nm}+\omega+i\eta)$ | $\sum_{nm} -i(f_n-f_m)K_{nm}/{\rm denom}$ |
@@ -26,7 +26,7 @@ use num_complex::Complex;
 use crate::thermodynamics::{Occupation, fermi_derivative_from_width, fermi_from_width};
 
 use super::quadrature::*;
-use super::types::TrackedSimplex;
+use super::types::{TrackedSimplex, VertexKernel};
 
 // ── Fermi functions ─────────────────────────────────────────────────────
 
@@ -60,90 +60,90 @@ pub(crate) fn fermi_deriv(e: f64, mu: f64, thermal_width: f64) -> f64 {
 
 // ── Berry / QGT kernel ──────────────────────────────────────────────────
 
-/// Evaluate `G_n = Σ_{m≠n} K_nm / ((E_n−E_m)² + η²)` at one quadrature point.
-///
-/// Returns per‑band `(metric_n, berry_n)` where
-/// `g_n = Re G_n`, `Ω_n = −2 Im G_n`.
-pub(crate) fn eval_berry_kernel(
-    band_q: &[f64],
-    k_ab_q: &Array2<Complex<f64>>,
-    eta: f64,
-    nsta: usize,
-) -> (Array1<f64>, Array1<f64>) {
-    let mut metric = Array1::<f64>::zeros(nsta);
-    let mut berry = Array1::<f64>::zeros(nsta);
-    let eta2 = eta * eta;
-    for n in 0..nsta {
-        let mut g_sum = Complex::new(0.0, 0.0);
-        for m in 0..nsta {
-            if m == n {
-                continue;
-            }
-            let de = band_q[n] - band_q[m];
-            let denom = de * de + eta2;
-            if denom < 1e-30 {
-                continue;
-            }
-            g_sum += k_ab_q[[n, m]] / denom;
+/// Fully occupied bands need only the imaginary part at the vertices.
+pub(crate) fn vertex_berry(vertex: &VertexKernel, n: usize, eta: f64) -> f64 {
+    let en = vertex.band[n];
+    let mut sum = 0.0;
+    for (m, (&em, k)) in vertex.band.iter().zip(vertex.k_ab.row(n)).enumerate() {
+        let gap = en - em;
+        let denom = gap * gap + eta * eta;
+        if m == n || denom < 1e-30 {
+            continue;
         }
-        metric[n] = g_sum.re;
-        berry[n] = -2.0 * g_sum.im;
+        sum += k.im / denom;
     }
-    (metric, berry)
+    -2.0 * sum
 }
 
-/// Evaluate $\Omega_n$ for a single band at one quadrature point.
-///
-/// Interpolates vertex gaps $E_n-E_m$ and $K_{nm}$ at barycentric coords `lam`,
-/// then computes $\Omega_n = -2\\,\mathrm{Im}\sum_{m\ne n} K_{nm}/(\Delta_{nm}^2+\eta^2)$.
-/// Reuses caller-provided buffers and computes only the requested band.
-#[inline]
-pub(crate) fn eval_berry_band_at_lam_buf(
+/// One interband transition, shared by all cuts of band n in this simplex.
+/// Interpolate vertex gaps, not separately rounded absolute energies.
+pub(crate) struct BerryTransition<const NV: usize> {
+    gap: [f64; NV],
+    imag: [f64; NV],
+}
+
+pub(crate) fn prepare_berry_row<const NV: usize>(
+    vertices: [&VertexKernel; NV],
     n: usize,
-    bands: &[&[f64]],
-    kmats: &[&Array2<Complex<f64>>],
-    lam: &[f64],
+    row: &mut Vec<BerryTransition<NV>>,
+) {
+    row.clear();
+    for m in 0..vertices[0].band.len() {
+        if m != n {
+            row.push(BerryTransition {
+                gap: vertices.map(|v| v.band[n] - v.band[m]),
+                imag: vertices.map(|v| v.k_ab[[n, m]].im),
+            });
+        }
+    }
+}
+
+/// Evaluate the triangle/tetrahedron rule in parallel SIMD lanes, one per
+/// quadrature point. Each lane still sums vertices and bands in input order.
+pub(crate) fn berry_quadrature<const NV: usize>(
+    row: &[BerryTransition<NV>],
+    lambda: &[[f64; NV]; NV],
     eta: f64,
-    nsta: usize,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
-) -> f64 {
-    e_buf[..nsta].fill(0.0);
-    k_buf[..nsta].fill(Complex::new(0.0, 0.0));
-    for v in 0..bands.len() {
-        let lv = lam[v];
-        if lv == 0.0 {
-            continue;
+) -> [f64; NV] {
+    let mut sum = [0.0; NV];
+    for transition in row {
+        let mut gap = [0.0; NV];
+        let mut imag = [0.0; NV];
+        for v in 0..NV {
+            for q in 0..NV {
+                let w = lambda[q][v];
+                // A zero-weight vertex can have an overflowing gap.
+                gap[q] += if w == 0.0 { 0.0 } else { transition.gap[v] * w };
+                imag[q] += if w == 0.0 {
+                    0.0
+                } else {
+                    transition.imag[v] * w
+                };
+            }
         }
-        for m in 0..nsta {
-            // Interpolate the gap, not two large absolute energies whose
-            // separately rounded sums can erase a representable splitting.
-            e_buf[m] += (bands[v][n] - bands[v][m]) * lv;
-        }
-    }
-    for v in 0..kmats.len() {
-        let lv = lam[v];
-        if lv == 0.0 {
-            continue;
-        }
-        for m in 0..nsta {
-            k_buf[m] += kmats[v][[n, m]] * lv;
+        for q in 0..NV {
+            let denom = gap[q] * gap[q] + eta * eta;
+            sum[q] += if denom < 1e-30 { 0.0 } else { imag[q] / denom };
         }
     }
-    let eta2 = eta * eta;
-    let mut g_sum = Complex::new(0.0, 0.0);
-    for m in 0..nsta {
-        if m == n {
-            continue;
+    sum.map(|value| -2.0 * value)
+}
+
+/// The independent columns of a contiguous kernel row can use packed
+/// multiply/add. Do not assume a particular layout after band tracking.
+#[inline]
+fn add_weighted_row(dst: &mut [Complex<f64>], mat: &Array2<Complex<f64>>, n: usize, w: f64) {
+    let row = mat.row(n);
+    debug_assert_eq!(dst.len(), row.len());
+    if let Some(src) = row.as_slice() {
+        for (y, &x) in dst.iter_mut().zip(src) {
+            *y += x * w;
         }
-        let de = e_buf[m];
-        let denom = de * de + eta2;
-        if denom < 1e-30 {
-            continue;
+    } else {
+        for (y, &x) in dst.iter_mut().zip(row) {
+            *y += x * w;
         }
-        g_sum += k_buf[m] / denom;
     }
-    -2.0 * g_sum.im
 }
 
 /// Evaluate $G_n = \Sigma_{m\ne n} K_{nm} / (\Delta_{nm}^2 + \eta^2)$
@@ -168,20 +168,12 @@ pub(crate) fn eval_berry_complex_at_lam_buf(
         if lv == 0.0 {
             continue;
         }
-        for m in 0..nsta {
-            // Interpolate the gap, not two large absolute energies whose
-            // separately rounded sums can erase a representable splitting.
-            e_buf[m] += (bands[v][n] - bands[v][m]) * lv;
+        // Subtract before interpolation to preserve small gaps at large offsets.
+        let en = bands[v][n];
+        for (gap, &em) in e_buf[..nsta].iter_mut().zip(&bands[v][..nsta]) {
+            *gap += (en - em) * lv;
         }
-    }
-    for v in 0..kmats.len() {
-        let lv = lam[v];
-        if lv == 0.0 {
-            continue;
-        }
-        for m in 0..nsta {
-            k_buf[m] += kmats[v][[n, m]] * lv;
-        }
+        add_weighted_row(&mut k_buf[..nsta], kmats[v], n, lv);
     }
     let eta2 = eta * eta;
     let mut g_sum = Complex::new(0.0, 0.0);
@@ -243,56 +235,70 @@ pub(crate) fn eval_intrinsic_G_at_lam(
     g_sum
 }
 
-/// Evaluate $G^{ab}_n$, $G^{bc}_n$, $G^{ac}_n$ in one fused pass.
-///
-/// Interpolates $E_m$ once, then computes the three G components
-/// reusing the same energy interpolation and caller-provided buffers.
-#[inline]
-pub(crate) fn eval_intrinsic_G3_at_lam_buf(
+/// One column of the three intrinsic kernel rows at a simplex vertex.
+/// Packed once per active band, then streamed in m order for every cut.
+pub(crate) struct IntrinsicTerm {
+    pub energy: f64,
+    pub kernels: [Complex<f64>; 3], // ab, bc, ac
+}
+
+pub(crate) fn prepare_intrinsic_row<const NV: usize>(
+    vertices: [&VertexKernel; NV],
     n: usize,
-    bands: &[&[f64]],
-    kmat_ab: &[&Array2<Complex<f64>>],
-    kmat_bc: &[&Array2<Complex<f64>>],
-    kmat_ac: &[&Array2<Complex<f64>>],
-    lam: &[f64],
-    nsta: usize,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
-) -> (f64, f64, f64) {
-    // Interpolate energies + all three K rows in one pass.
-    e_buf[..nsta].fill(0.0);
-    let (k_ab_row, rest) = k_buf.split_at_mut(nsta);
-    let (k_bc_row, k_ac_row) = rest.split_at_mut(nsta);
-    k_ab_row.fill(Complex::new(0.0, 0.0));
-    k_bc_row.fill(Complex::new(0.0, 0.0));
-    k_ac_row.fill(Complex::new(0.0, 0.0));
-    for v in 0..bands.len() {
-        let lv = lam[v];
-        if lv == 0.0 {
-            continue;
-        }
-        for m in 0..nsta {
-            e_buf[m] += bands[v][m] * lv;
-            k_ab_row[m] += kmat_ab[v][[n, m]] * lv;
-            k_bc_row[m] += kmat_bc[v][[n, m]] * lv;
-            k_ac_row[m] += kmat_ac[v][[n, m]] * lv;
+    row: &mut Vec<[IntrinsicTerm; NV]>,
+) {
+    row.clear();
+    row.extend((0..vertices[0].band.len()).map(|m| {
+        vertices.map(|v| {
+            let nl = v.nonlinear.as_ref().expect("nonlinear primitives required");
+            IntrinsicTerm {
+                energy: v.band[m],
+                kernels: [v.k_ab[[n, m]], nl.k_bc[[n, m]], nl.k_ac[[n, m]]],
+            }
+        })
+    }));
+}
+
+/// Interpolate and validate one column at a time, without writing and
+/// rereading three scratch rows. Unlike Berry, the intrinsic gap cutoff
+/// is applied after interpolating both absolute energies.
+#[inline]
+pub(crate) fn intrinsic_g3<const NV: usize>(
+    row: &[[IntrinsicTerm; NV]],
+    n: usize,
+    lam: &[f64; NV],
+) -> [f64; 3] {
+    let mut en = 0.0;
+    for (vertex, &w) in row[n].iter().zip(lam) {
+        if w != 0.0 {
+            en += vertex.energy * w;
         }
     }
-    let en = e_buf[n];
-    let mut g_ab = 0.0f64;
-    let mut g_bc = 0.0f64;
-    let mut g_ac = 0.0f64;
-    for m in 0..nsta {
-        if m == n {
-            continue;
+    let mut g = [0.0; 3];
+    for (m, terms) in row.iter().enumerate() {
+        let mut em = 0.0;
+        let mut k = [Complex::new(0.0, 0.0); 3];
+        for (vertex, &w) in terms.iter().zip(lam) {
+            if w != 0.0 {
+                em += vertex.energy * w;
+                for (dst, src) in k.iter_mut().zip(vertex.kernels) {
+                    *dst += src * w;
+                }
+            }
         }
-        let de = en - e_buf[m];
-        let inv_de3 = intrinsic_inverse_gap(de).powi(3);
-        g_ab += k_ab_row[m].re * inv_de3;
-        g_bc += k_bc_row[m].re * inv_de3;
-        g_ac += k_ac_row[m].re * inv_de3;
+        // Include the diagonal and imaginary components in the overflow check.
+        let gap = en - em;
+        if !gap.is_finite() || k.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+            return [f64::NAN; 3];
+        }
+        if m != n {
+            let inv_de3 = intrinsic_inverse_gap(gap).powi(3);
+            for (sum, x) in g.iter_mut().zip(k) {
+                *sum += x.re * inv_de3;
+            }
+        }
     }
-    (g_ab, g_bc, g_ac)
+    g
 }
 
 // ── Optical kernel ──────────────────────────────────────────────────────
@@ -398,7 +404,7 @@ fn eval_optical_kernel_with_occupations(
 /// divided derivative) are computed once and reused across `frequencies`;
 /// each output spectrum still accumulates n,m contributions in the same
 /// order as repeated scalar calls.
-fn eval_optical_kernel_occupations_many(
+pub(crate) fn eval_optical_kernel_occupations_many(
     band_q: &[f64],
     occupations: &[f64],
     k_ab_q: &Array2<Complex<f64>>,
@@ -452,38 +458,56 @@ fn eval_optical_kernel_occupations_many(
 
 // ── Quadrature over single simplex ──────────────────────────────────────
 
+/// Reused for the whole mesh; no allocations per simplex or quadrature point.
+pub(crate) struct GeometryQuadratureBuffers {
+    energies: Vec<f64>,
+    gaps: Vec<f64>,
+    row_kernel: Vec<Complex<f64>>,
+    metric: Vec<f64>,
+    berry: Vec<f64>,
+}
+
+impl GeometryQuadratureBuffers {
+    pub(crate) fn new(nsta: usize, samples: usize) -> Self {
+        Self {
+            energies: vec![0.0; nsta],
+            gaps: vec![0.0; nsta],
+            row_kernel: vec![Complex::default(); nsta],
+            metric: vec![0.0; samples],
+            berry: vec![0.0; samples],
+        }
+    }
+}
+
 /// Occupation-weighted Berry curvature and quantum metric on one simplex.
 pub(crate) fn quadrature_occupied_geometry_simplex<const NV: usize>(
     sim: &TrackedSimplex<'_, NV>,
     eta: f64,
-    chemical_potentials: &Array1<f64>,
-    occupation: Occupation,
-) -> (Array1<f64>, Array1<f64>) {
+    occupations: &[(Occupation, f64)],
+    buffers: &mut GeometryQuadratureBuffers,
+    total_g: &mut Array1<f64>,
+    total_o: &mut Array1<f64>,
+) {
     let dimension = NV - 1;
     let nsta = sim.vertices[0].band.len();
-    let bands: [&[f64]; NV] =
-        std::array::from_fn(|vertex| sim.vertices[vertex].band.as_slice().unwrap());
-    let kernels: [&Array2<Complex<f64>>; NV] =
-        std::array::from_fn(|vertex| &sim.vertices[vertex].k_ab);
-    let mut metric = Array1::<f64>::zeros(chemical_potentials.len());
-    let mut berry = Array1::<f64>::zeros(chemical_potentials.len());
-
-    let mut gaps = vec![0.0; nsta];
-    let mut row_kernel = vec![Complex::new(0.0, 0.0); nsta];
+    let bands = sim.vertices.map(|v| v.band.as_slice().unwrap());
+    let kernels = sim.vertices.map(|v| &v.k_ab);
+    let GeometryQuadratureBuffers {
+        energies,
+        gaps,
+        row_kernel,
+        metric,
+        berry,
+    } = buffers;
+    metric.fill(0.0);
+    berry.fill(0.0);
     let mut accumulate = |lambda: &[f64], weight: f64| {
-        let energies = bary_interp_band_refs(&bands, lambda, nsta);
+        bary_interp_band_refs_into(&bands, lambda, nsta, energies);
         for band in 0..nsta {
             let (metric_n, berry_n) = eval_berry_complex_at_lam_buf(
-                band,
-                &bands,
-                &kernels,
-                lambda,
-                eta,
-                nsta,
-                &mut gaps,
-                &mut row_kernel,
+                band, &bands, &kernels, lambda, eta, nsta, gaps, row_kernel,
             );
-            for (index, &mu) in chemical_potentials.iter().enumerate() {
+            for (index, &(occupation, mu)) in occupations.iter().enumerate() {
                 let f = occupation.value_unchecked(energies[band], mu);
                 metric[index] += weight * f * metric_n;
                 berry[index] += weight * f * berry_n;
@@ -500,7 +524,10 @@ pub(crate) fn quadrature_occupied_geometry_simplex<const NV: usize>(
             accumulate(&TET_QUAD_PTS_4[index], TET_QUAD_WTS_4[index]);
         }
     }
-    (metric * sim.volume, berry * sim.volume)
+    for index in 0..occupations.len() {
+        total_g[index] += metric[index] * sim.volume;
+        total_o[index] += berry[index] * sim.volume;
+    }
 }
 
 /// Reusable scratch buffers for one optical quadrature point.
@@ -582,6 +609,101 @@ pub(crate) fn quadrature_optical_simplex<const NV: usize>(
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn packed_berry_points_match_scalar_rows_including_zero_weights() {
+        fn check<const NV: usize>(mut rule: [[f64; NV]; NV]) {
+            // Non-symmetric, column-major matrices expose accidental transposes.
+            // Include an exactly degenerate pair and a gap near the cutoff.
+            let vertices: [_; NV] = std::array::from_fn(|v| VertexKernel {
+                band: array![0., 0., 1e-15, 0.7 + v as f64, -0.2 * v as f64],
+                k_ab: Array2::from_shape_fn((5, 5).f(), |(i, j)| {
+                    Complex::new(0.3, (i * 5 + j) as f64 - 2.7 * v as f64)
+                }),
+                nonlinear: None,
+            });
+            rule[0] = [0.; NV];
+            rule[0][1] = 1.;
+            let bands = vertices.each_ref().map(|v| v.band.as_slice().unwrap());
+            let kernels = vertices.each_ref().map(|v| &v.k_ab);
+            let mut row = Vec::new();
+            for n in 0..5 {
+                prepare_berry_row(vertices.each_ref(), n, &mut row);
+                for eta in [0., 0.05] {
+                    let packed = berry_quadrature(&row, &rule, eta);
+                    for (q, lam) in rule.iter().enumerate() {
+                        let (_, expected) = eval_berry_complex_at_lam_buf(
+                            n,
+                            &bands,
+                            &kernels,
+                            lam,
+                            eta,
+                            5,
+                            &mut [0.; 5],
+                            &mut [Complex::default(); 5],
+                        );
+                        assert_eq!(packed[q].to_bits(), expected.to_bits());
+                    }
+                    assert_eq!(packed[0], vertex_berry(&vertices[1], n, eta));
+                }
+            }
+        }
+        check(TRI_QUAD_PTS_3);
+        check(TET_QUAD_PTS_4);
+        let row = [BerryTransition {
+            gap: [f64::INFINITY, 1., 2.],
+            imag: [4., 2., 3.],
+        }];
+        assert_eq!(berry_quadrature(&row, &[[0., 1., 0.]; 3], 0.), [-4.; 3]);
+
+        // A 2 eV splitting at 2^53 is one ULP. Interpolating the absolute
+        // energies first could erase it even for three identical vertices.
+        let origin = (1_u64 << 53) as f64;
+        let vertex = VertexKernel {
+            band: array![origin, origin + 2.],
+            k_ab: Array2::from_elem((2, 2), Complex::new(0., -2.)),
+            nonlinear: None,
+        };
+        let mut packed = Vec::new();
+        prepare_berry_row([&vertex; 3], 0, &mut packed);
+        assert_eq!(berry_quadrature(&packed, &[[1. / 3.; 3]; 3], 0.), [1.; 3]);
+    }
+
+    #[test]
+    fn packed_intrinsic_matches_three_scalar_sums_and_checks_the_diagonal() {
+        let bands = [0., 1., 2.].map(|v| vec![0., INTRINSIC_GAP_TOL, 1.1e-10, 1. + v, -0.3 - v]);
+        let matrices = [0.3, -2.1, 4.5].map(|scale| {
+            [0., 1., 2.].map(|v| {
+                Array2::from_shape_fn((5, 5).f(), |(i, j)| {
+                    Complex::new(scale * (v + (5 * i + j) as f64), v - 1.)
+                })
+            })
+        });
+        let vertices: [_; 3] = std::array::from_fn(|v| VertexKernel {
+            band: Array1::from_vec(bands[v].clone()),
+            k_ab: matrices[0][v].clone(),
+            nonlinear: Some(crate::response::types::NonlinearKernel {
+                k_bc: matrices[1][v].clone(),
+                k_ac: matrices[2][v].clone(),
+                vdiag: Array1::zeros(5),
+                vdiag_a: Array1::zeros(5),
+                vdiag_b: Array1::zeros(5),
+            }),
+        });
+        let mut row = Vec::new();
+        for n in 0..5 {
+            prepare_intrinsic_row(vertices.each_ref(), n, &mut row);
+            for lam in [[1., 0., 0.], [0.2, 0.3, 0.5]] {
+                let expected = matrices
+                    .each_ref()
+                    .map(|k| eval_intrinsic_G_at_lam(n, &bands, k, &lam, 5));
+                assert_eq!(intrinsic_g3(&row, n, &lam), expected);
+            }
+            row[n][2].kernels[1].im = f64::INFINITY;
+            assert!(intrinsic_g3(&row, n, &[0., 0., 1.])[0].is_nan());
+            assert!(intrinsic_g3(&row, n, &[1., 0., 0.])[0].is_finite());
+        }
+    }
 
     #[test]
     fn precomputed_occupations_match_direct_kernel() {

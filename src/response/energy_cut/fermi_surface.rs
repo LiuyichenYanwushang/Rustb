@@ -5,10 +5,12 @@ use num_complex::Complex;
 use rayon::prelude::*;
 
 use super::{
-    ENERGY_CUT_EPS, FERMI_X_CUT, FERMI_X_STEPS, fermi_window_x, fixed_coords_to_array2,
-    tet_vol_from_pts, triangle_area,
+    ENERGY_CUT_EPS, ThermalQuadrature, fixed_coords_to_array2, tet_vol_from_pts,
+    thermal_quadrature, triangle_area,
 };
-use crate::response::kernel::{eval_berry_complex_at_lam_buf, eval_intrinsic_G3_at_lam_buf};
+use crate::response::kernel::{
+    IntrinsicTerm, eval_berry_complex_at_lam_buf, intrinsic_g3, prepare_intrinsic_row,
+};
 use crate::response::quadrature::{TRI_QUAD_PTS_3, TRI_QUAD_WTS_3};
 use crate::response::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d_diagavg};
 use crate::response::types::{SIMPLEX_GAP_TOL, TrackedSimplex, VertexKernel};
@@ -178,12 +180,28 @@ pub(super) fn kquad_line_cut_dipole(
     }
 }
 
+/// The same ordered midpoint rule applies to line and surface cuts.
+fn thermal_cut(
+    thermal: Option<&ThermalQuadrature>,
+    mu: f64,
+    mut cut: impl FnMut(f64) -> f64,
+) -> f64 {
+    let Some(thermal) = thermal else {
+        return cut(mu);
+    };
+    let mut sum = 0.0;
+    for &(shift, weight) in &thermal.nodes {
+        sum += weight * cut(mu + shift);
+    }
+    sum
+}
+
 /// K‑quadrature dipole accumulator (zero-clone, borrows simplex vertices).
 pub(super) fn accumulate_triangle_dipole_kquad(
     sim: &TrackedSimplex<'_, 3>,
     eta: f64,
     mu: &Array1<f64>,
-    beta: f64,
+    thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
 ) {
     let coords = fixed_coords_to_array2(&sim.coords);
@@ -212,29 +230,14 @@ pub(super) fn accumulate_triangle_dipole_kquad(
         ];
         let vdiag_v = [vdiags[0][n], vdiags[1][n], vdiags[2][n]];
 
-        if beta == 0.0 {
-            for im in 0..mu.len() {
-                acc[im] += volume_scale
-                    * kquad_line_cut_dipole(
-                        &coords, e_v, &bands, &kmats, vdiag_v, mu[im], eta, n, nsta, &mut e_buf,
-                        &mut k_buf,
-                    );
-            }
-        } else {
-            let dx = 2.0 * FERMI_X_CUT / FERMI_X_STEPS as f64;
-            for im in 0..mu.len() {
-                let mut sum = 0.0;
-                for iq in 0..FERMI_X_STEPS {
-                    let x = -FERMI_X_CUT + (iq as f64 + 0.5) * dx;
-                    let energy = mu[im] + x / beta;
-                    let rho = kquad_line_cut_dipole(
+        for im in 0..mu.len() {
+            acc[im] += volume_scale
+                * thermal_cut(thermal, mu[im], |energy| {
+                    kquad_line_cut_dipole(
                         &coords, e_v, &bands, &kmats, vdiag_v, energy, eta, n, nsta, &mut e_buf,
                         &mut k_buf,
-                    );
-                    sum += dx * fermi_window_x(x) * rho;
-                }
-                acc[im] += volume_scale * sum;
-            }
+                    )
+                });
         }
     }
 }
@@ -264,11 +267,7 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
         2,
         "energy-cut dipole currently supports 2D only"
     );
-    let beta = if thermal_width > 0.0 {
-        1.0 / thermal_width
-    } else {
-        0.0
-    };
+    let thermal = thermal_quadrature(thermal_width);
     let (nx, ny) = (k_mesh[0], k_mesh[1]);
     let inv_nx = 1.0 / nx as f64;
     let inv_ny = 1.0 / ny as f64;
@@ -285,7 +284,13 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
                     if sim.diag.min_gap < SIMPLEX_GAP_TOL {
                         local_us += 1;
                     }
-                    accumulate_triangle_dipole_kquad(sim, eta, mu, beta, &mut local_acc);
+                    accumulate_triangle_dipole_kquad(
+                        sim,
+                        eta,
+                        mu,
+                        thermal.as_ref(),
+                        &mut local_acc,
+                    );
                 }
                 (local_acc, local_us)
             },
@@ -309,18 +314,12 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
 fn kquad_line_cut_intrinsic(
     coords: &Array2<f64>,
     energy_v: [f64; 3],
-    bands: &[&[f64]],
-    kmat_ab: &[&Array2<Complex<f64>>],
-    kmat_bc: &[&Array2<Complex<f64>>],
-    kmat_ac: &[&Array2<Complex<f64>>],
+    row: &[[IntrinsicTerm; 3]],
     vdiag_c: [f64; 3],
     vdiag_a: [f64; 3],
     vdiag_b: [f64; 3],
     energy: f64,
     n: usize,
-    nsta: usize,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
     grad_norm: f64,
 ) -> f64 {
     let (best_l2, [lam0, lam1]) = line_segment(coords, energy_v, energy);
@@ -346,9 +345,7 @@ fn kquad_line_cut_intrinsic(
             (1.0 - t) * lam0[1] + t * lam1[1],
             (1.0 - t) * lam0[2] + t * lam1[2],
         ];
-        let (g_ab, g_bc, g_ac) = eval_intrinsic_G3_at_lam_buf(
-            n, bands, kmat_ab, kmat_bc, kmat_ac, &lam, nsta, e_buf, k_buf,
-        );
+        let [g_ab, g_bc, g_ac] = intrinsic_g3(row, n, &lam);
         let va = lam[0] * vdiag_a[0] + lam[1] * vdiag_a[1] + lam[2] * vdiag_a[2];
         let vb = lam[0] * vdiag_b[0] + lam[1] * vdiag_b[1] + lam[2] * vdiag_b[2];
         let vc = lam[0] * vdiag_c[0] + lam[1] * vdiag_c[1] + lam[2] * vdiag_c[2];
@@ -356,12 +353,6 @@ fn kquad_line_cut_intrinsic(
         if [g_ab, g_bc, g_ac, va, vb, vc, q]
             .iter()
             .any(|x| !x.is_finite())
-            || e_buf[..nsta]
-                .iter()
-                .any(|&e| !e.is_finite() || !(e_buf[n] - e).is_finite())
-            || k_buf[..nsta * 3]
-                .iter()
-                .any(|x| !x.re.is_finite() || !x.im.is_finite())
         {
             return f64::NAN;
         }
@@ -375,11 +366,11 @@ fn kquad_line_cut_intrinsic(
     }
 }
 
-/// K‑quadrature intrinsic accumulator (zero-clone, borrows simplex vertices).
+/// K‑quadrature intrinsic accumulator, reusing one packed row across cuts.
 pub(super) fn accumulate_triangle_intrinsic_kquad(
     sim: &TrackedSimplex<'_, 3>,
     mu: &Array1<f64>,
-    beta: f64,
+    thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
 ) {
     let coords = fixed_coords_to_array2(&sim.coords);
@@ -394,25 +385,13 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
     let nonlinear = sim
         .vertices
         .map(|v| v.nonlinear.as_ref().expect("nonlinear primitives required"));
-    let bands = sim.vertices.map(|v| v.band.as_slice().unwrap());
-    let kmat_ab = sim.vertices.map(|v| &v.k_ab);
-    let kmat_bc = nonlinear.map(|n| &n.k_bc);
-    let kmat_ac = nonlinear.map(|n| &n.k_ac);
-    let vdiag_c = nonlinear.map(|n| n.vdiag.as_slice().unwrap());
-    let vdiag_a = nonlinear.map(|n| n.vdiag_a.as_slice().unwrap());
-    let vdiag_b = nonlinear.map(|n| n.vdiag_b.as_slice().unwrap());
+    let mut row = Vec::new();
 
-    let mut e_buf = vec![0.0f64; nsta];
-    let mut k_buf = vec![Complex::new(0.0, 0.0); nsta * 3];
     for n in 0..nsta {
-        let e_v = [
-            sim.vertices[0].band[n],
-            sim.vertices[1].band[n],
-            sim.vertices[2].band[n],
-        ];
-        let vc_v = [vdiag_c[0][n], vdiag_c[1][n], vdiag_c[2][n]];
-        let va_v = [vdiag_a[0][n], vdiag_a[1][n], vdiag_a[2][n]];
-        let vb_v = [vdiag_b[0][n], vdiag_b[1][n], vdiag_b[2][n]];
+        let e_v = sim.vertices.map(|v| v.band[n]);
+        let vc_v = nonlinear.map(|v| v.vdiag[n]);
+        let va_v = nonlinear.map(|v| v.vdiag_a[n]);
+        let vb_v = nonlinear.map(|v| v.vdiag_b[n]);
         let e_min = e_v.iter().fold(f64::INFINITY, |a, &b| a.min(b));
         let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
 
@@ -440,40 +419,20 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
         };
 
         let mu_slice = mu.as_slice().unwrap();
-        let (i_start, i_end) = if beta == 0.0 {
-            let s = mu_slice.partition_point(|&x| x < e_min - ENERGY_CUT_EPS);
-            let e = mu_slice.partition_point(|&x| x <= e_max + ENERGY_CUT_EPS);
-            (s, e)
-        } else {
-            let window = FERMI_X_CUT / beta;
-            let s = mu_slice.partition_point(|&x| x < e_min - window - ENERGY_CUT_EPS);
-            let e = mu_slice.partition_point(|&x| x <= e_max + window + ENERGY_CUT_EPS);
-            (s, e)
-        };
-
-        if beta == 0.0 {
-            for im in i_start..i_end {
-                acc[im] += volume_scale
-                    * kquad_line_cut_intrinsic(
-                        &coords, e_v, &bands, &kmat_ab, &kmat_bc, &kmat_ac, vc_v, va_v, vb_v,
-                        mu[im], n, nsta, &mut e_buf, &mut k_buf, grad_norm,
-                    );
-            }
-        } else {
-            let dx = 2.0 * FERMI_X_CUT / FERMI_X_STEPS as f64;
-            for im in i_start..i_end {
-                let mut sum = 0.0;
-                for iq in 0..FERMI_X_STEPS {
-                    let x = -FERMI_X_CUT + (iq as f64 + 0.5) * dx;
-                    let energy = mu[im] + x / beta;
-                    let rho = kquad_line_cut_intrinsic(
-                        &coords, e_v, &bands, &kmat_ab, &kmat_bc, &kmat_ac, vc_v, va_v, vb_v,
-                        energy, n, nsta, &mut e_buf, &mut k_buf, grad_norm,
-                    );
-                    sum += dx * fermi_window_x(x) * rho;
-                }
-                acc[im] += volume_scale * sum;
-            }
+        let window = thermal.map_or(0.0, |t| t.window);
+        let start = mu_slice.partition_point(|&x| x < e_min - window - ENERGY_CUT_EPS);
+        let end = mu_slice.partition_point(|&x| x <= e_max + window + ENERGY_CUT_EPS);
+        if start >= end {
+            continue;
+        }
+        prepare_intrinsic_row(sim.vertices, n, &mut row);
+        for im in start..end {
+            acc[im] += volume_scale
+                * thermal_cut(thermal, mu[im], |energy| {
+                    kquad_line_cut_intrinsic(
+                        &coords, e_v, &row, vc_v, va_v, vb_v, energy, n, grad_norm,
+                    )
+                });
         }
     }
 }
@@ -495,11 +454,7 @@ pub(crate) fn integrate_intrinsic_cut_2d(
     let (nx, ny) = (k_mesh[0], k_mesh[1]);
     let inv_nx = 1.0 / nx as f64;
     let inv_ny = 1.0 / ny as f64;
-    let beta = if thermal_width > 0.0 {
-        1.0 / thermal_width
-    } else {
-        0.0
-    };
+    let thermal = thermal_quadrature(thermal_width);
     let n_mu = mu.len();
     let acc = (0..nx * ny)
         .into_par_iter()
@@ -510,7 +465,7 @@ pub(crate) fn integrate_intrinsic_cut_2d(
                 let ix = idx / ny;
                 let sims = build_triangles_2d_diagavg(ix, iy, nx, ny, inv_nx, inv_ny, all_pts);
                 for sim in &sims {
-                    accumulate_triangle_intrinsic_kquad(sim, mu, beta, &mut local_acc);
+                    accumulate_triangle_intrinsic_kquad(sim, mu, thermal.as_ref(), &mut local_acc);
                 }
                 local_acc
             },
@@ -684,19 +639,13 @@ fn combine_bary_3d(alpha: &[f64; 3], lam: &[[f64; 4]]) -> [f64; 4] {
 pub(super) fn kquad_surface_cut_intrinsic(
     coords: &Array2<f64>,
     energy_v: [f64; 4],
-    bands: &[&[f64]],
-    kmat_ab: &[&Array2<Complex<f64>>],
-    kmat_bc: &[&Array2<Complex<f64>>],
-    kmat_ac: &[&Array2<Complex<f64>>],
+    row: &[[IntrinsicTerm; 4]],
     vdiag_c: [f64; 4],
     vdiag_a: [f64; 4],
     vdiag_b: [f64; 4],
     mu: f64,
     n: usize,
-    nsta: usize,
     grad_norm: f64,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
 ) -> f64 {
     let (verts, n_verts) = tet_plane_intersection(energy_v, mu);
     if verts.iter().flatten().any(|x| !x.is_finite()) {
@@ -727,9 +676,7 @@ pub(super) fn kquad_surface_cut_intrinsic(
             let alpha = &TRI_QUAD_PTS_3[iq];
             let w = TRI_QUAD_WTS_3[iq];
             let lam = combine_bary_3d(alpha, &[*sub_tri[0], *sub_tri[1], *sub_tri[2]]);
-            let (g_ab, g_bc, g_ac) = eval_intrinsic_G3_at_lam_buf(
-                n, bands, kmat_ab, kmat_bc, kmat_ac, &lam, nsta, e_buf, k_buf,
-            );
+            let [g_ab, g_bc, g_ac] = intrinsic_g3(row, n, &lam);
             let va = lam[0] * vdiag_a[0]
                 + lam[1] * vdiag_a[1]
                 + lam[2] * vdiag_a[2]
@@ -746,12 +693,6 @@ pub(super) fn kquad_surface_cut_intrinsic(
             if [g_ab, g_bc, g_ac, va, vb, vc, q]
                 .iter()
                 .any(|x| !x.is_finite())
-                || e_buf[..nsta]
-                    .iter()
-                    .any(|&e| !e.is_finite() || !(e_buf[n] - e).is_finite())
-                || k_buf[..nsta * 3]
-                    .iter()
-                    .any(|x| !x.re.is_finite() || !x.im.is_finite())
             {
                 return f64::NAN;
             }
@@ -767,11 +708,11 @@ pub(super) fn kquad_surface_cut_intrinsic(
     }
 }
 
-/// K‑quadrature intrinsic accumulator for tetrahedra (zero-clone).
+/// K‑quadrature intrinsic accumulator for tetrahedra, with one packed row.
 pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
     sim: &TrackedSimplex<'_, 4>,
     mu: &Array1<f64>,
-    beta: f64,
+    thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
 ) {
     let coords = fixed_coords_to_array2(&sim.coords);
@@ -791,27 +732,13 @@ pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
     let nonlinear = sim
         .vertices
         .map(|v| v.nonlinear.as_ref().expect("nonlinear primitives required"));
-    let bands = sim.vertices.map(|v| v.band.as_slice().unwrap());
-    let kmat_ab = sim.vertices.map(|v| &v.k_ab);
-    let kmat_bc = nonlinear.map(|n| &n.k_bc);
-    let kmat_ac = nonlinear.map(|n| &n.k_ac);
-    let vdiag_c = nonlinear.map(|n| n.vdiag.as_slice().unwrap());
-    let vdiag_a = nonlinear.map(|n| n.vdiag_a.as_slice().unwrap());
-    let vdiag_b = nonlinear.map(|n| n.vdiag_b.as_slice().unwrap());
+    let mut row = Vec::new();
 
-    let _n_mu = mu.len();
-    let mut e_buf = vec![0.0f64; nsta];
-    let mut k_buf = vec![Complex::new(0.0, 0.0); nsta * 3];
     for n in 0..nsta {
-        let e_v = [
-            sim.vertices[0].band[n],
-            sim.vertices[1].band[n],
-            sim.vertices[2].band[n],
-            sim.vertices[3].band[n],
-        ];
-        let vc_v = [vdiag_c[0][n], vdiag_c[1][n], vdiag_c[2][n], vdiag_c[3][n]];
-        let va_v = [vdiag_a[0][n], vdiag_a[1][n], vdiag_a[2][n], vdiag_a[3][n]];
-        let vb_v = [vdiag_b[0][n], vdiag_b[1][n], vdiag_b[2][n], vdiag_b[3][n]];
+        let e_v = sim.vertices.map(|v| v.band[n]);
+        let vc_v = nonlinear.map(|v| v.vdiag[n]);
+        let va_v = nonlinear.map(|v| v.vdiag_a[n]);
+        let vb_v = nonlinear.map(|v| v.vdiag_b[n]);
         let e_min = e_v.iter().fold(f64::INFINITY, |a, &b| a.min(b));
         let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
 
@@ -823,40 +750,20 @@ pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
         }
 
         let mu_slice = mu.as_slice().unwrap();
-        let (i_start, i_end) = if beta == 0.0 {
-            let s = mu_slice.partition_point(|&x| x < e_min - ENERGY_CUT_EPS);
-            let e = mu_slice.partition_point(|&x| x <= e_max + ENERGY_CUT_EPS);
-            (s, e)
-        } else {
-            let window = FERMI_X_CUT / beta;
-            let s = mu_slice.partition_point(|&x| x < e_min - window - ENERGY_CUT_EPS);
-            let e = mu_slice.partition_point(|&x| x <= e_max + window + ENERGY_CUT_EPS);
-            (s, e)
-        };
-
-        if beta == 0.0 {
-            for im in i_start..i_end {
-                acc[im] += volume_scale
-                    * kquad_surface_cut_intrinsic(
-                        &coords, e_v, &bands, &kmat_ab, &kmat_bc, &kmat_ac, vc_v, va_v, vb_v,
-                        mu[im], n, nsta, grad_norm, &mut e_buf, &mut k_buf,
-                    );
-            }
-        } else {
-            let dx = 2.0 * FERMI_X_CUT / FERMI_X_STEPS as f64;
-            for im in i_start..i_end {
-                let mut sum = 0.0;
-                for iq in 0..FERMI_X_STEPS {
-                    let x = -FERMI_X_CUT + (iq as f64 + 0.5) * dx;
-                    let energy = mu[im] + x / beta;
-                    let rho = kquad_surface_cut_intrinsic(
-                        &coords, e_v, &bands, &kmat_ab, &kmat_bc, &kmat_ac, vc_v, va_v, vb_v,
-                        energy, n, nsta, grad_norm, &mut e_buf, &mut k_buf,
-                    );
-                    sum += dx * fermi_window_x(x) * rho;
-                }
-                acc[im] += volume_scale * sum;
-            }
+        let window = thermal.map_or(0.0, |t| t.window);
+        let start = mu_slice.partition_point(|&x| x < e_min - window - ENERGY_CUT_EPS);
+        let end = mu_slice.partition_point(|&x| x <= e_max + window + ENERGY_CUT_EPS);
+        if start >= end {
+            continue;
+        }
+        prepare_intrinsic_row(sim.vertices, n, &mut row);
+        for im in start..end {
+            acc[im] += volume_scale
+                * thermal_cut(thermal, mu[im], |energy| {
+                    kquad_surface_cut_intrinsic(
+                        &coords, e_v, &row, vc_v, va_v, vb_v, energy, n, grad_norm,
+                    )
+                });
         }
     }
 }
@@ -879,11 +786,7 @@ pub(crate) fn integrate_intrinsic_cut_3d(
     let inv_nx = 1.0 / nx as f64;
     let inv_ny = 1.0 / ny as f64;
     let inv_nz = 1.0 / nz as f64;
-    let beta = if thermal_width > 0.0 {
-        1.0 / thermal_width
-    } else {
-        0.0
-    };
+    let thermal = thermal_quadrature(thermal_width);
     let n_mu = mu.len();
     let acc = (0..nx * ny * nz)
         .into_par_iter()
@@ -897,7 +800,12 @@ pub(crate) fn integrate_intrinsic_cut_3d(
                     ix, iy, iz, nx, ny, nz, inv_nx, inv_ny, inv_nz, all_pts,
                 );
                 for sim in &sims {
-                    accumulate_tetrahedron_intrinsic_kquad(sim, mu, beta, &mut local_acc);
+                    accumulate_tetrahedron_intrinsic_kquad(
+                        sim,
+                        mu,
+                        thermal.as_ref(),
+                        &mut local_acc,
+                    );
                 }
                 local_acc
             },

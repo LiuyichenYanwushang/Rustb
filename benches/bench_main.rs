@@ -535,14 +535,17 @@ fn bench_dos(c: &mut Criterion) {
     let model = build_small();
     let shape = [31, 31];
 
-    group.bench_function("small_31x31", |b| {
-        b.iter(|| {
-            // The previous DOS call also generated both grids inside the timed work.
-            let mesh = KMesh::new(black_box(shape)).unwrap();
-            let energy = EnergyGrid::new(-3.0, 3.0, 500).unwrap();
-            model.dos(&mesh, &energy, 1e-2).unwrap()
-        })
-    });
+    // Broadening control: at sigma=1 all Gaussian tails are representable.
+    for (name, sigma) in [("small_31x31", 1e-2), ("small_31x31_wide", 1.0)] {
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                // Keep both grids inside the timed work for the historical ID.
+                let mesh = KMesh::new(black_box(shape)).unwrap();
+                let energy = EnergyGrid::new(-3.0, 3.0, 500).unwrap();
+                model.dos(&mesh, &energy, sigma).unwrap()
+            })
+        });
+    }
     group.finish();
 }
 
@@ -898,6 +901,25 @@ fn bench_response_paths(c: &mut Criterion) {
         })
     });
 
+    // Match the finite-temperature allocation probe in bench_memory.
+    let intrinsic_cut = Parameters {
+        conditions: Conditions {
+            t_kelvin: Sampling::Fixed(150.0),
+            mu_ev: Sampling::Values(Array1::linspace(2.5, 4.5, 16)),
+            omega_ev: Sampling::Fixed(0.0),
+        },
+        kmesh: [9, 9],
+        integration: Integration::EnergyCut,
+    };
+    group.bench_function("intrinsic_cut_2d_18/mu16", |b| {
+        b.iter(|| {
+            medium
+                .response(black_box(&intrinsic_cut))
+                .intrinsic_hall([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+                .unwrap()
+        })
+    });
+
     let intrinsic_3d_model = build_intrinsic_3d();
     let intrinsic_3d = Parameters {
         conditions: Conditions {
@@ -908,6 +930,14 @@ fn bench_response_paths(c: &mut Criterion) {
         kmesh: [8, 8, 8],
         integration: Integration::EnergyCut,
     };
+    group.bench_function("hall_energy_cut_3d_2/mu16", |b| {
+        b.iter(|| {
+            intrinsic_3d_model
+                .response(black_box(&intrinsic_3d))
+                .hall([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], eta, None)
+                .unwrap()
+        })
+    });
     group.bench_function("intrinsic_cut_3d_2/mu16", |b| {
         b.iter(|| {
             black_box(

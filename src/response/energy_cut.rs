@@ -61,6 +61,31 @@ fn fermi_window_x(x: f64) -> f64 {
     }
 }
 
+/// Fermi-surface cut window and (energy shift, weight) pairs shared across the mesh.
+struct ThermalQuadrature {
+    window: f64,
+    nodes: [(f64, f64); FERMI_X_STEPS],
+}
+
+fn thermal_quadrature(thermal_width: f64) -> Option<ThermalQuadrature> {
+    let beta = if thermal_width > 0.0 {
+        1.0 / thermal_width
+    } else {
+        0.0
+    };
+    if beta == 0.0 {
+        return None;
+    }
+    let dx = 2.0 * FERMI_X_CUT / FERMI_X_STEPS as f64;
+    Some(ThermalQuadrature {
+        window: FERMI_X_CUT / beta,
+        nodes: std::array::from_fn(|iq| {
+            let x = -FERMI_X_CUT + (iq as f64 + 0.5) * dx;
+            (x / beta, dx * fermi_window_x(x))
+        }),
+    })
+}
+
 #[inline]
 fn triangle_area(coords: &Array2<f64>) -> f64 {
     let x0 = coords[[0, 0]];
@@ -146,6 +171,22 @@ mod thermal_tests {
         }
     }
 
+    #[test]
+    fn nonlinear_thermal_quadrature_preserves_midpoint_order_and_rounding() {
+        assert!(thermal_quadrature(0.0).is_none());
+        for width in [0.1, f64::from_bits(1), f64::MAX] {
+            let beta = 1.0 / width;
+            let thermal = thermal_quadrature(width).unwrap();
+            assert_eq!(thermal.window, 18.0 / beta);
+            assert_eq!(thermal.nodes.len(), 72);
+            for (iq, &(shift, weight)) in thermal.nodes.iter().enumerate() {
+                let x = -18.0 + (iq as f64 + 0.5) * 0.5;
+                assert_eq!(shift.to_bits(), (x / beta).to_bits());
+                assert_eq!(weight, 0.5 * fermi_window_x(x));
+            }
+        }
+    }
+
     // Frozen outputs from the explicit vertex bindings pin field/vertex order,
     // including the accumulated offset, at zero and finite temperature.
     #[test]
@@ -158,7 +199,7 @@ mod thermal_tests {
             diag: SimplexDiagnostics::default(),
         };
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
-        for (beta, expected_dipole, expected_intrinsic) in [
+        for (width, expected_dipole, expected_intrinsic) in [
             (
                 0.0,
                 [
@@ -181,7 +222,7 @@ mod thermal_tests {
                 ],
             ),
             (
-                4.0,
+                0.25,
                 [
                     0.1250000000636322,
                     0.13984387449196914,
@@ -204,8 +245,9 @@ mod thermal_tests {
         ] {
             let mut dipole = Array1::from_elem(mu.len(), 0.125);
             let mut intrinsic = dipole.clone();
-            accumulate_triangle_dipole_kquad(&sim, 0.17, &mu, beta, &mut dipole);
-            accumulate_triangle_intrinsic_kquad(&sim, &mu, beta, &mut intrinsic);
+            let thermal = thermal_quadrature(width);
+            accumulate_triangle_dipole_kquad(&sim, 0.17, &mu, thermal.as_ref(), &mut dipole);
+            accumulate_triangle_intrinsic_kquad(&sim, &mu, thermal.as_ref(), &mut intrinsic);
             assert_cut(&dipole, &expected_dipole);
             assert_cut(&intrinsic, &expected_intrinsic);
         }
@@ -226,7 +268,7 @@ mod thermal_tests {
             diag: SimplexDiagnostics::default(),
         };
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
-        for (beta, expected) in [
+        for (width, expected) in [
             (
                 0.0,
                 [
@@ -240,7 +282,7 @@ mod thermal_tests {
                 ],
             ),
             (
-                4.0,
+                0.25,
                 [
                     0.12499999999699546,
                     0.12454954896888346,
@@ -253,7 +295,8 @@ mod thermal_tests {
             ),
         ] {
             let mut intrinsic = Array1::from_elem(mu.len(), 0.125);
-            accumulate_tetrahedron_intrinsic_kquad(&sim, &mu, beta, &mut intrinsic);
+            let thermal = thermal_quadrature(width);
+            accumulate_tetrahedron_intrinsic_kquad(&sim, &mu, thermal.as_ref(), &mut intrinsic);
             assert_cut(&intrinsic, &expected);
         }
     }
@@ -306,22 +349,22 @@ mod thermal_tests {
             (0.0, 0.0, 0.0, 0.0)
         );
         assert!(energy_gradient_3d(&tetrahedron, [f64::MAX; 3]).3.is_nan());
+        let row = band.map(|energy| {
+            std::array::from_fn(|_| crate::response::kernel::IntrinsicTerm {
+                energy,
+                kernels: [kernel[[0, 1]]; 3],
+            })
+        });
         let surface = kquad_surface_cut_intrinsic(
             &tetrahedron,
             [0.0, 1e200, 1e200, 1e200],
-            &bands,
-            &kmats,
-            &kmats,
-            &kmats,
+            &row,
             [1.0; 4],
             [0.0; 4],
             [0.0; 4],
             5e199,
             0,
-            2,
             norm,
-            &mut e_buf,
-            &mut k_buf,
         );
         assert!((surface / 1.25e-201 - 1.0).abs() < 1e-14);
         let (verts, count) = tet_plane_intersection([-f64::MAX, f64::MAX, f64::MAX, f64::MAX], 0.0);

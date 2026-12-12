@@ -54,7 +54,6 @@
 use crate::ndarray_lapack::eigh_full;
 
 use ndarray::Data;
-use ndarray::array;
 use ndarray::prelude::*;
 use ndarray_linalg::{Determinant, UPLO};
 use num_complex::Complex;
@@ -67,6 +66,7 @@ use crate::response::config::{
 };
 use crate::response::linear::integrate_occupied_geometry;
 use crate::response::{Response, collect_tracked_vertices};
+#[cfg(test)]
 use crate::thermodynamics::Occupation;
 use crate::{Gauge, Model, RMatrixData};
 
@@ -312,10 +312,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM,
     /// arguments. This is a charge-only response. `conditions.omega_ev` must be
     /// `Sampling::Fixed(0.0)` because the response is DC. Both algorithms use
     /// Cartesian reciprocal-space normalization and prepare eigenstates,
-    /// velocity kernels and band tracking once. Weighting and integration still
-    /// run for each sample; temperature scans repeat simplex quadrature on the
-    /// shared vertices. Simplex mode additionally reports the number of
-    /// small-gap simplices.
+    /// velocity kernels and (in simplex mode) band tracking once. Temperature
+    /// and chemical-potential scans share the band geometry at each integration
+    /// point; only the occupation weights and sums depend on the sample.
+    /// Simplex mode additionally reports the number of small-gap simplices.
     pub fn quantum_geometry(
         &self,
         directions: [[f64; DIM]; 2],
@@ -430,30 +430,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM,
                         }
                     }
                 }
-                let integrate = |mu_values: &Array1<f64>, occupation: Occupation| {
-                    integrate_occupied_geometry(&vertices, &k_mesh, eta, mu_values, occupation)
-                };
-                let (metric, berry, unsafe_simplex_count) = match &resolved.axis {
-                    ResponseAxis::ChemicalPotential(values) => {
-                        integrate(values, resolved.occupation(0))
-                    }
-                    // Temperature samples redo the quadrature on the shared
-                    // simplex decomposition.
-                    _ => {
-                        let mut metric = Array1::<f64>::zeros(samples);
-                        let mut berry = Array1::<f64>::zeros(samples);
-                        let mut unsafe_count = 0usize;
-                        for index in 0..samples {
-                            let (_, mu, _) = resolved.point(index);
-                            let (sample_metric, sample_berry, count) =
-                                integrate(&array![mu], resolved.occupation(index));
-                            metric[index] = sample_metric[0];
-                            berry[index] = sample_berry[0];
-                            unsafe_count = unsafe_count.max(count);
-                        }
-                        (metric, berry, unsafe_count)
-                    }
-                };
+                // Neither the interpolation nor the band geometry depends on T or μ.
+                let occupations: Vec<_> = (0..samples)
+                    .map(|index| (resolved.occupation(index), resolved.point(index).1))
+                    .collect();
+                let (metric, berry, unsafe_simplex_count) =
+                    integrate_occupied_geometry(&vertices, &k_mesh, eta, &occupations);
                 (
                     metric / determinant,
                     berry / determinant,
@@ -693,6 +675,19 @@ mod tests {
                 );
             }
         }
+        let mut conditions = Conditions::fixed(0.0, 8.0, 0.0);
+        conditions.t_kelvin = Sampling::Values(array![300.0, 0.0, 300.0]);
+        let scan = Parameters {
+            conditions,
+            kmesh: [1, 1],
+            integration: Integration::Simplex,
+        };
+        let result = model
+            .response(&scan)
+            .quantum_geometry([[1.0, 0.0], [1.0, 0.0]], 0.0)
+            .unwrap();
+        // Both triangles are small-gap; count them once, not per temperature.
+        assert_eq!(result.diagnostics.unwrap().unsafe_simplex_count, 2);
     }
 
     #[test]

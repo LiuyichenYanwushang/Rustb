@@ -76,7 +76,10 @@ use super::config::{
     Integration, IntegrationDiagnostics, Parameters, ResponseAxis, direction_matrix, mesh_array,
     occupation_for, validate_broadening, validate_direction_values,
 };
-use super::kernel::{OpticalQuadratureBuffers, eval_optical_kernel, quadrature_optical_simplex};
+use super::kernel::{
+    OpticalQuadratureBuffers, eval_optical_kernel, eval_optical_kernel_occupations_many, fermi,
+    quadrature_optical_simplex,
+};
 use super::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d};
 use super::types::{SIMPLEX_GAP_TOL, VertexKernel};
 use super::{Response, global_band_track, permute_vertex};
@@ -326,6 +329,21 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 
             match params.integration {
                 Integration::Direct => {
+                    if let ResponseAxis::Frequency(frequencies) = &resolved.axis
+                        && samples >= 4
+                    {
+                        let (_, mu, _) = resolved.point(0);
+                        integrate_direct_frequencies(
+                            &vertices,
+                            frequencies.as_slice().unwrap(),
+                            eta,
+                            mu,
+                            widths[0],
+                            determinant,
+                            conductivity.row_mut(component).as_slice_mut().unwrap(),
+                        );
+                        continue;
+                    }
                     let values: Vec<Complex<f64>> = (0..samples)
                         .into_par_iter()
                         .map(|index| {
@@ -417,6 +435,54 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             ),
         })
     }
+}
+
+fn integrate_direct_frequencies(
+    vertices: &[VertexKernel],
+    frequencies: &[f64],
+    eta: f64,
+    mu: f64,
+    thermal_width: f64,
+    determinant: f64,
+    output: &mut [Complex<f64>],
+) {
+    // Split only the frequency axis. Each block shares the vertex matrices and
+    // adds complete per-k spectra in mesh order, regardless of the pool size.
+    const MAX_BLOCK: usize = 16;
+    let block = (frequencies.len() / rayon::current_num_threads()).clamp(2, MAX_BLOCK);
+    let nsta = vertices[0].band.len();
+    output
+        .par_chunks_mut(block)
+        .zip(frequencies.par_chunks(block))
+        .for_each(|(out, frequencies)| {
+            let mut occupations = vec![0.0; nsta];
+            let zero = Complex::new(0.0, 0.0);
+            let mut sums = [zero; MAX_BLOCK];
+            let spectrum = &mut [zero; MAX_BLOCK][..out.len()];
+            for vertex in vertices {
+                let band = vertex.band.as_slice().unwrap();
+                for (occupation, &energy) in occupations.iter_mut().zip(band) {
+                    *occupation = fermi(energy, mu, thermal_width);
+                }
+                eval_optical_kernel_occupations_many(
+                    band,
+                    &occupations,
+                    &vertex.k_ab,
+                    frequencies,
+                    eta,
+                    mu,
+                    thermal_width,
+                    nsta,
+                    spectrum,
+                );
+                for (sum, &value) in sums.iter_mut().zip(spectrum.iter()) {
+                    *sum += value;
+                }
+            }
+            for (value, sum) in out.iter_mut().zip(sums) {
+                *value = sum / vertices.len() as f64 / determinant;
+            }
+        });
 }
 
 fn integrate_simplex(
@@ -663,6 +729,8 @@ mod tests {
             assert!((regular.conductivity[[0, 0]] - expected).norm() < 1e-12);
             params.conditions.omega_ev = Sampling::Values(array![2.0]);
             assert!(model.response(&params).optical(directions, 0.0).is_err());
+            params.conditions.omega_ev = Sampling::Values(array![0.3, 0.0, -0.3, 2.0]);
+            assert!(model.response(&params).optical(directions, 0.0).is_err());
         }
     }
 
@@ -705,6 +773,46 @@ mod tests {
             model.add_hop(-0.5, 1, 1, &displacement, None).unwrap();
         }
         model
+    }
+
+    #[test]
+    fn direct_frequency_blocks_match_fixed_tensor_calls() {
+        // The small gap at (0, 1/2) exercises the thermal midpoint derivative.
+        let mut model = qwz_model(1e-10);
+        model.lat[[0, 0]] = 1.3; // Exercise both normalization divisions.
+        // Seventeen samples leave a partial block in both pools.
+        let frequencies = array![
+            0.3, -0.7, 1.1, 0.0, 0.3, 2.0, -0.1, 1.2, 1.3, -0.3, 0.7, 0.4, 0.5, -0.9, -0.7, 0.1,
+            0.3
+        ]
+        .slice_move(s![..;-1]);
+        assert!(frequencies.as_slice().is_none());
+        let mut params = Parameters {
+            conditions: Conditions::fixed(350.0, 0.01, 0.0),
+            kmesh: [3, 4],
+            integration: Integration::Direct,
+        };
+        let mut expected = Array2::zeros((4, frequencies.len()));
+        for (index, &omega) in frequencies.iter().enumerate() {
+            params.conditions.omega_ev = Sampling::Fixed(omega);
+            let fixed = model.response(&params).optical_tensor(0.13).unwrap();
+            expected
+                .column_mut(index)
+                .assign(&fixed.conductivity.column(0));
+        }
+        params.conditions.omega_ev = Sampling::Values(frequencies);
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let scan = pool.install(|| model.response(&params).optical_tensor(0.13).unwrap());
+            assert_eq!(
+                scan.axis.sampled_values(),
+                params.conditions.omega_ev.values()
+            );
+            assert_eq!(scan.conductivity, expected);
+        }
     }
 
     #[test]

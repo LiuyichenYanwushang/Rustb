@@ -1443,8 +1443,9 @@ mod regression_tests {
         };
 
         for integration in [Integration::Direct, Integration::Simplex] {
+            let geometry_temperatures = array![500.0, 0.0, 6000.0, 500.0, 2000.0];
             let scan = Parameters {
-                conditions: sampled(&positive_temperatures),
+                conditions: sampled(&geometry_temperatures),
                 kmesh: mesh,
                 integration,
             };
@@ -1457,7 +1458,7 @@ mod regression_tests {
                 scanned.metric.iter().copied(),
                 "quantum-geometry temperature scan",
             );
-            for (index, &t_kelvin) in positive_temperatures.iter().enumerate() {
+            for (index, &t_kelvin) in geometry_temperatures.iter().enumerate() {
                 let single = Parameters {
                     conditions: Conditions::fixed(t_kelvin, -0.5, 0.0),
                     kmesh: mesh,
@@ -1467,6 +1468,7 @@ mod regression_tests {
                     .response(&single)
                     .quantum_geometry(dirs2(), ETA_EV)
                     .unwrap();
+                assert_eq!(scanned.diagnostics, expected.diagnostics);
                 assert_close(
                     scanned.metric[index],
                     expected.metric[0],

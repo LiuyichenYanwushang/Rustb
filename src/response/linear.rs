@@ -109,7 +109,7 @@ use super::config::{
     validate_direction_values, validate_sorted,
 };
 use super::energy_cut::{integrate_fermi_cut_2d, integrate_fermi_cut_3d};
-use super::kernel::quadrature_occupied_geometry_simplex;
+use super::kernel::{GeometryQuadratureBuffers, quadrature_occupied_geometry_simplex};
 use super::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d, collect_tracked_vertices};
 use super::types::{SIMPLEX_GAP_TOL, VertexKernel};
 
@@ -377,12 +377,12 @@ pub(crate) fn integrate_occupied_geometry(
     all_pts: &[VertexKernel],
     k_mesh: &Array1<usize>,
     eta: f64,
-    chemical_potentials: &Array1<f64>,
-    occupation: Occupation,
+    occupations: &[(Occupation, f64)],
 ) -> (Array1<f64>, Array1<f64>, usize) {
     let dim = k_mesh.len();
-    let mut total_g = Array1::<f64>::zeros(chemical_potentials.len());
-    let mut total_o = Array1::<f64>::zeros(chemical_potentials.len());
+    let mut total_g = Array1::<f64>::zeros(occupations.len());
+    let mut total_o = Array1::<f64>::zeros(occupations.len());
+    let mut buffers = GeometryQuadratureBuffers::new(all_pts[0].band.len(), occupations.len());
     let mut unsafe_count = 0usize;
 
     match dim {
@@ -397,14 +397,14 @@ pub(crate) fn integrate_occupied_geometry(
                         if sim.diag.min_gap < SIMPLEX_GAP_TOL {
                             unsafe_count += 1;
                         }
-                        let (g, o) = quadrature_occupied_geometry_simplex(
+                        quadrature_occupied_geometry_simplex(
                             sim,
                             eta,
-                            chemical_potentials,
-                            occupation,
+                            occupations,
+                            &mut buffers,
+                            &mut total_g,
+                            &mut total_o,
                         );
-                        total_g += &g;
-                        total_o += &o;
                     }
                 }
             }
@@ -424,14 +424,14 @@ pub(crate) fn integrate_occupied_geometry(
                             if sim.diag.min_gap < SIMPLEX_GAP_TOL {
                                 unsafe_count += 1;
                             }
-                            let (g, o) = quadrature_occupied_geometry_simplex(
+                            quadrature_occupied_geometry_simplex(
                                 sim,
                                 eta,
-                                chemical_potentials,
-                                occupation,
+                                occupations,
+                                &mut buffers,
+                                &mut total_g,
+                                &mut total_o,
                             );
-                            total_g += &g;
-                            total_o += &o;
                         }
                     }
                 }
