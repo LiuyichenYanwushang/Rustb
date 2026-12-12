@@ -2543,8 +2543,7 @@ mod tests {
                 &all_pts,
                 &kmesh,
                 eta,
-                &array![1e100],
-                Occupation::ZeroTemperature,
+                &[(Occupation::ZeroTemperature, 1e100)],
             );
             let simplex = simplex[0];
 

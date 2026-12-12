@@ -46,15 +46,7 @@ pub(crate) const TET_QUAD_WTS_4: [f64; 4] = [0.25, 0.25, 0.25, 0.25];
 
 // ── Barycentric interpolation ───────────────────────────────────────────
 
-/// Interpolate band energies at barycentric coords `lam` from borrowed
-/// vertex band slices (no per-vertex clone).
-pub(crate) fn bary_interp_band_refs(bands: &[&[f64]], lam: &[f64], nsta: usize) -> Vec<f64> {
-    let mut out = vec![0.0; nsta];
-    bary_interp_band_refs_into(bands, lam, nsta, &mut out);
-    out
-}
-
-/// Buffer-reusing form of [`bary_interp_band_refs`].
+/// Interpolate band energies into the reusable quadrature buffer.
 pub(crate) fn bary_interp_band_refs_into(
     bands: &[&[f64]],
     lam: &[f64],
@@ -99,10 +91,30 @@ pub(crate) fn bary_interp_matrix_refs_into(
         if w == 0.0 {
             continue;
         }
-        for i in 0..n {
-            for j in 0..n {
-                out[[i, j]] += mat[[i, j]] * w;
+        if let (Some(dst), Some(src)) = (out.as_slice_mut(), mat.as_slice()) {
+            for (y, &x) in dst.iter_mut().zip(src) {
+                *y += x * w;
             }
+        } else {
+            // A column-major or sliced matrix must be traversed in logical order.
+            out.zip_mut_with(*mat, |y, &x| *y += x * w);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_interpolation_respects_logical_layout_and_zero_weights() {
+        let a = Array2::from_shape_fn((9, 9), |(i, j)| Complex::new(i as f64, -(j as f64)));
+        let b = a.t().to_owned();
+        let unused = Array2::from_elem(a.dim(), Complex::new(f64::INFINITY, 0.));
+        let expected = &a * 0.25 + &b * 0.75;
+        for mut dst in [a.clone(), b.clone()] {
+            bary_interp_matrix_refs_into(&[&a, &b, &unused], &[0.25, 0.75, 0.], &mut dst);
+            assert_eq!(dst, expected);
         }
     }
 }

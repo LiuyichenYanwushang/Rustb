@@ -1,14 +1,10 @@
 //! Occupancy-cut (AHC) integration and thermal convolution.
 
 use ndarray::prelude::*;
-use num_complex::Complex;
 use rayon::prelude::*;
 
-use super::{
-    ENERGY_CUT_EPS, FERMI_X_CUT, FERMI_X_STEPS, fermi_window_x, fixed_coords_to_array2,
-    tet_vol_from_pts,
-};
-use crate::response::kernel::{eval_berry_band_at_lam_buf, eval_berry_kernel};
+use super::{ENERGY_CUT_EPS, FERMI_X_CUT, FERMI_X_STEPS, fermi_window_x, tet_vol_from_pts};
+use crate::response::kernel::{BerryTransition, berry_quadrature, prepare_berry_row, vertex_berry};
 use crate::response::quadrature::{TET_QUAD_PTS_4, TET_QUAD_WTS_4, TRI_QUAD_PTS_3, TRI_QUAD_WTS_3};
 use crate::response::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d_diagavg};
 use crate::response::types::VertexKernel;
@@ -48,13 +44,13 @@ fn triangle_area_fixed(coords: &[[f64; 3]; 3]) -> f64 {
 ///
 /// The caller guarantees `min(E) + eps < mu < max(E) - eps`, so the empty and
 /// fully occupied cases are handled before this function is called.
-fn clip_triangle_partial(energy_v: [f64; 3], mu: f64) -> ([[[f64; 3]; 3]; 4], usize) {
+fn clip_triangle_partial(
+    energy_v: [f64; 3],
+    [a, b, c]: [usize; 3],
+    mu: f64,
+) -> ([[[f64; 3]; 3]; 4], usize) {
     let eps = ENERGY_CUT_EPS;
     let mut out = [[[0.0; 3]; 3]; 4];
-
-    let mut idx: [usize; 3] = [0, 1, 2];
-    idx.sort_by(|&i, &j| energy_v[i].partial_cmp(&energy_v[j]).unwrap());
-    let (a, b, c) = (idx[0], idx[1], idx[2]);
 
     // Barycentric unit vector at original vertex i
     let unit = |i: usize| -> [f64; 3] {
@@ -118,16 +114,12 @@ fn combine_bary(alpha: &[f64; 3], lam0: &[f64; 3], lam1: &[f64; 3], lam2: &[f64;
 fn triangle_partial_hybrid(
     coords: &[[f64; 3]; 3],
     e_v: [f64; 3],
-    bands: &[&[f64]],
-    kmats: &[&Array2<Complex<f64>>],
+    order: [usize; 3],
+    row: &[BerryTransition<3>],
     mu: f64,
     eta: f64,
-    n: usize,
-    nsta: usize,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
 ) -> f64 {
-    let (sub_tris, n_sub_tris) = clip_triangle_partial(e_v, mu);
+    let (sub_tris, n_sub_tris) = clip_triangle_partial(e_v, order, mu);
     let split_weight = if n_sub_tris == 4 { 0.5 } else { 1.0 };
     let mut total = 0.0;
     for sub_tri in &sub_tris[..n_sub_tris] {
@@ -135,12 +127,11 @@ fn triangle_partial_hybrid(
         if sub_area < 1e-30 {
             continue;
         }
-        for (alpha, &weight) in TRI_QUAD_PTS_3.iter().zip(&TRI_QUAD_WTS_3) {
-            let lam = combine_bary(alpha, &sub_tri[0], &sub_tri[1], &sub_tri[2]);
-            total += split_weight
-                * sub_area
-                * weight
-                * eval_berry_band_at_lam_buf(n, bands, kmats, &lam, eta, nsta, e_buf, k_buf);
+        let lambda =
+            TRI_QUAD_PTS_3.map(|alpha| combine_bary(&alpha, &sub_tri[0], &sub_tri[1], &sub_tri[2]));
+        let berry = berry_quadrature(row, &lambda, eta);
+        for (value, weight) in berry.into_iter().zip(TRI_QUAD_WTS_3) {
+            total += split_weight * sub_area * weight * value;
         }
     }
     total
@@ -150,25 +141,21 @@ fn triangle_partial_hybrid(
 fn nearly_tied_low_vertices_average_the_two_quadrilateral_splits() {
     let coords = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
     let mut k = Array2::zeros((2, 2));
-    k[[0, 1]] = Complex::new(0., -0.5);
+    k[[0, 1]] = num_complex::Complex::new(0., -0.5);
     let integral = |shift: f64| {
         // Unequal gaps make the two quadratures distinguishable even
         // when the two occupied energies coincide.
-        let a = [-1. + shift, 0.];
-        let b = [-1., 2.];
-        let c = [1., 3.];
-        triangle_partial_hybrid(
-            &coords,
-            [a[0], b[0], c[0]],
-            &[&a, &b, &c],
-            &[&k; 3],
-            0.,
-            0.1,
-            0,
-            2,
-            &mut [0.; 2],
-            &mut [Complex::default(); 2],
-        )
+        let vertices = [[-1. + shift, 0.], [-1., 2.], [1., 3.]].map(|band| VertexKernel {
+            band: Array1::from_vec(band.to_vec()),
+            k_ab: k.clone(),
+            nonlinear: None,
+        });
+        let mut row = Vec::new();
+        prepare_berry_row(vertices.each_ref(), 0, &mut row);
+        let energies = vertices.each_ref().map(|v| v.band[0]);
+        let mut order = [0, 1, 2];
+        order.sort_by(|&i, &j| energies[i].partial_cmp(&energies[j]).unwrap());
+        triangle_partial_hybrid(&coords, energies, order, &row, 0., 0.1)
     };
     let left = integral(-2. * ENERGY_CUT_EPS);
     let right = integral(2. * ENERGY_CUT_EPS);
@@ -217,8 +204,8 @@ fn integrate_fermi_cut_2d_t0(
     let result = (0..nx * ny)
         .into_par_iter()
         .fold(
-            || Array1::<f64>::zeros(n_mu),
-            |mut local_acc, idx| {
+            || (Array1::<f64>::zeros(n_mu), Vec::new()),
+            |(mut local_acc, mut row), idx| {
                 let iy = idx % ny;
                 let ix = idx / ny;
                 let sims = build_triangles_2d_diagavg(ix, iy, nx, ny, inv_nx, inv_ny, all_pts);
@@ -230,85 +217,46 @@ fn integrate_fermi_cut_2d_t0(
                     let volume_scale = sim.volume / area;
                     let nsta = sim.vertices[0].band.len();
 
-                    // Precompute vertex Ω (shared across μ).
-                    let (_g0, o0) = eval_berry_kernel(
-                        sim.vertices[0].band.as_slice().unwrap(),
-                        &sim.vertices[0].k_ab,
-                        eta,
-                        nsta,
-                    );
-                    let (_g1, o1) = eval_berry_kernel(
-                        sim.vertices[1].band.as_slice().unwrap(),
-                        &sim.vertices[1].k_ab,
-                        eta,
-                        nsta,
-                    );
-                    let (_g2, o2) = eval_berry_kernel(
-                        sim.vertices[2].band.as_slice().unwrap(),
-                        &sim.vertices[2].k_ab,
-                        eta,
-                        nsta,
-                    );
-
-                    // Borrow band energies and K matrices for K‑quadrature.
-                    let v0 = &sim.vertices[0];
-                    let v1 = &sim.vertices[1];
-                    let v2 = &sim.vertices[2];
-                    let bands: [&[f64]; 3] = [
-                        v0.band.as_slice().unwrap(),
-                        v1.band.as_slice().unwrap(),
-                        v2.band.as_slice().unwrap(),
-                    ];
-                    let kmats: [&Array2<Complex<f64>>; 3] = [&v0.k_ab, &v1.k_ab, &v2.k_ab];
-                    let mut e_buf = vec![0.0f64; nsta];
-                    let mut k_buf = vec![Complex::new(0.0, 0.0); nsta];
-
                     for n in 0..nsta {
-                        let e_v = [
-                            sim.vertices[0].band[n],
-                            sim.vertices[1].band[n],
-                            sim.vertices[2].band[n],
-                        ];
-                        let omega_v = [o0[n], o1[n], o2[n]];
+                        let e_v = sim.vertices.map(|v| v.band[n]);
                         let e_min = e_v.iter().fold(f64::INFINITY, |a, &b| a.min(b));
                         let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-                        let full_val = area * (omega_v[0] + omega_v[1] + omega_v[2]) / 3.0;
 
                         // Sorted-μ sweep: empty / partial / full.
                         let i_partial = mu_slice.partition_point(|&x| x <= e_min + ENERGY_CUT_EPS);
                         let i_full = mu_slice.partition_point(|&x| x < e_max - ENERGY_CUT_EPS);
 
-                        // Empty region μ[0..i_partial]: skip.
-
-                        // Partial region μ[i_partial..i_full]: K‑quadrature.
-                        for im in i_partial..i_full {
-                            local_acc[im] += volume_scale
-                                * triangle_partial_hybrid(
-                                    &sim.coords,
-                                    e_v,
-                                    &bands,
-                                    &kmats,
-                                    mu[im],
-                                    eta,
-                                    n,
-                                    nsta,
-                                    &mut e_buf,
-                                    &mut k_buf,
-                                );
+                        if i_partial < i_full {
+                            let mut order = [0, 1, 2];
+                            order.sort_by(|&i, &j| e_v[i].partial_cmp(&e_v[j]).unwrap());
+                            prepare_berry_row(sim.vertices, n, &mut row);
+                            for im in i_partial..i_full {
+                                local_acc[im] += volume_scale
+                                    * triangle_partial_hybrid(
+                                        &sim.coords,
+                                        e_v,
+                                        order,
+                                        &row,
+                                        mu[im],
+                                        eta,
+                                    );
+                            }
                         }
 
                         // Full region μ[i_full..]: range add.
                         if i_full < n_mu {
-                            let add = volume_scale * full_val;
-                            for im in i_full..n_mu {
-                                local_acc[im] += add;
+                            let [a, b, c] = sim.vertices.map(|v| vertex_berry(v, n, eta));
+                            let add = volume_scale * (area * (a + b + c) / 3.0);
+                            for value in &mut local_acc.as_slice_mut().unwrap()[i_full..] {
+                                *value += add;
                             }
                         }
                     }
                 }
-                local_acc
+                (local_acc, row)
             },
         )
+        .map(|(acc, _)| acc)
         .reduce(
             || Array1::zeros(n_mu),
             |mut a, b| {
@@ -397,25 +345,17 @@ pub(crate) fn read_reset_fermi_cut_counts() -> FermiCutCounts {
 // ── 3D tetrahedron occupancy cut ─────────────────────────────────────────
 
 /// Map 4 barycentrics to physical 3D coords.
-fn bary_to_phys_3d(coords: &Array2<f64>, lam: &[f64; 4]) -> [f64; 3] {
-    [
-        lam[0] * coords[[0, 0]]
-            + lam[1] * coords[[1, 0]]
-            + lam[2] * coords[[2, 0]]
-            + lam[3] * coords[[3, 0]],
-        lam[0] * coords[[0, 1]]
-            + lam[1] * coords[[1, 1]]
-            + lam[2] * coords[[2, 1]]
-            + lam[3] * coords[[3, 1]],
-        lam[0] * coords[[0, 2]]
-            + lam[1] * coords[[1, 2]]
-            + lam[2] * coords[[2, 2]]
-            + lam[3] * coords[[3, 2]],
-    ]
+fn bary_to_phys_3d(coords: &[[f64; 3]; 4], lam: &[f64; 4]) -> [f64; 3] {
+    std::array::from_fn(|d| {
+        lam[0] * coords[0][d]
+            + lam[1] * coords[1][d]
+            + lam[2] * coords[2][d]
+            + lam[3] * coords[3][d]
+    })
 }
 
 /// Volume of a sub‑tet defined by 4 barycentric vertices.
-fn sub_tet_vol_3d(coords: &Array2<f64>, sub_lam: &[[f64; 4]; 4]) -> f64 {
+fn sub_tet_vol_3d(coords: &[[f64; 3]; 4], sub_lam: &[[f64; 4]; 4]) -> f64 {
     tet_vol_from_pts(
         bary_to_phys_3d(coords, &sub_lam[0]),
         bary_to_phys_3d(coords, &sub_lam[1]),
@@ -439,69 +379,36 @@ fn combine_bary_4(alpha: &[f64; 4], lam: &[[f64; 4]; 4]) -> [f64; 4] {
 /// K‑quadrature over a single sub‑tetrahedron defined by barycentric vertices.
 fn sub_tet_k_quad(
     sub_lam: &[[f64; 4]; 4],
-    bands: &[&[f64]],
-    kmats: &[&Array2<Complex<f64>>],
-    n: usize,
+    row: &[BerryTransition<4>],
     eta: f64,
-    nsta: usize,
-    coords: &Array2<f64>,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
+    coords: &[[f64; 3]; 4],
 ) -> f64 {
     let sub_vol = sub_tet_vol_3d(coords, sub_lam);
     if sub_vol < 1e-30 {
         return 0.0;
     }
+    let lambda = TET_QUAD_PTS_4.map(|alpha| combine_bary_4(&alpha, sub_lam));
+    let berry = berry_quadrature(row, &lambda, eta);
     let mut total = 0.0;
-    for iq in 0..4 {
-        let alpha = &TET_QUAD_PTS_4[iq];
-        let w = TET_QUAD_WTS_4[iq];
-        let lam = combine_bary_4(alpha, sub_lam);
-        total += sub_vol
-            * w
-            * eval_berry_band_at_lam_buf(n, bands, kmats, &lam, eta, nsta, e_buf, k_buf);
+    for (value, weight) in berry.into_iter().zip(TET_QUAD_WTS_4) {
+        total += sub_vol * weight * value;
     }
     total
 }
 
-/// Hybrid 3D: vertex‑average $\Omega$ for full/empty; K‑quadrature for partial.
-fn tetrahedron_occupied_hybrid(
-    coords: &Array2<f64>,
+/// Only the partially occupied interval reaches this function. The sorted
+/// indices, vertex average and transition row are shared across all its cuts.
+fn tetrahedron_partial_hybrid(
+    coords: &[[f64; 3]; 4],
     e_v: [f64; 4],
-    omega_v: [f64; 4],
-    bands: &[&[f64]],
-    kmats: &[&Array2<Complex<f64>>],
+    [a, b, c, d]: [usize; 4],
+    full_val: f64,
+    row: &[BerryTransition<4>],
     mu: f64,
     eta: f64,
-    n: usize,
-    nsta: usize,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
 ) -> f64 {
     let eps = ENERGY_CUT_EPS;
-    let full_vol = tet_vol_from_pts(
-        [coords[[0, 0]], coords[[0, 1]], coords[[0, 2]]],
-        [coords[[1, 0]], coords[[1, 1]], coords[[1, 2]]],
-        [coords[[2, 0]], coords[[2, 1]], coords[[2, 2]]],
-        [coords[[3, 0]], coords[[3, 1]], coords[[3, 2]]],
-    );
-    if full_vol < eps {
-        return 0.0;
-    }
-    let e_min = e_v.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-    let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-
-    if mu <= e_min + eps {
-        return 0.0;
-    }
-    if mu >= e_max - eps {
-        return full_vol * (omega_v[0] + omega_v[1] + omega_v[2] + omega_v[3]) / 4.0;
-    }
-
-    // Sort by energy: e[a] ≤ e[b] ≤ e[c] ≤ e[d]
-    let mut idx: [usize; 4] = [0, 1, 2, 3];
-    idx.sort_by(|&i, &j| e_v[i].partial_cmp(&e_v[j]).unwrap());
-    let (a, b, c, d) = (idx[0], idx[1], idx[2], idx[3]);
+    let quad = |sub| sub_tet_k_quad(&sub, row, eta, coords);
 
     let unit = |i: usize| -> [f64; 4] {
         let mut l = [0.0; 4];
@@ -524,70 +431,22 @@ fn tetrahedron_occupied_hybrid(
 
     if mu <= e_v[b] + eps {
         // 1 below (a) → sub‑tet {a, cut(a,b), cut(a,c), cut(a,d)}
-        sub_tet_k_quad(
-            &[unit(a), cut_bary(a, b), cut_bary(a, c), cut_bary(a, d)],
-            bands,
-            kmats,
-            n,
-            eta,
-            nsta,
-            coords,
-            e_buf,
-            k_buf,
-        )
+        quad([unit(a), cut_bary(a, b), cut_bary(a, c), cut_bary(a, d)])
     } else if mu <= e_v[c] + eps {
         // Average the two diagonals of the cut prism. Either triangulation
         // is valid, but using only one makes quadrature depend on how nearly
         // equal vertex energies are ordered (including k / -k partners).
-        let mut split = |c, d| {
-            sub_tet_k_quad(
-                &[unit(a), unit(b), cut_bary(a, c), cut_bary(b, d)],
-                bands,
-                kmats,
-                n,
-                eta,
-                nsta,
-                coords,
-                e_buf,
-                k_buf,
-            ) + sub_tet_k_quad(
-                &[unit(a), cut_bary(a, c), cut_bary(a, d), cut_bary(b, d)],
-                bands,
-                kmats,
-                n,
-                eta,
-                nsta,
-                coords,
-                e_buf,
-                k_buf,
-            ) + sub_tet_k_quad(
-                &[unit(b), cut_bary(b, c), cut_bary(b, d), cut_bary(a, c)],
-                bands,
-                kmats,
-                n,
-                eta,
-                nsta,
-                coords,
-                e_buf,
-                k_buf,
-            )
+        let split = |c, d| {
+            let ac = cut_bary(a, c);
+            let bd = cut_bary(b, d);
+            quad([unit(a), unit(b), ac, bd])
+                + quad([unit(a), ac, cut_bary(a, d), bd])
+                + quad([unit(b), cut_bary(b, c), bd, ac])
         };
         0.5 * (split(c, d) + split(d, c))
     } else {
         // 3 below (a,b,c) → full − sub‑tet(d, cut(a,d), cut(b,d), cut(c,d))
-        let full_val = full_vol * (omega_v[0] + omega_v[1] + omega_v[2] + omega_v[3]) / 4.0;
-        full_val
-            - sub_tet_k_quad(
-                &[unit(d), cut_bary(a, d), cut_bary(b, d), cut_bary(c, d)],
-                bands,
-                kmats,
-                n,
-                eta,
-                nsta,
-                coords,
-                e_buf,
-                k_buf,
-            )
+        full_val - quad([unit(d), cut_bary(a, d), cut_bary(b, d), cut_bary(c, d)])
     }
 }
 
@@ -605,13 +464,13 @@ fn integrate_fermi_cut_3d_t0(
     let inv_ny = 1.0 / ny as f64;
     let inv_nz = 1.0 / nz as f64;
     let n_mu = mu.len();
-    let _mu_slice = mu.as_slice().unwrap();
+    let mu_slice = mu.as_slice().unwrap();
 
     let result = (0..nx * ny * nz)
         .into_par_iter()
         .fold(
-            || Array1::<f64>::zeros(n_mu),
-            |mut local_acc, idx| {
+            || (Array1::<f64>::zeros(n_mu), Vec::new()),
+            |(mut local_acc, mut row), idx| {
                 let iz = idx % nz;
                 let iy = (idx / nz) % ny;
                 let ix = idx / (ny * nz);
@@ -619,75 +478,20 @@ fn integrate_fermi_cut_3d_t0(
                     ix, iy, iz, nx, ny, nz, inv_nx, inv_ny, inv_nz, all_pts,
                 );
                 for sim in &sims {
-                    let coords = fixed_coords_to_array2(&sim.coords);
-                    let vol = tet_vol_from_pts(
-                        [sim.coords[0][0], sim.coords[0][1], sim.coords[0][2]],
-                        [sim.coords[1][0], sim.coords[1][1], sim.coords[1][2]],
-                        [sim.coords[2][0], sim.coords[2][1], sim.coords[2][2]],
-                        [sim.coords[3][0], sim.coords[3][1], sim.coords[3][2]],
-                    );
+                    let [p0, p1, p2, p3] = sim.coords;
+                    let vol = tet_vol_from_pts(p0, p1, p2, p3);
                     if vol < ENERGY_CUT_EPS {
                         continue;
                     }
                     let volume_scale = sim.volume / vol;
                     let nsta = sim.vertices[0].band.len();
 
-                    // Precompute vertex Ω.
-                    let (_g0, o0) = eval_berry_kernel(
-                        sim.vertices[0].band.as_slice().unwrap(),
-                        &sim.vertices[0].k_ab,
-                        eta,
-                        nsta,
-                    );
-                    let (_g1, o1) = eval_berry_kernel(
-                        sim.vertices[1].band.as_slice().unwrap(),
-                        &sim.vertices[1].k_ab,
-                        eta,
-                        nsta,
-                    );
-                    let (_g2, o2) = eval_berry_kernel(
-                        sim.vertices[2].band.as_slice().unwrap(),
-                        &sim.vertices[2].k_ab,
-                        eta,
-                        nsta,
-                    );
-                    let (_g3, o3) = eval_berry_kernel(
-                        sim.vertices[3].band.as_slice().unwrap(),
-                        &sim.vertices[3].k_ab,
-                        eta,
-                        nsta,
-                    );
-
-                    let v0 = &sim.vertices[0];
-                    let v1 = &sim.vertices[1];
-                    let v2 = &sim.vertices[2];
-                    let v3 = &sim.vertices[3];
-                    let bands: [&[f64]; 4] = [
-                        v0.band.as_slice().unwrap(),
-                        v1.band.as_slice().unwrap(),
-                        v2.band.as_slice().unwrap(),
-                        v3.band.as_slice().unwrap(),
-                    ];
-                    let kmats: [&Array2<Complex<f64>>; 4] =
-                        [&v0.k_ab, &v1.k_ab, &v2.k_ab, &v3.k_ab];
-                    let mut e_buf = vec![0.0f64; nsta];
-                    let mut k_buf = vec![Complex::new(0.0, 0.0); nsta];
-
                     for n in 0..nsta {
-                        let e_v = [
-                            sim.vertices[0].band[n],
-                            sim.vertices[1].band[n],
-                            sim.vertices[2].band[n],
-                            sim.vertices[3].band[n],
-                        ];
-                        let omega_v = [o0[n], o1[n], o2[n], o3[n]];
+                        let e_v = sim.vertices.map(|v| v.band[n]);
                         let e_min = e_v.iter().fold(f64::INFINITY, |a, &b| a.min(b));
                         let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-                        let full_val =
-                            vol * (omega_v[0] + omega_v[1] + omega_v[2] + omega_v[3]) / 4.0;
 
                         // Sorted-μ sweep: binary search for break points.
-                        let mu_slice = mu.as_slice().unwrap();
                         let i_partial = mu_slice.partition_point(|&x| x <= e_min + ENERGY_CUT_EPS);
                         let i_full = mu_slice.partition_point(|&x| x < e_max - ENERGY_CUT_EPS);
 
@@ -699,29 +503,42 @@ fn integrate_fermi_cut_3d_t0(
                                 .fetch_add(i_full.saturating_sub(i_partial), Ordering::Relaxed);
                         }
 
-                        // Empty region μ[0..i_partial]: skip (zero contribution).
-
-                        // Partial region μ[i_partial..i_full]: K‑quadrature.
-                        for im in i_partial..i_full {
-                            local_acc[im] += volume_scale
-                                * tetrahedron_occupied_hybrid(
-                                    &coords, e_v, omega_v, &bands, &kmats, mu[im], eta, n, nsta,
-                                    &mut e_buf, &mut k_buf,
-                                );
+                        if i_partial == n_mu && i_full == n_mu {
+                            continue;
+                        }
+                        // Three occupied vertices also need the full integral, for the complement.
+                        let [a, b, c, d] = sim.vertices.map(|v| vertex_berry(v, n, eta));
+                        let full_val = vol * (a + b + c + d) / 4.0;
+                        if i_partial < i_full {
+                            let mut order = [0, 1, 2, 3];
+                            order.sort_by(|&i, &j| e_v[i].partial_cmp(&e_v[j]).unwrap());
+                            prepare_berry_row(sim.vertices, n, &mut row);
+                            for im in i_partial..i_full {
+                                local_acc[im] += volume_scale
+                                    * tetrahedron_partial_hybrid(
+                                        &sim.coords,
+                                        e_v,
+                                        order,
+                                        full_val,
+                                        &row,
+                                        mu[im],
+                                        eta,
+                                    );
+                            }
                         }
 
-                        // Full region μ[i_full..]: range add.
                         if i_full < n_mu {
                             let add = volume_scale * full_val;
-                            for im in i_full..n_mu {
-                                local_acc[im] += add;
+                            for value in &mut local_acc.as_slice_mut().unwrap()[i_full..] {
+                                *value += add;
                             }
                         }
                     }
                 }
-                local_acc
+                (local_acc, row)
             },
         )
+        .map(|(acc, _)| acc)
         .reduce(
             || Array1::zeros(n_mu),
             |mut a, b| {

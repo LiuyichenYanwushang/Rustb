@@ -768,9 +768,10 @@ Each axis is either `Sampling::Fixed(value)` or `Sampling::Values(series)`.
 **At most one axis may be `Values`**: that axis is evaluated from one shared
 k-mesh preparation, so eigenstates, velocity kernels and band tracking are
 computed once however many samples you ask for. Sampling two axes at once is
-rejected before any k-mesh work. Total cost is preparation plus the evaluations
-at each sample; temperature scans still repeat the energy cuts, convolutions
-or simplex quadrature on the shared vertex data.
+rejected before any k-mesh work. Temperature scans repeat energy cuts,
+convolutions or optical simplex quadrature on the shared vertex data.
+Quantum geometry also shares the geometry at each integration point across
+temperatures or chemical potentials; occupation weights are sample-specific.
 
 ```rust
 let mu = Array1::linspace(-1.0, 1.0, 101);
