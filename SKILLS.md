@@ -1655,6 +1655,99 @@ The extraction returns only isotropic exchange: `J_ij(R)` multiplies the
 would require spinor extraction; spin-off-diagonal blocks in a spinful input
 model are rejected.
 
+### Nonequilibrium Keldysh–LKAG exchange
+
+Use this path for the response of **frozen** local fields, not to solve a
+self-consistent magnetic or electronic transient. The steady solver inverts
+`Gᴿ = [(E + iΓ/2) I − H]⁻¹`, `Gᴬ = Gᴿ†` and uses the lesser Green function
+`G^< = iΓ Gᴿ F Gᴬ`. Energies are in eV, ℏ = 1.
+The positive **full** linewidth `Γ` specifies a spatially uniform wide-band
+coupling. It affects the state. No implicit shift of the chemical potential,
+vertex corrections or fixed-density adjustment is made.
+
+```rust
+use Rustb::prelude::*;
+use ndarray::array;
+use num_complex::Complex64 as C;
+
+let mut model = Model::<true, 1>::new(array![[2.]], array![[0.], [0.5]], None)?;
+model.set_onsite(&array![0.8, 0.8], SpinDirection::Z)?;
+model.set_hop(-0.2, 0, 1, &array![0], None)?;
+let mesh = KMesh::new([1])?; // isolated dimer
+let bonds = [ExchangeBond { i: 0, j: 1, r: [0] }];
+let bath = KeldyshBath::Fermi {
+    gamma_ev: 0.06, mu_ev: 0., occupation: Occupation::ZeroTemperature,
+};
+let solver = model.keldysh(&mesh)?;
+let edges = EnergyGrid::new(-6., 6., 4801)?;
+let j = solver.exchange(&bonds, &edges, &bath)?;
+println!("Jxx in eV = {}", j[0].forward[[0,0]]);
+
+let drive = FloquetDrive::with_modes(2.5, vec![LightMode::new(1, array![C::from(0.9)])]);
+let driven = model.driven(&drive).keldysh(&mesh, &FloquetTruncation::new(4))?;
+let zone = EnergyGrid::new(-1.25, 1.25, 1001)?;
+let average = driven.exchange(&bonds, &zone, &bath)?;
+let g = driven.green(0, 0.1, &bath)?; // mesh row, quasienergy, reservoir
+```
+
+- **Sites and bonds.** Use zero-based atom indices (in each atom's declared
+  orbital order), or one site per orbital without atoms. A pair of collinear
+  channels is combined with `to_spinful()`; use matching Wannier gauges and
+  a common energy reference. `forward` receives at `(i,0)` from `(j,R)`;
+  `reverse` receives at `(j,0)` from `(i,−R)`. A self-pair at `R=0` is excluded.
+  Each propagator is transformed separately with `exp(−2πik·R)/Nk` in lattice
+  gauge, **before** the bubble. Use `2|R_d| < N_d` and converge the k mesh:
+  being inside that box does not exclude finite-mesh image contributions.
+- **Reservoir.** `KeldyshBath::Nonthermal { gamma_ev, filling: &f }` takes a
+  scalar `Fn(f64) -> f64` (for instance a two-step distribution). A common
+  static scalar occupation still gives `G^< = f (Gᴬ − Gᴿ)` and the reciprocal
+  retarded LKAG formula. For bias or coherences, `KeldyshBath::Matrix` takes
+  `Fn(f64) -> Result<Array2<C>>` returning a Hermitian `0 ≤ F ≤ I` in the
+  physical spin-major basis. This specifies injection, not the equal-time
+  density matrix. The [working example](examples/keldysh.rs) uses different
+  chemical potentials on two sites. Callbacks must be `Sync` and pure.
+- **Floquet.** Use the driven constructor, **not** `effective` or a static
+  solve of a Sambe model with a single Fermi function. Rustb orders indices
+  as `(spin, n, orbital)`, `n = -N..N`; `H_F[n,m] = H^(m−n) + nW δ_nm`.
+  A stationary reservoir is diagonal in the photon indices with `F(E−nW)`
+  (the opposite index convention uses `F(E+mW)`). The full photon trace
+  retains coherences, with no division by `2N+1`. At zero drive it tiles
+  `[-(N+1/2)W, (N+1/2)W]`, not the entire real axis at finite `N`.
+- **Integration.** Supply increasing `Array1<f64>` bin edges; the midpoint
+  rule includes `dE/(2π)`. Resolve narrow resonances and distribution steps,
+  enlarge the static window to include occupied tails and test the photon
+  cutoff separately. Near resonance, a linewidth close to machine precision
+  relative to the electronic energy scale can make the inverse inaccurate
+  even if every result is finite. Cache cost is one dense Hamiltonian per k;
+  the solver shares the inversion across bonds and parallelizes energy ranges
+  except on reference Netlib. Use one BLAS thread per worker. Changing the
+  worker count can affect the last digits of the quadrature sum.
+- **Vertices and normalization.** For spin-conserving bare models the default
+  is `V_i^a = σ_a ⊗ (H↑_ii − H↓_ii)/2` from `R=0`. In the driven problem each
+  element is Peierls-dressed using its own two centres. The position coupling
+  is held fixed. Use `solver.set_vertex(site, vertex)?` for spin mixing, or
+  to exclude lattice-fixed contributions even when they conserve spin.
+  `SpinVertex::rotations(&local)?` forms `i[local,σ_a]/2`; `splitting` takes
+  an orbital splitting; `new` accepts all three Hermitian derivative matrices.
+  Supply vertices in the working basis: for periodic problems use `sambe` on
+  a bare vertex with local Cartesian centres, or give explicit photon blocks.
+  For a collinear z reference use the transverse xx or yy response, not a
+  trace over three axes. The signed splitting gives a rotation curvature;
+  divide by `sign(axis_i · axis_j)` for the corresponding unit-vector `J`.
+  With ordered pairs the torque coefficient is `2J`. A single reference does
+  not determine a unique unrestricted spin Hamiltonian.
+- **Directionality.** `reciprocal()` and `nonreciprocal()` compute half the
+  sum and difference with `reverse.t()`. Spin-space antisymmetry (DMI) can
+  be reciprocal. Do not send a nonreciprocal tensor to a Hermitian `Magnon`.
+- **Other propagators.** `Rustb::keldysh::exchange_integrand` takes a possibly
+  rectangular `KeldyshGreen` block for a custom stationary self-energy.
+  `time_kernel(t-t_prime, &vi, &vj, &greater, &lesser)` takes both **forward**
+  blocks at `(t,t′)`, with `G^> = −i⟨c c†⟩`, `G^< = i⟨c† c⟩`. It returns the
+  causal kernel and connected symmetrized force noise, not a stochastic field
+  normalized by moments. `exchange_moments(&delays, &samples)` integrates a
+  finite delay window starting at zero. The slow expansion uses `M₀, −M₁,
+  M₂/2`; raw moments are not Gilbert or inertia constants by themselves.
+
 ### Reading a TB2J `exchange.out` file
 
 `Magnon::<3>::from_tb2j_exchange_out(path)` reads the text file written by

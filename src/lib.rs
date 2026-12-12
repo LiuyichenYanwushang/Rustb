@@ -64,6 +64,9 @@
 //! <details open>
 //! <summary>Exchange and magnons</summary>
 //!
+//! - **Nonequilibrium exchange:** [`Model::keldysh`] or `model.driven(&drive).keldysh(...)`
+//!   → [`Keldysh::exchange`] for directed, static or period-averaged cross responses;
+//!   [`keldysh::time_kernel`] for externally supplied two-time propagators.
 //! - [`Magnon<DIM>`](Magnon), a separate spin model mirroring [`Model`]:
 //!   - **Build and edit:** [`Magnon::empty`], [`Magnon::new`],
 //!     [`set_exchange`](Magnon::set_exchange), [`add_exchange`](Magnon::add_exchange),
@@ -239,6 +242,7 @@ pub mod hubbard;
 pub mod io;
 #[cfg(feature = "cryspglib")]
 pub mod irrep_analysis;
+pub mod keldysh;
 pub mod kpath;
 pub mod kplane;
 pub mod kpoints;
@@ -290,6 +294,9 @@ pub use crate::irrep_analysis::{
     IrrepBandReport, IrrepCalculationOptions, IrrepCalculationReport, IrrepCharacter,
     IrrepHamiltonianOperationDiagnostic, IrrepKPointReport, IrrepMultiplicity,
 };
+pub use crate::keldysh::{
+    BondExchange, ExchangeBond, Keldysh, KeldyshBath, KeldyshGreen, SpinVertex,
+};
 pub use crate::kpath::*;
 pub use crate::kplane::*;
 pub use crate::kpoints::*;
@@ -308,12 +315,13 @@ pub use crate::solve_ham::Solve;
 /// as [`Solve`] and [`Kpath`] into scope with `use Rustb::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        Atom, AtomId, AtomType, Batch, Channels, CollinearModel, Conditions, CutModel, Driven,
-        Eigenpairs, EnergyGrid, EnergyWindow, ExchangeParams, FieldSymmetry, Floquet, FloquetDrive,
-        FloquetEffectiveOptions, FloquetTruncation, Gauge, HasRMatrix, HubbardModel, Integration,
-        KMesh, KPath, KPlane, Kpath, LightMode, Magnon, MagnonSambe, Model, NoRMatrix, Occupation,
-        OrbProj, OrbitalId, Parameters, Point, RMatrixData, Response, Result, Sampling, Solve,
-        SpinDirection, SurfGreen, SurfaceSpectrum, TbError, ToMagnon, at, on, plot,
+        Atom, AtomId, AtomType, Batch, BondExchange, Channels, CollinearModel, Conditions,
+        CutModel, Driven, Eigenpairs, EnergyGrid, EnergyWindow, ExchangeBond, ExchangeParams,
+        FieldSymmetry, Floquet, FloquetDrive, FloquetEffectiveOptions, FloquetTruncation, Gauge,
+        HasRMatrix, HubbardModel, Integration, KMesh, KPath, KPlane, Keldysh, KeldyshBath,
+        KeldyshGreen, Kpath, LightMode, Magnon, MagnonSambe, Model, NoRMatrix, Occupation, OrbProj,
+        OrbitalId, Parameters, Point, RMatrixData, Response, Result, Sampling, Solve,
+        SpinDirection, SpinVertex, SurfGreen, SurfaceSpectrum, TbError, ToMagnon, at, on, plot,
     };
     #[cfg(feature = "cryspglib")]
     pub use crate::{AtomicOrbitalBasis, BasisSymmetryRepresentation, SymmetryParameters};

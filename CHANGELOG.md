@@ -2,6 +2,17 @@
 
 ## 0.8.0 — Unreleased
 
+### Nonequilibrium exchange
+
+- `Model<true, ..>` and `CollinearModel` now support `keldysh(&mesh)` and
+  `driven(&drive).keldysh(&mesh, &trunc)`. Compute directed electronic
+  exchange in the stationary or period-averaged state with thermal,
+  nonthermal or matrix reservoir fillings and optional local spinor vertices.
+  The full Sambe calculation uses `E - nW` and one quasienergy zone.
+- `keldysh::time_kernel` and `exchange_moments` use externally supplied
+  propagators for the causal response, symmetrized noise and memory moments.
+  These APIs do not change `Magnon::from_model` or assume reciprocity.
+
 ### Migration from 0.7
 
 This is a breaking API change, not a compatibility layer. Start with
