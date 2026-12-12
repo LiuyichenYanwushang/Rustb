@@ -48,8 +48,8 @@
 //! };
 //!
 //! # fn main() -> Result<()> {
-//! let mut bare = Model::<true, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
-//! bare.add_hop(-1.0, 0, 0, &array![1], None);
+//! let mut bare = Model::<true, 1>::new(array![[1.0]], array![[0.0]], None)?;
+//! bare.add_hop(-1.0, 0, 0, &array![1], None)?;
 //!
 //! let hubbard = HubbardModel::with_uniform_u(bare, 2.0)?;
 //! let mut params = MeanFieldParams::new(
@@ -79,8 +79,8 @@
 //! use Rustb::*;
 //!
 //! # fn main() -> Result<()> {
-//! let mut bare = Model::<true, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
-//! bare.add_hop(-1.0, 0, 0, &array![1], None);
+//! let mut bare = Model::<true, 1>::new(array![[1.0]], array![[0.0]], None)?;
+//! bare.add_hop(-1.0, 0, 0, &array![1], None)?;
 //!
 //! // One interaction per orbital, or a uniform value for every orbital.
 //! let solver = HubbardModel::with_uniform_u(bare, 2.0)?;
@@ -107,7 +107,7 @@
 //! let filling = model.electron_filling(&[61], 0.0, params.occupation)?;
 //! let total_spin = model.spin_moment(&[61], 0.0, params.occupation)?;
 //! let local_spin = model.local_spin_moment(&[61], 0.0, params.occupation)?;
-//! let band_spin = model.spin_expectation_onek(&arr1(&[0.0]))?;
+//! let band_spin = model.spin_expectation(at(&arr1(&[0.0])))?;
 //!
 //! assert!(filling.is_finite());
 //! assert_eq!(total_spin.len(), 3);
@@ -118,13 +118,13 @@
 //! ```
 
 use crate::error::{Result, TbError};
-
 use crate::model::utils::find_R;
 use crate::model::{Gauge, Model, NoRMatrix, RMatrixData};
 use crate::ndarray_lapack::eigh_full;
 use crate::thermodynamics::{Occupation, fermi_from_width};
+use crate::{Point, Solve};
 use ndarray::parallel::prelude::*;
-use ndarray::{Array1, Array2, Array3, ArrayBase, Axis, Data, Ix1};
+use ndarray::{Array1, Array2, Array3, Axis};
 use ndarray_linalg::UPLO;
 use num_complex::Complex;
 
@@ -472,22 +472,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 
 /// Spin observables available on spinful tight-binding models.
 impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
-    /// Return `⟨Sx⟩`, `⟨Sy⟩`, and `⟨Sz⟩` for every band at one k-point.
+    /// Return `⟨Sx⟩`, `⟨Sy⟩`, and `⟨Sz⟩` for every band at one [k-point](crate::at).
     ///
     /// The result has shape `(nsta, 3)` and is expressed in units of `ℏ`.
     /// Individual values inside an exactly degenerate band subspace are
     /// gauge-dependent; the trace over the degenerate subspace is invariant.
-    pub fn spin_expectation_onek<S: Data<Elem = f64>>(
-        &self,
-        k: &ArrayBase<S, Ix1>,
-    ) -> Result<Array2<f64>> {
-        if k.len() != DIM {
-            return Err(TbError::KVectorLengthMismatch {
-                expected: DIM,
-                actual: k.len(),
-            });
-        }
-        let (_, eigenvectors) = eigh_full(&self.gen_ham(k, Gauge::Atom), UPLO::Lower)?;
+    pub fn spin_expectation(&self, query: Point<'_>) -> Result<Array2<f64>> {
+        let eigenvectors = self.eigenpairs(query)?.vectors;
         Ok(band_spin_expectations(&eigenvectors, self.norb()))
     }
 
@@ -1016,12 +1007,11 @@ fn local_spin_moment_from_spectra(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SpinDirection;
-    use crate::solve_ham::Solve;
+    use crate::{SpinDirection, at, on};
     use ndarray::{Axis, array};
 
     fn atomic_model() -> Model<true, 1> {
-        Model::<true, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap()
+        Model::<true, 1>::new(array![[1.0]], array![[0.0]], None).unwrap()
     }
 
     #[test]
@@ -1039,7 +1029,7 @@ mod tests {
         };
 
         let model = hubbard.solve_hartree_fock(&params).unwrap();
-        let bands = model.solve_band_onek(&array![0.0]).unwrap();
+        let bands = model.energies(at(&array![0.0])).unwrap();
         assert!((bands[0] + 1.0).abs() < 1e-9);
         assert!((bands[1] - 1.0).abs() < 1e-9);
 
@@ -1066,11 +1056,11 @@ mod tests {
         };
 
         let model = hubbard.solve_hartree_fock(&params).unwrap();
-        let bands = model.solve_band_onek(&array![0.0]).unwrap();
+        let bands = model.energies(at(&array![0.0])).unwrap();
         assert!((bands[0] + 1.0).abs() < 1e-9);
         assert!((bands[1] - 1.0).abs() < 1e-9);
 
-        let hamiltonian = model.gen_ham(&array![0.0], Gauge::Lattice);
+        let hamiltonian = model.hamiltonian(at(&array![0.0]), Gauge::Lattice).unwrap();
         assert!((hamiltonian[[0, 1]].re + 0.6).abs() < 1e-9);
         assert!((hamiltonian[[0, 1]].im - 0.8).abs() < 1e-9);
         assert!((hamiltonian[[1, 0]] - hamiltonian[[0, 1]].conj()).norm() < 1e-12);
@@ -1086,7 +1076,7 @@ mod tests {
     #[test]
     fn fixed_initial_filling_handles_a_metal_with_smearing() {
         let mut bare = atomic_model();
-        bare.add_hop(-1.0, 0, 0, &array![1], None);
+        bare.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
         let reference_mu = 0.37;
         let occupation = Occupation::FermiSmearing { width: 0.05 };
         let hubbard = HubbardModel::with_uniform_u(bare.clone(), 0.0).unwrap();
@@ -1098,8 +1088,8 @@ mod tests {
 
         let model = hubbard.solve_hartree_fock(&params).unwrap();
         let k_points = uniform_k_mesh(&[64]).unwrap();
-        let bare_bands = bare.solve_band_all_parallel(&k_points).unwrap();
-        let shifted_bands = model.solve_band_all_parallel(&k_points).unwrap();
+        let bare_bands = bare.energies(on(&k_points).parallel()).unwrap();
+        let shifted_bands = model.energies(on(&k_points).parallel()).unwrap();
         let difference = &bare_bands - &shifted_bands;
         assert!(
             difference
@@ -1127,15 +1117,23 @@ mod tests {
         );
 
         let model = hubbard.solve_hartree_fock(&params).unwrap();
-        let bands = model.solve_band_onek(&array![0.0]).unwrap();
+        let bands = model.energies(at(&array![0.0])).unwrap();
         assert!(bands.iter().all(|&energy| (energy + 0.25).abs() < 1e-12));
+    }
+
+    #[test]
+    fn spin_expectation_rejects_invalid_points() {
+        let model = atomic_model();
+        for k in [array![0.0, 0.0], array![f64::NAN]] {
+            assert!(model.spin_expectation(at(&k)).is_err());
+        }
     }
 
     #[test]
     fn spin_expectation_respects_spinor_basis() {
         let mut model = atomic_model();
-        model.add_onsite(&array![1.0], SpinDirection::X);
-        let spin = model.spin_expectation_onek(&array![0.0]).unwrap();
+        model.add_onsite(&array![1.0], SpinDirection::X).unwrap();
+        let spin = model.spin_expectation(at(&array![0.0])).unwrap();
 
         assert!((spin[[0, 0]] + 0.5).abs() < 1e-12);
         assert!((spin[[1, 0]] - 0.5).abs() < 1e-12);
@@ -1151,8 +1149,8 @@ mod tests {
         );
 
         let mut model = atomic_model();
-        model.add_onsite(&array![1.0], SpinDirection::Y);
-        let spin = model.spin_expectation_onek(&array![0.0]).unwrap();
+        model.add_onsite(&array![1.0], SpinDirection::Y).unwrap();
+        let spin = model.spin_expectation(at(&array![0.0])).unwrap();
         assert!((spin[[0, 1]] + 0.5).abs() < 1e-12);
         assert!((spin[[1, 1]] - 0.5).abs() < 1e-12);
     }

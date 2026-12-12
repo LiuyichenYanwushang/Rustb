@@ -1,4 +1,3 @@
-use super::Berry;
 use crate::{Model, SpinDirection};
 use ndarray::{Array2, Array3, array, s};
 use num_complex::Complex;
@@ -30,9 +29,8 @@ fn projector_phase(points: &[[f64; 2]]) -> f64 {
 #[test]
 fn atomic_sewing_preserves_radians_sign_and_spin_major_positions() {
     let mut model =
-        Model::<false, 2>::tb_model(Array2::eye(2), array![[0.31, -0.17], [-0.13, 0.23]], None)
-            .unwrap();
-    model.set_onsite(&array![-1.0, 1.0], None);
+        Model::<false, 2>::new(Array2::eye(2), array![[0.31, -0.17], [-0.13, 0.23]], None).unwrap();
+    model.set_onsite(&array![-1.0, 1.0], None).unwrap();
     let points = array![[0.12, -0.08], [0.49, -0.08], [1.12, -0.08]];
     // Atomic centres give +2 pi G dot tau. Compare the spectrum without
     // assuming that unsorted Wilson eigenvalues follow the occupied-band order.
@@ -45,10 +43,11 @@ fn atomic_sewing_preserves_radians_sign_and_spin_major_positions() {
     assert!((model.berry_loop(&reversed, &[0]).unwrap()[0] + 2.0 * PI * 0.31).abs() < 1e-12);
 
     let mut spinful =
-        Model::<true, 2>::tb_model(Array2::eye(2), array![[0.17, 0.29], [-0.21, 0.11]], None)
-            .unwrap();
-    spinful.set_onsite(&array![-0.2, 0.3], None);
-    spinful.add_onsite(&array![-1.1, -0.8], SpinDirection::Z);
+        Model::<true, 2>::new(Array2::eye(2), array![[0.17, 0.29], [-0.21, 0.11]], None).unwrap();
+    spinful.set_onsite(&array![-0.2, 0.3], None).unwrap();
+    spinful
+        .add_onsite(&array![-1.1, -0.8], SpinDirection::Z)
+        .unwrap();
     // Energies [-1.3, -0.5, 0.9, 1.1] keep the spin-major basis order.
     for (band, position) in [0.17, -0.21, 0.17, -0.21].into_iter().enumerate() {
         let phase = spinful.berry_loop(&points, &[band]).unwrap()[0];
@@ -59,12 +58,11 @@ fn atomic_sewing_preserves_radians_sign_and_spin_major_positions() {
 
 #[test]
 fn complex_band_loops_flux_and_wannier_match_analytic_projectors() {
-    let mut model =
-        Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-    model.set_onsite(&array![0.5, -0.5], None);
-    model.set_hop(0.1, 0, 0, &array![0, 1], None);
-    model.set_hop(-0.1, 1, 1, &array![0, 1], None);
-    model.set_hop(0.8, 0, 1, &array![1, 0], None);
+    let mut model = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+    model.set_onsite(&array![0.5, -0.5], None).unwrap();
+    model.set_hop(0.1, 0, 0, &array![0, 1], None).unwrap();
+    model.set_hop(-0.1, 1, 1, &array![0, 1], None).unwrap();
+    model.set_hop(0.8, 0, 1, &array![1, 0], None).unwrap();
     let points = [
         [0.0, 0.13],
         [0.12, 0.13],
@@ -163,9 +161,8 @@ fn complex_band_loops_flux_and_wannier_match_analytic_projectors() {
 #[test]
 fn berry_batch_sorts_columns_and_preserves_empty_outer_axis() {
     let mut model =
-        Model::<false, 2>::tb_model(Array2::eye(2), array![[0.31, -0.17], [-0.13, 0.23]], None)
-            .unwrap();
-    model.set_onsite(&array![-1.0, 1.0], None);
+        Model::<false, 2>::new(Array2::eye(2), array![[0.31, -0.17], [-0.13, 0.23]], None).unwrap();
+    model.set_onsite(&array![-1.0, 1.0], None).unwrap();
     let batch = array![
         [[0.1, 0.2], [0.6, 0.2], [1.1, 0.2]],
         [[0.1, 0.2], [0.1, 0.7], [0.1, 1.2]],
@@ -194,7 +191,7 @@ fn berry_batch_sorts_columns_and_preserves_empty_outer_axis() {
 
 #[test]
 fn berry_rejects_invalid_loops_bands_models_and_plane_inputs() {
-    let model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.2, 0.1]], None).unwrap();
+    let model = Model::<false, 2>::new(Array2::eye(2), array![[0.2, 0.1]], None).unwrap();
     let valid = array![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]];
     for invalid in [
         Array2::zeros((0, 2)),
@@ -280,8 +277,8 @@ fn berry_rejects_invalid_loops_bands_models_and_plane_inputs() {
 
 #[test]
 fn berry_propagates_generated_hamiltonian_errors_from_parallel_workers() {
-    let mut model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
-    model.set_hop(f64::MAX, 0, 0, &array![1, 0], None);
+    let mut model = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+    model.set_hop(f64::MAX, 0, 0, &array![1, 0], None).unwrap();
     model.validate().unwrap(); // Stored data are finite; H(0) overflows.
     let bad_loop = array![[0.0, 0.0], [0.0, 1.0]];
     assert!(model.berry_loop(&bad_loop, &[0]).is_err());
@@ -317,9 +314,9 @@ fn berry_propagates_generated_hamiltonian_errors_from_parallel_workers() {
 
 #[test]
 fn berry_rejects_exactly_orthogonal_adjacent_selected_states() {
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
-    model.set_hop(0.5, 0, 0, &array![1], None);
-    model.set_hop(-0.5, 1, 1, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+    model.set_hop(0.5, 0, 0, &array![1], None).unwrap();
+    model.set_hop(-0.5, 1, 1, &array![1], None).unwrap();
     // H(k) = diag(cos(2 pi k), -cos(2 pi k)): the lowest band switches
     // between exact coordinate basis vectors, making the overlap exactly 0.
     let points = array![[0.0], [0.5], [1.0]];
@@ -333,9 +330,9 @@ fn berry_rejects_exactly_orthogonal_adjacent_selected_states() {
 
 #[test]
 fn determinant_underflow_does_not_affect_unitarized_wilson_links() {
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
-    model.set_onsite(&array![1e-8, -1e-8], None);
-    model.set_hop(1.0, 0, 1, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+    model.set_onsite(&array![1e-8, -1e-8], None).unwrap();
+    model.set_hop(1.0, 0, 1, &array![1], None).unwrap();
     // Opposite points of this gapped two-band loop have overlap magnitude
     // m/sqrt(1+m^2), approximately 1e-8. Every link is nonsingular, but the
     // raw product of 48 links underflows. Backtracking cancels the phase.

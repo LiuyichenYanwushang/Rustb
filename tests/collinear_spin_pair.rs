@@ -2,7 +2,7 @@
 
 use Rustb::{
     Atom, AtomType, CenterResolvedBasis, CollinearModel, CollinearMoments,
-    HamiltonianSymmetrizationParameters, Model, OrbitalId, SpinTolerances,
+    HamiltonianSymmetrizationParameters, Model, OrbitalId, Solve, SpinTolerances, at,
     detect_collinear_spin_group,
 };
 use cryspglib::Crystal;
@@ -17,7 +17,7 @@ fn onsite(model: &Model<false, 3>, orbital: usize) -> Complex64 {
 }
 
 fn two_site_model(onsite_energy: f64) -> Model<false, 3> {
-    let mut model = Model::<false, 3>::tb_model(
+    let mut model = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
         Some(vec![
@@ -27,15 +27,19 @@ fn two_site_model(onsite_energy: f64) -> Model<false, 3> {
     )
     .unwrap();
     for orbital in 0..2 {
-        model.set_hop(
-            Complex64::new(onsite_energy, 0.0),
-            orbital,
-            orbital,
-            &array![0, 0, 0],
-            None,
-        );
+        model
+            .set_hop(
+                Complex64::new(onsite_energy, 0.0),
+                orbital,
+                orbital,
+                &array![0, 0, 0],
+                None,
+            )
+            .unwrap();
     }
-    model.set_hop(Complex64::new(0.5, 0.25), 0, 1, &array![0, 0, 0], None);
+    model
+        .set_hop(Complex64::new(0.5, 0.25), 0, 1, &array![0, 0, 0], None)
+        .unwrap();
     model
 }
 
@@ -90,10 +94,8 @@ fn full_collinear_spin_group_projects_the_channel_average() {
             assert_eq!(atom.magnetic_moment(), original.magnetic_moment());
         }
     }
-    let (up_bands, down_bands) = projected
-        .solve_band_onek(&array![0.17, 0.23, -0.11])
-        .unwrap();
-    for bands in [up_bands, down_bands] {
+    let channel_bands = projected.energies(at(&array![0.17, 0.23, -0.11])).unwrap();
+    for bands in [channel_bands.up, channel_bands.down] {
         assert_eq!(bands.len(), 2);
         assert!(bands.iter().all(|energy| energy.is_finite()));
         assert!((bands.sum() - 3.0).abs() < 1e-10);
@@ -106,7 +108,7 @@ fn collinear_pair_rejects_projection_mismatch_before_symmetrization() {
 
     let up = two_site_model(1.0);
     let mut down = two_site_model(2.0);
-    down.set_projection(&vec![OrbProj::s, OrbProj::px]);
+    down.set_projection(&[OrbProj::s, OrbProj::px]).unwrap();
     up.validate().unwrap();
     down.validate().unwrap();
     // Individually valid channels must share their ordered orbital types
@@ -173,7 +175,7 @@ fn full_projection_imposes_antiunitary_partners_but_unitary_projection_does_not(
         1
     );
     let make_channel = |hopping| {
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             lattice.clone(),
             ndarray::arr2(&positions),
             Some(
@@ -191,7 +193,9 @@ fn full_projection_imposes_antiunitary_partners_but_unitary_projection_does_not(
             ),
         )
         .unwrap();
-        model.set_hop(hopping, 0, 1, &array![0, 0, 0], None);
+        model
+            .set_hop(hopping, 0, 1, &array![0, 0, 0], None)
+            .unwrap();
         model
     };
     let original_up = make_channel(Complex64::new(0.5, 0.25));
@@ -244,7 +248,7 @@ fn pair_projection_reports_the_same_first_final_covariance_error() {
     )
     .unwrap();
     let make_channel = |dipole| {
-        let mut model = Model::<false, 3, HasRMatrix>::tb_model(
+        let mut model = Model::<false, 3, HasRMatrix>::new(
             ndarray::arr2(&lattice),
             Array2::zeros((2, 3)),
             Some(vec![Atom::with_orbitals(
@@ -254,7 +258,7 @@ fn pair_projection_reports_the_same_first_final_covariance_error() {
             )]),
         )
         .unwrap();
-        model.set_hop(1.0, 0, 1, &array![0, 0, 0], None);
+        model.set_hop(1.0, 0, 1, &array![0, 0, 0], None).unwrap();
         model.rmatrix[[0, 0, 0, 1]] = Complex64::new(dipole, 0.0);
         model.rmatrix[[0, 0, 1, 0]] = Complex64::new(dipole, 0.0);
         model
@@ -321,15 +325,9 @@ fn pair_projection_reports_the_same_first_final_covariance_error() {
 #[test]
 #[ignore = "loads the external MgFe6Ge6 Wannier90 dataset"]
 fn mgfe6ge6_collinear_spin_pair_acceptance() {
-    use Rustb::Wannier90;
-
     let base = "/mnt/e/vasp计算结果/altermagnetic/odd_parity_wave/material/MgFe6Ge6/data_new";
-    let up =
-        <Model<false, 3> as Wannier90>::from_hr(&format!("{base}/up/"), "wannier90", 7.62075874)
-            .unwrap();
-    let down =
-        <Model<false, 3> as Wannier90>::from_hr(&format!("{base}/dn/"), "wannier90", 7.62075874)
-            .unwrap();
+    let up = Model::<false, 3>::from_hr(&format!("{base}/up/"), "wannier90", 7.62075874).unwrap();
+    let down = Model::<false, 3>::from_hr(&format!("{base}/dn/"), "wannier90", 7.62075874).unwrap();
     let lattice: [[f64; 3]; 3] =
         std::array::from_fn(|cart| std::array::from_fn(|vector| up.lat[[vector, cart]]));
     let positions = up
@@ -382,7 +380,7 @@ fn pair_projection_updates_position_matrices() {
     use Rustb::{HasRMatrix, OrbProj, find_R};
 
     // Two complete s+p shells exercise dense BLAS as well as Rayon scheduling.
-    let mut input_up: Model<false, 3, HasRMatrix> = Model::tb_model(
+    let mut input_up: Model<false, 3, HasRMatrix> = Model::new(
         Array2::eye(3),
         Array2::from_shape_fn((8, 3), |(i, j)| if i >= 4 && j == 0 { 0.5 } else { 0.0 }),
         Some(vec![
@@ -399,10 +397,14 @@ fn pair_projection_updates_position_matrices() {
         ]),
     )
     .unwrap();
-    input_up.set_projection(&[OrbProj::s, OrbProj::px, OrbProj::py, OrbProj::pz].repeat(2));
+    input_up
+        .set_projection(&[OrbProj::s, OrbProj::px, OrbProj::py, OrbProj::pz].repeat(2))
+        .unwrap();
     let mut input_down = input_up.clone();
-    input_up.set_hop(1.0, 0, 0, &array![0, 0, 0], None);
-    input_down.set_hop(2.0, 0, 0, &array![0, 0, 0], None);
+    input_up.set_hop(1.0, 0, 0, &array![0, 0, 0], None).unwrap();
+    input_down
+        .set_hop(2.0, 0, 0, &array![0, 0, 0], None)
+        .unwrap();
     // A y-directed dipole is odd under the mirror fixing both sites.
     input_up.rmatrix[[0, 1, 0, 4]] = Complex64::new(0.125, 0.0);
     input_up.rmatrix[[0, 1, 4, 0]] = Complex64::new(0.125, 0.0);
@@ -418,7 +420,7 @@ fn pair_projection_updates_position_matrices() {
                 Complex64::new(dipole * 0.6, -0.03),
             ),
         ] {
-            model.set_hop(hop, site, site, &r, None);
+            model.set_hop(hop, site, site, &r, None).unwrap();
             let forward = find_R(&model.hamR, &r).unwrap();
             let reverse = find_R(&model.hamR, &(-&r)).unwrap();
             model.rmatrix[[forward, 1, site, 4 - site]] = dipole;

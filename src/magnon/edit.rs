@@ -429,7 +429,7 @@ impl<const DIM: usize> Magnon<DIM> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Solve;
+    use crate::{Solve, at};
     use ndarray::array;
 
     #[test]
@@ -452,12 +452,12 @@ mod tests {
 
         // Analytic FM chain dispersion: omega(q) = 4 J (1 - cos(2 pi q)) / S
         let q = array![0.25];
-        let w = magnon.solve_band_onek(&q).unwrap();
+        let w = magnon.energies(at(&q)).unwrap();
         assert!((w[0] - 4.0 * 0.01 / 1.5).abs() < 1e-12);
 
         // Deleting removes both R and -R entries.
         magnon.del_exchange(0, 0, &array![1]).unwrap();
-        assert_eq!(magnon.solve_band_onek(&q).unwrap()[0], 0.0);
+        assert_eq!(magnon.energies(at(&q)).unwrap()[0], 0.0);
         // Deleting a non-existent R does not grow hamR.
         let old_nr = magnon.nR();
         magnon.del_exchange(0, 0, &array![5]).unwrap();

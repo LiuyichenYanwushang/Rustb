@@ -12,9 +12,9 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
-//! model.set_onsite(&arr1(&[0.2, -0.2]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+//! model.set_onsite(&arr1(&[0.2, -0.2]), None)?;
 //!
 //! // Structural invariants checked by the solvers and response entry points.
 //! model.validate()?;
@@ -34,8 +34,8 @@
 //!
 //! // Gauge selects the Bloch-basis phase convention, not the physics.
 //! let k = arr1(&[0.25, 0.125]);
-//! let h_atom = model.gen_ham(&k, Gauge::Atom);
-//! let h_lattice = model.gen_ham(&k, Gauge::Lattice);
+//! let h_atom = model.hamiltonian(at(&k), Gauge::Atom)?;
+//! let h_lattice = model.hamiltonian(at(&k), Gauge::Lattice)?;
 //! assert_eq!(h_atom.dim(), h_lattice.dim());
 //! # Ok(())
 //! # }
@@ -61,16 +61,10 @@ mod operators;
 mod spinor_centres_tests;
 
 pub use self::access::{AtomView, OrbitalRef};
-pub use self::collinear::CollinearModel;
+pub use self::collinear::{Channels, CollinearModel};
 pub use self::rmatrix::{HasRMatrix, NoRMatrix, RMatrixData};
 pub use self::types::{Dimension, Gauge, SpinDirection};
 pub use self::utils::{find_R, remove_col, remove_row};
-
-// Preserve existing module imports while using shorter implementation names.
-#[doc(hidden)]
-pub use self::physics as model_physics;
-#[doc(hidden)]
-pub use self::utils as model_utils;
 
 use crate::atom_struct::{Atom, OrbProj};
 use crate::error::{Result, TbError};

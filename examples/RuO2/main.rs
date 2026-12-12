@@ -1,14 +1,12 @@
 use Rustb::*;
-use gnuplot::AxesCommon;
-use gnuplot::{Color, Figure, Fix, LineStyle, Solid};
 use ndarray::linalg::kron;
 use ndarray::*;
-use ndarray_linalg::*;
+use ndarray_linalg::Determinant;
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::ops::MulAssign;
-fn main() {
+fn main() -> Rustb::Result<()> {
     //!来自 PHYSICAL REVIEW X 12, 031042 (2022) 的 RuO2 模型
     //! $$\\mathcal{H}=t(\cos k_x+\cos k_y)\pm \Delta(\cos k_x-\cos k_y)\pm J\sigma_z\tau_z$$
     let li: Complex<f64> = 1.0 * Complex::i();
@@ -19,30 +17,30 @@ fn main() {
     let a0 = 1.0;
     let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]) * a0;
     let orb = arr2(&[[0.0, 0.0], [0.0, 0.0]]);
-    let mut model = Model::<true, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(t1, 0, 0, &array![1, 0], None);
-    model.add_hop(t1, 0, 0, &array![0, 1], None);
-    model.add_hop(t1, 1, 1, &array![1, 0], None);
-    model.add_hop(t1, 1, 1, &array![0, 1], None);
+    let mut model = Model::<true, 2>::new(lat, orb, None)?;
+    model.add_hop(t1, 0, 0, &array![1, 0], None)?;
+    model.add_hop(t1, 0, 0, &array![0, 1], None)?;
+    model.add_hop(t1, 1, 1, &array![1, 0], None)?;
+    model.add_hop(t1, 1, 1, &array![0, 1], None)?;
 
-    model.add_hop(delta, 0, 0, &array![1, 0], None);
-    model.add_hop(-delta, 0, 0, &array![0, 1], None);
-    model.add_hop(-delta, 1, 1, &array![1, 0], None);
-    model.add_hop(delta, 1, 1, &array![0, 1], None);
+    model.add_hop(delta, 0, 0, &array![1, 0], None)?;
+    model.add_hop(-delta, 0, 0, &array![0, 1], None)?;
+    model.add_hop(-delta, 1, 1, &array![1, 0], None)?;
+    model.add_hop(delta, 1, 1, &array![0, 1], None)?;
 
-    model.add_hop(J, 0, 0, &array![0, 0], SpinDirection::Z);
-    model.add_hop(-J, 1, 1, &array![0, 0], SpinDirection::Z);
+    model.add_hop(J, 0, 0, &array![0, 0], SpinDirection::Z)?;
+    model.add_hop(-J, 1, 1, &array![0, 0], SpinDirection::Z)?;
 
     let nk: usize = 1001;
     let path = array![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5], [0.0, 0.0]];
     let label = vec!["G", "X", "M", "Y", "G"];
-    model
-        .show_band(&path, &label, nk, "target/example-output/RuO2")
-        .expect("example output failed");
+    let path = model.kpath(&path, nk)?;
+    let bands = model.energies(on(&path).parallel())?;
+    plot::bands(&path, &bands, &label, "target/example-output/RuO2")?;
 
     //---------------计算新的---------------------
     let k = array![0.25, 0.25] / 2.0;
-    let (a, b) = model.solve_onek(&k).unwrap();
+    let _states = model.eigenpairs(at(&k))?;
 
     let nk = 301;
     let k_mesh = arr1(&[nk, nk]);
@@ -58,45 +56,32 @@ fn main() {
         .map(|x| {
             let dir_1 = arr1(&[x.cos(), x.sin(), 0.0]);
             let dir_2 = arr1(&[-x.sin(), x.cos(), 0.0]);
-            let cond_xx = conductivity_all(&model, &k_mesh, &dir_1, &dir_1, mu, spin, eta);
-            let cond_xy = conductivity_all(&model, &k_mesh, &dir_1, &dir_2, mu, spin, eta);
-            cond_xy
+            let _cond_xx = conductivity_all(&model, &k_mesh, &dir_1, &dir_1, mu, spin, eta)?;
+            conductivity_all(&model, &k_mesh, &dir_1, &dir_2, mu, spin, eta)
         })
-        .collect();
-    //let result=Array1::from_vec(result);
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
+        .collect::<Rustb::Result<_>>()?;
+    let (x, y): (Vec<_>, Vec<_>) = theta
         .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/RuO2/spin_current.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+        .zip(&result)
+        .map(|(angle, value)| (angle.cos() * value.abs(), angle.sin() * value.abs()))
+        .unzip();
+    plot::Axes {
+        square: true,
+        ..Default::default()
+    }
+    .line(&x, &y, "target/example-output/RuO2/spin_current.pdf")?;
     //---------------------画出来布里渊区内的分布----------------------------------
     let nk = 501;
     let k_mesh = arr1(&[nk, nk]);
     let x = PI / 4.0;
     let dir_1 = arr1(&[x.cos(), x.sin(), 0.0]);
     let dir_2 = arr1(&[-x.sin(), x.cos(), 0.0]);
-    let k_vec = gen_kmesh(&k_mesh).unwrap();
+    let k_vec = gen_kmesh(&k_mesh)?;
     let omega: Vec<f64> = k_vec
         .axis_iter(Axis(0))
         .into_par_iter()
-        .map(|x| {
-            let omega_one = conductivity_onek(&model, &x.to_owned(), &dir_1, &dir_2, mu, spin, eta);
-            omega_one
-        })
-        .collect();
+        .map(|x| conductivity_onek(&model, &x.to_owned(), &dir_1, &dir_2, mu, spin, eta))
+        .collect::<Rustb::Result<_>>()?;
     let data = arr1(&omega);
     let data = data.into_shape((nk, nk)).unwrap();
     draw_heatmap(
@@ -109,13 +94,14 @@ fn main() {
             a
         }),
         "target/example-output/RuO2/spin_current_BZ.pdf",
-    );
-    let cond_xy = conductivity_all(&model, &k_mesh, &dir_1, &dir_2, mu, spin, eta);
+    )?;
+    let cond_xy = conductivity_all(&model, &k_mesh, &dir_1, &dir_2, mu, spin, eta)?;
     println!("{}", cond_xy);
     println!(
         "{}",
-        conductivity_onek(&model, &k, &dir_1, &dir_2, mu, spin, eta)
+        conductivity_onek(&model, &k, &dir_1, &dir_2, mu, spin, eta)?
     );
+    Ok(())
 }
 #[inline(always)]
 fn conductivity_onek(
@@ -126,13 +112,12 @@ fn conductivity_onek(
     mu: f64,
     spin: Option<SpinDirection>,
     eta: f64,
-) -> f64 {
+) -> Rustb::Result<f64> {
     //!给定一个k点, 返回 $\Omega_n(\bm k)$
     //返回 $Omega_{n,\ap\bt}, \ve_{n\bm k}$
     let li: Complex<f64> = 1.0 * Complex::i();
-    let (band, evec) = model.solve_onek(&k_vec).unwrap();
-    let (mut v, hamk): (Array3<Complex<f64>>, Array2<Complex<f64>>) =
-        model.gen_v(k_vec, Gauge::Atom);
+    let (band, evec) = model.eigenpairs(at(k_vec))?.into_parts();
+    let (mut v, _) = model.velocity(at(k_vec), Gauge::Atom)?;
     let mut J: Array3<Complex<f64>> = v.clone();
     if true {
         let mut X: Array2<Complex<f64>> = Array2::eye(model.nsta());
@@ -202,7 +187,7 @@ fn conductivity_onek(
     let A1 = A1.axis_iter(Axis(0));
     let A2 = A2.axis_iter(Axis(1));
     let omega_one = eta0 * A1.zip(A2).map(|(x, y)| x.dot(&y).re).sum::<f64>();
-    omega_one
+    Ok(omega_one)
 }
 fn conductivity_all(
     model: &Model<true, 2>,
@@ -212,18 +197,15 @@ fn conductivity_all(
     mu: f64,
     spin: Option<SpinDirection>,
     eta: f64,
-) -> f64 {
-    let k_vec = gen_kmesh(&k_mesh).unwrap();
+) -> Rustb::Result<f64> {
+    let k_vec = gen_kmesh(&k_mesh)?;
     let nk = k_vec.len_of(Axis(0));
     let omega: Vec<f64> = k_vec
         .axis_iter(Axis(0))
         .into_par_iter()
-        .map(|x| {
-            let omega_one = conductivity_onek(&model, &x.to_owned(), &dir_1, &dir_2, mu, spin, eta);
-            omega_one
-        })
-        .collect();
+        .map(|x| conductivity_onek(&model, &x.to_owned(), &dir_1, &dir_2, mu, spin, eta))
+        .collect::<Rustb::Result<_>>()?;
     let omega = arr1(&omega);
     let V = model.lat.det().unwrap();
-    omega.sum() / (nk as f64) * (2.0 * PI).powi(3) / V
+    Ok(omega.sum() / (nk as f64) * (2.0 * PI).powi(3) / V)
 }

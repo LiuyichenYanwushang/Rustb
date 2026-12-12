@@ -1,8 +1,9 @@
 # 从静态交换得到二阶 Floquet 超交换
 
-[`crate::magnon::Magnon::floquet_superexchange`] 接收一个已有的静态 `Magnon`、
-均匀周期 Peierls 驱动、有限正的有效 $U$（eV）和对称谐波截断。它不需要电子 hopping
-文件，不从静态谱反推 $U$，也不直接给磁振子施加电子 Peierls 相位。
+用 [`magnon.driven(&drive)`](crate::Floquet::driven) 将静态 `Magnon` 与均匀周期 Peierls 驱动绑定，
+再调用 [`superexchange(u_ev, harmonic_max)`](crate::Driven::superexchange)，
+传入有限正的有效 $U$（eV）和对称谐波截断。这个方法不需要电子 hopping 文件，
+不从静态谱反推 $U$，也不直接给磁振子施加电子 Peierls 相位。
 
 ## 逐键推导
 
@@ -41,7 +42,7 @@ $J\mapsto J+(F-1)\,\operatorname{tr}(J)I/3$；两个互易方向共用同一 $F$
 ```rust
 use ndarray::array;
 use num_complex::Complex;
-use Rustb::{FloquetDrive, LightMode, Magnon, Solve};
+use Rustb::{Floquet, FloquetDrive, LightMode, Magnon, Solve, at};
 
 # fn main() -> Rustb::Result<()> {
 // TB2J's negative J is antiferromagnetic; the magnetic cell has two sites.
@@ -53,9 +54,9 @@ let mut baseline = Magnon::<1>::empty(
 baseline.add_iso_exchange(j, 0, 1, &array![0])?;
 baseline.add_iso_exchange(j, 1, 0, &array![1])?;
 let drive = FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.0)])]);
-let dressed = baseline.floquet_superexchange(&drive, 4.2, 4)?;
+let dressed = baseline.driven(&drive).superexchange(4.2, 4)?;
 let q = array![0.5];
-assert!(dressed.solve_band_onek(&q)?[0] > baseline.solve_band_onek(&q)?[0]);
+assert!(dressed.energies(at(&q))?[0] > baseline.energies(at(&q))?[0]);
 # Ok(())
 # }
 ```

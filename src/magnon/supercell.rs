@@ -762,8 +762,7 @@ impl<const DIM: usize> CutModel for Magnon<DIM> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Solve;
-    use crate::atom_struct::AtomType;
+    use crate::{AtomType, Solve, at};
     use ndarray::array;
 
     #[test]
@@ -787,12 +786,12 @@ mod tests {
         // At supercell momentum Q = 0.3, the 3 folded primitive momenta are
         // q = 0.1, 0.1 + 1/3, 0.1 + 2/3.
         let mut expected = vec![
-            chain.solve_band_onek(&array![0.1]).unwrap()[0],
-            chain.solve_band_onek(&array![0.1 + 1.0 / 3.0]).unwrap()[0],
-            chain.solve_band_onek(&array![0.1 + 2.0 / 3.0]).unwrap()[0],
+            chain.energies(at(&array![0.1])).unwrap()[0],
+            chain.energies(at(&array![0.1 + 1.0 / 3.0])).unwrap()[0],
+            chain.energies(at(&array![0.1 + 2.0 / 3.0])).unwrap()[0],
         ];
         expected.sort_by(f64::total_cmp);
-        let got = sc.solve_band_onek(&array![0.3]).unwrap();
+        let got = sc.energies(at(&array![0.3])).unwrap();
         for (a, b) in got.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-12, "got {a} vs expected {b}");
         }
@@ -826,11 +825,11 @@ mod tests {
         for a in 0..3 {
             for b in 0..3 {
                 let q = array![a as f64 / 3.0, b as f64 / 3.0];
-                expected.push(tri.solve_band_onek(&q).unwrap()[0]);
+                expected.push(tri.energies(at(&q)).unwrap()[0]);
             }
         }
         expected.sort_by(f64::total_cmp);
-        let got = sc.solve_band_onek(&array![0.0, 0.0]).unwrap();
+        let got = sc.energies(at(&array![0.0, 0.0])).unwrap();
         for (a, b) in got.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-10, "got {a} vs expected {b}");
         }
@@ -859,14 +858,14 @@ mod tests {
         for row in ribbon.hamR.rows() {
             assert_eq!(row[1], 0);
         }
-        let bands = ribbon.solve_band_onek(&array![0.25, 0.0]).unwrap();
+        let bands = ribbon.energies(at(&array![0.25, 0.0])).unwrap();
         assert_eq!(bands.len(), 5);
         assert!(bands.iter().all(|w| w.is_finite() && *w > 0.0));
 
         let dot = square.cut_dot(3, 4, None).unwrap();
         assert!(dot.nspin() > 0 && dot.nspin() <= 16);
         assert_eq!(dot.natom(), dot.nspin());
-        let dot_bands = dot.solve_band_onek(&array![0.0, 0.0]).unwrap();
+        let dot_bands = dot.energies(at(&array![0.0, 0.0])).unwrap();
         assert!(dot_bands.iter().all(|w| w.is_finite() && *w > 0.0));
     }
 
@@ -968,9 +967,9 @@ mod tests {
         use crate::Model;
         let lat = array![[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]];
         let orb = array![[0.0, 0.0]];
-        let mut e_model = Model::<false, 2>::tb_model(lat.clone(), orb.clone(), None).unwrap();
-        e_model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-        e_model.add_hop(-1.0, 0, 0, &array![0, 1], None);
+        let mut e_model = Model::<false, 2>::new(lat.clone(), orb.clone(), None).unwrap();
+        e_model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+        e_model.add_hop(-1.0, 0, 0, &array![0, 1], None).unwrap();
 
         let mut m_model =
             Magnon::<2>::empty(lat, orb, array![1.0], array![[0.0, 0.0, 1.0]]).unwrap();

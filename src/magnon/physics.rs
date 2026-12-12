@@ -74,11 +74,14 @@
 //! negative eigenvalue at the same wavevector.
 
 use super::{Magnon, SPIN_COMPONENTS};
-use crate::error::{Result, TbError};
-use crate::kpoints::gen_kmesh;
+use crate::error::{Result, TbError, check_array_size};
+use crate::model::physics::{density_of_states, validate_dos};
 use crate::ndarray_lapack::eigh_full;
 use crate::solve_ham::Solve;
-use ndarray::{Array1, Array2, Array3, ArrayBase, Axis, Data, Ix1, Ix2, s};
+use crate::{Batch, Eigenpairs, EnergyGrid, EnergyWindow, KMesh, Point, at, on};
+use ndarray::{
+    Array1, Array2, Array3, ArrayBase, ArrayView1, ArrayViewMut1, ArrayViewMut2, Data, Ix1, s,
+};
 use ndarray_linalg::UPLO;
 use num_complex::Complex;
 use rayon::prelude::*;
@@ -213,17 +216,23 @@ impl<const DIM: usize> Magnon<DIM> {
                 found: q.len(),
             });
         }
-        let mut point = [0.0f64; 3];
-        for (slot, value) in point.iter_mut().zip(q.iter()) {
-            if !value.is_finite() {
-                return Err(TbError::InvalidMagnonInvariant {
-                    invariant: "finite_q_point",
-                    message: "q-points must be finite".into(),
-                });
-            }
-            *slot = *value;
+        Self::check_q_values(q.iter().copied())?;
+        Ok(Self::q_components(q.view()))
+    }
+
+    fn check_q_values(mut values: impl Iterator<Item = f64>) -> Result<()> {
+        if values.any(|x| !x.is_finite()) {
+            return Err(TbError::InvalidMagnonInvariant {
+                invariant: "finite_q_point",
+                message: "q-points must be finite".into(),
+            });
         }
-        Ok(point)
+        Ok(())
+    }
+
+    // q has already been checked, once for the whole batch when applicable.
+    fn q_components(q: ArrayView1<'_, f64>) -> [f64; 3] {
+        std::array::from_fn(|i| if i < DIM { q[i] } else { 0.0 })
     }
 
     fn has_ordering(&self) -> bool {
@@ -548,50 +557,43 @@ impl<const DIM: usize> Magnon<DIM> {
     /// contains all bands gives `nspin()`.
     pub fn dos(
         &self,
-        k_mesh: &Array1<usize>,
-        w_min: f64,
-        w_max: f64,
-        w_n: usize,
+        mesh: &KMesh<DIM>,
+        energy: &EnergyGrid,
         sigma: f64,
     ) -> Result<(Array1<f64>, Array1<f64>)> {
+        validate_dos(energy, sigma)?;
+        density_of_states(&self.energies(on(mesh).parallel())?, energy, sigma)
+    }
+
+    /// Number of bands in the nonnegative Colpa branch.
+    pub fn nband(&self) -> usize {
+        self.nspin()
+    }
+
+    /// Length of one Nambu ket, distinct from the exchange matrix dimension.
+    pub fn basis_dim(&self) -> usize {
+        2 * self.nspin()
+    }
+
+    fn validate_batch(&self, batch: Batch<'_>) -> Result<()> {
         self.validate()?;
-        if !w_min.is_finite() || !w_max.is_finite() || w_min >= w_max {
-            return Err(TbError::InvalidEnergyRange {
-                min: w_min,
-                max: w_max,
+        if batch.points.ncols() != DIM {
+            return Err(TbError::DimensionMismatch {
+                context: "magnon q-point block".into(),
+                expected: DIM,
+                found: batch.points.ncols(),
             });
         }
-        if w_n == 0 {
-            return Err(TbError::InvalidDosParameter {
-                parameter: "w_n",
-                message: "number of frequency bins must be at least 1".into(),
-            });
-        }
-        if !sigma.is_finite() || sigma <= 0.0 {
-            return Err(TbError::InvalidDosParameter {
-                parameter: "sigma",
-                message: "Gaussian smearing width must be finite and positive".into(),
-            });
-        }
-        let points: Array2<f64> = gen_kmesh::<f64>(k_mesh)?;
-        let bands = self.solve_band_all_parallel(&points)?;
-        let nq = bands.nrows() as f64;
-        let omega = Array1::linspace(w_min, w_max, w_n);
-        let mut dos = Array1::<f64>::zeros(w_n);
-        let norm = 1.0 / (sigma * (2.0 * std::f64::consts::PI).sqrt());
-        for value in bands.iter() {
-            for (index, centre) in omega.iter().enumerate() {
-                let delta = (centre - value) / sigma;
-                dos[index] += (-0.5 * delta * delta).exp() * norm;
-            }
-        }
-        dos.mapv_inplace(|value| value / nq);
-        Ok((omega, dos))
+        Self::check_q_values(batch.points.iter().copied())
     }
 }
 
-fn check_energy_window(energy_window: (f64, f64), tolerance: f64) -> Result<(f64, f64)> {
-    let (low, high) = energy_window;
+fn check_energy_window(window: EnergyWindow) -> Result<()> {
+    let EnergyWindow {
+        low,
+        high,
+        tolerance,
+    } = window;
     if !low.is_finite() || !high.is_finite() || low >= high {
         return Err(TbError::InvalidEnergyRange {
             min: low,
@@ -604,7 +606,15 @@ fn check_energy_window(energy_window: (f64, f64), tolerance: f64) -> Result<(f64
             message: "tolerance must be finite".into(),
         });
     }
-    Ok((low, high))
+    Ok(())
+}
+
+// Frequencies are sorted, so selection is a contiguous range even for a
+// degenerate endpoint. Use exactly the same indices for the Nambu kets.
+fn selected(energies: &Array1<f64>, window: EnergyWindow) -> std::ops::Range<usize> {
+    let start = energies.iter().take_while(|&&w| w <= window.low).count();
+    let end = energies.iter().take_while(|&&w| w <= window.high).count();
+    start..end
 }
 
 /// Spin-wave diagonalization through the crate's shared [`Solve`] trait.
@@ -617,181 +627,117 @@ fn check_energy_window(energy_window: (f64, f64), tolerance: f64) -> Result<(f64
 /// $g H(\mathbf q)\\,\phi\_m = \omega\_m\\,\phi\_m$ with
 /// $g = \operatorname{diag}(1\_n, -1\_n)$ and $\phi\_m^\dagger g\\,\phi\_m = 1$
 /// (zero-frequency Goldstone modes are unit-Euclidean null vectors of $H$).
-impl<const DIM: usize> Solve for Magnon<DIM> {
-    fn nband(&self) -> usize {
-        self.nspin()
-    }
+impl<const DIM: usize> Solve<Point<'_>> for Magnon<DIM> {
+    type Energies = Array1<f64>;
+    type Eigenpairs = Eigenpairs<Self::Energies, Array2<Complex<f64>>, true>;
 
-    fn basis_dim(&self) -> usize {
-        2 * self.nspin()
-    }
-
-    fn solve_band_onek<S: Data<Elem = f64>>(&self, q: &ArrayBase<S, Ix1>) -> Result<Array1<f64>> {
+    fn energies(&self, query: Point<'_>) -> Result<Self::Energies> {
         self.validate()?;
-        let point = self.check_q(q)?;
+        let point = self.check_q(&query.k)?;
         let (h, scale) = self.bdg_of(&point)?;
         paraunitary_frequencies(&h, self.nspin(), &scale)
     }
 
-    fn solve_band_range_onek<S: Data<Elem = f64>>(
-        &self,
-        q: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<Array1<f64>> {
-        let (low, high) = check_energy_window(energy_window, tolerance)?;
-        let all = self.solve_band_onek(q)?;
-        let selected: Vec<f64> = all.into_iter().filter(|&w| w > low && w <= high).collect();
-        Ok(Array1::from(selected))
+    fn eigenpairs(&self, query: Point<'_>) -> Result<Self::Eigenpairs> {
+        self.validate()?;
+        let point = self.check_q(&query.k)?;
+        let (energies, vectors) = self.modes_of(&point)?;
+        Ok(Eigenpairs { energies, vectors })
+    }
+}
+
+impl<const DIM: usize> Solve<Point<'_, EnergyWindow>> for Magnon<DIM> {
+    type Energies = Array1<f64>;
+    type Eigenpairs = Eigenpairs<Self::Energies, Array2<Complex<f64>>, true>;
+
+    fn energies(&self, query: Point<'_, EnergyWindow>) -> Result<Self::Energies> {
+        check_energy_window(query.selection)?;
+        let all = self.energies(at(&query.k))?;
+        let bands = selected(&all, query.selection);
+        Ok(all.slice(s![bands]).to_owned())
     }
 
-    fn solve_band_all<S: Data<Elem = f64>>(&self, qs: &ArrayBase<S, Ix2>) -> Result<Array2<f64>> {
-        self.validate()?;
-        if qs.ncols() != DIM {
-            return Err(TbError::DimensionMismatch {
-                context: "magnon q-point block".into(),
-                expected: DIM,
-                found: qs.ncols(),
-            });
-        }
+    fn eigenpairs(&self, query: Point<'_, EnergyWindow>) -> Result<Self::Eigenpairs> {
+        check_energy_window(query.selection)?;
+        let all = self.eigenpairs(at(&query.k))?;
+        let bands = selected(&all.energies, query.selection);
+        Ok(Eigenpairs {
+            energies: all.energies.slice(s![bands.clone()]).to_owned(),
+            vectors: all.vectors.slice(s![bands, ..]).to_owned(),
+        })
+    }
+}
+
+impl<const DIM: usize> Solve<Batch<'_>> for Magnon<DIM> {
+    type Energies = Array2<f64>;
+    type Eigenpairs = Eigenpairs<Self::Energies, Array3<Complex<f64>>, true>;
+
+    fn energies(&self, query: Batch<'_>) -> Result<Self::Energies> {
         let n = self.nspin();
-        let mut out = Array2::<f64>::zeros((qs.nrows(), n));
-        for (row, q) in qs.axis_iter(Axis(0)).enumerate() {
-            let point = self.check_q(&q)?;
-            let (h, scale) = self.bdg_of(&point)?;
-            out.row_mut(row)
-                .assign(&paraunitary_frequencies(&h, n, &scale)?);
+        check_array_size::<f64>(&[query.points.nrows(), n])?;
+        self.validate_batch(query)?;
+        let points = query.points;
+        let mut energies = Array2::zeros((points.nrows(), n));
+        let solve =
+            |(point, mut row): (ArrayView1<'_, f64>, ArrayViewMut1<'_, f64>)| -> Result<()> {
+                let (h, scale) = self.bdg_of(&Self::q_components(point))?;
+                row.assign(&paraunitary_frequencies(&h, n, &scale)?);
+                Ok(())
+            };
+        if query.parallel_linalg() {
+            // Report the first error in input order regardless of completion order.
+            if let Some(error) = points
+                .outer_iter()
+                .into_par_iter()
+                .zip(energies.outer_iter_mut().into_par_iter())
+                .find_map_first(|job| solve(job).err())
+            {
+                return Err(error);
+            }
+        } else {
+            points
+                .outer_iter()
+                .zip(energies.outer_iter_mut())
+                .try_for_each(solve)?;
         }
-        Ok(out)
+        Ok(energies)
     }
 
-    fn solve_band_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        qs: &ArrayBase<S, Ix2>,
-    ) -> Result<Array2<f64>> {
-        self.validate()?;
-        if qs.ncols() != DIM {
-            return Err(TbError::DimensionMismatch {
-                context: "magnon q-point block".into(),
-                expected: DIM,
-                found: qs.ncols(),
-            });
-        }
+    fn eigenpairs(&self, query: Batch<'_>) -> Result<Self::Eigenpairs> {
         let n = self.nspin();
-        let points: Vec<Array1<f64>> = qs.axis_iter(Axis(0)).map(|q| q.to_owned()).collect();
-        let rows: Vec<Result<Array1<f64>>> = points
-            .par_iter()
-            .map(|q| {
-                let point = self.check_q(q)?;
-                let (h, scale) = self.bdg_of(&point)?;
-                paraunitary_frequencies(&h, n, &scale)
-            })
-            .collect();
-        let mut out = Array2::<f64>::zeros((qs.nrows(), n));
-        for (row, values) in rows.into_iter().enumerate() {
-            out.row_mut(row).assign(&values?);
+        check_array_size::<Complex<f64>>(&[query.points.nrows(), n, 2 * n])?;
+        self.validate_batch(query)?;
+        let points = query.points;
+        let mut energies = Array2::zeros((points.nrows(), n));
+        let mut vectors = Array3::zeros((points.nrows(), n, 2 * n));
+        let solve = |((point, mut row), mut rows): (
+            (ArrayView1<'_, f64>, ArrayViewMut1<'_, f64>),
+            ArrayViewMut2<'_, Complex<f64>>,
+        )|
+         -> Result<()> {
+            let (w, v) = self.modes_of(&Self::q_components(point))?;
+            row.assign(&w);
+            rows.assign(&v);
+            Ok(())
+        };
+        if query.parallel_linalg() {
+            if let Some(error) = points
+                .outer_iter()
+                .into_par_iter()
+                .zip(energies.outer_iter_mut().into_par_iter())
+                .zip(vectors.outer_iter_mut().into_par_iter())
+                .find_map_first(|job| solve(job).err())
+            {
+                return Err(error);
+            }
+        } else {
+            points
+                .outer_iter()
+                .zip(energies.outer_iter_mut())
+                .zip(vectors.outer_iter_mut())
+                .try_for_each(solve)?;
         }
-        Ok(out)
-    }
-
-    fn solve_onek<S: Data<Elem = f64>>(
-        &self,
-        q: &ArrayBase<S, Ix1>,
-    ) -> Result<(Array1<f64>, Array2<Complex<f64>>)> {
-        self.validate()?;
-        let point = self.check_q(q)?;
-        self.modes_of(&point)
-    }
-
-    fn solve_range_onek<S: Data<Elem = f64>>(
-        &self,
-        q: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<(Array1<f64>, Array2<Complex<f64>>)> {
-        let (low, high) = check_energy_window(energy_window, tolerance)?;
-        let (all_w, all_v) = self.solve_onek(q)?;
-        let size = all_v.ncols();
-        let indices: Vec<usize> = all_w
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &w)| (w > low && w <= high).then_some(i))
-            .collect();
-        let mut w_out = Array1::<f64>::zeros(indices.len());
-        let mut v_out = Array2::<Complex<f64>>::zeros((indices.len(), size));
-        for (out_idx, src_idx) in indices.into_iter().enumerate() {
-            w_out[out_idx] = all_w[src_idx];
-            v_out.row_mut(out_idx).assign(&all_v.row(src_idx));
-        }
-        Ok((w_out, v_out))
-    }
-
-    fn solve_all<S: Data<Elem = f64>>(
-        &self,
-        qs: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array3<Complex<f64>>)> {
-        self.validate()?;
-        if qs.ncols() != DIM {
-            return Err(TbError::DimensionMismatch {
-                context: "magnon q-point block".into(),
-                expected: DIM,
-                found: qs.ncols(),
-            });
-        }
-        let n = self.nspin();
-        let nq = qs.nrows();
-        let mut evals = Array2::<f64>::zeros((nq, n));
-        let mut evecs = Array3::<Complex<f64>>::zeros((nq, n, 2 * n));
-        for (row, q) in qs.axis_iter(Axis(0)).enumerate() {
-            let point = self.check_q(&q)?;
-            let (w, v) = self.modes_of(&point)?;
-            evals.row_mut(row).assign(&w);
-            evecs.slice_mut(s![row, .., ..]).assign(&v);
-        }
-        Ok((evals, evecs))
-    }
-
-    fn solve_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        qs: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array3<Complex<f64>>)> {
-        self.validate()?;
-        if qs.ncols() != DIM {
-            return Err(TbError::DimensionMismatch {
-                context: "magnon q-point block".into(),
-                expected: DIM,
-                found: qs.ncols(),
-            });
-        }
-        let n = self.nspin();
-        let nq = qs.nrows();
-        let points: Vec<[f64; 3]> = qs
-            .axis_iter(Axis(0))
-            .map(|q| self.check_q(&q))
-            .collect::<Result<Vec<_>>>()?;
-        let mut evals = Array2::<f64>::zeros((nq, n));
-        let mut evecs = Array3::<Complex<f64>>::zeros((nq, n, 2 * n));
-        let eval_rows: Vec<_> = evals.axis_iter_mut(Axis(0)).collect();
-        let evec_slices: Vec<_> = evecs.axis_iter_mut(Axis(0)).collect();
-        let errors: Vec<Option<TbError>> = points
-            .par_iter()
-            .zip(eval_rows.into_par_iter())
-            .zip(evec_slices.into_par_iter())
-            .map(
-                |((point, mut w_row), mut v_slice)| match self.modes_of(point) {
-                    Ok((w, v)) => {
-                        w_row.assign(&w);
-                        v_slice.assign(&v);
-                        None
-                    }
-                    Err(err) => Some(err),
-                },
-            )
-            .collect();
-        if let Some(err) = errors.into_iter().flatten().next() {
-            return Err(err);
-        }
-        Ok((evals, evecs))
+        Ok(Eigenpairs { energies, vectors })
     }
 }
 
@@ -1193,12 +1139,12 @@ mod tests {
     fn positivity_guard_retains_goldstone_formation_roundoff() {
         let gamma = array![0.0];
         let fm = chain(0.05, 2.5);
-        assert!(fm.solve_band_onek(&gamma).unwrap()[0] <= 1e-15);
+        assert!(fm.energies(at(&gamma)).unwrap()[0] <= 1e-15);
         let mut rotated = chain(0.5, 1.5);
         rotated.axis = array![[0.6, 0.0, 0.8]];
-        assert!(rotated.solve_band_onek(&gamma).unwrap()[0] <= 1e-14);
+        assert!(rotated.energies(at(&gamma)).unwrap()[0] <= 1e-14);
         assert!(matches!(
-            single_site_sia(-1e-14, 1.0).solve_band_onek(&gamma),
+            single_site_sia(-1e-14, 1.0).energies(at(&gamma)),
             Err(TbError::InvalidMagnonInvariant {
                 invariant: "positive_semidefinite_bdg",
                 ..
@@ -1216,7 +1162,7 @@ mod tests {
             .assign(&isotropic(1.0));
         assert_eq!(afm.gen_bdg(&q).unwrap(), h);
         assert!(matches!(
-            afm.solve_band_onek(&q),
+            afm.energies(at(&q)),
             Err(TbError::InvalidMagnonInvariant {
                 invariant: "positive_semidefinite_bdg",
                 ..
@@ -1236,7 +1182,7 @@ mod tests {
         // Exact longitudinal sum is positive; naive f64 accumulation
         // loses ±2^-55 when it cancels the two O(1) contributions.
         let q = array![0.0];
-        assert!(fm.solve_band_onek(&q).is_ok());
+        assert!(fm.energies(at(&q)).is_ok());
     }
 
     #[test]
@@ -1255,7 +1201,7 @@ mod tests {
         let h = magnon.gen_bdg(&q).unwrap();
         assert_eq!(h, Array2::eye(2) * Complex::new(-2e-8, 0.0));
         assert!(matches!(
-            magnon.solve_band_onek(&q),
+            magnon.energies(at(&q)),
             Err(TbError::InvalidMagnonInvariant {
                 invariant: "positive_semidefinite_bdg",
                 ..
@@ -1282,7 +1228,7 @@ mod tests {
 
         let mut magnon = single_site_sia(5e307, 2.0);
         magnon.ham[[0, 0, 0]] = -5e307;
-        let omega = magnon.solve_band_onek(&array![0.0]).unwrap()[0];
+        let omega = magnon.energies(at(&array![0.0])).unwrap()[0];
         assert!((omega / 1e308 - 0.5_f64.sqrt()).abs() < 1e-14);
 
         // Deflation must not increase intermediate magnitudes where the
@@ -1303,7 +1249,7 @@ mod tests {
             longitudinal.ham[[row, 2, 2]] = 4.5e307;
         }
         for model in [longitudinal, transverse] {
-            let omega = model.solve_band_onek(&q).unwrap()[0];
+            let omega = model.energies(at(&q)).unwrap()[0];
             assert!((omega / 1.2e308 - 1.0).abs() < 1e-14);
         }
     }
@@ -1325,11 +1271,11 @@ mod tests {
         };
         let q = array![0.0];
         let huge = longitudinal_chain(2.0, &[3e307, -3e307, 3e307]);
-        assert!((huge.solve_band_onek(&q).unwrap()[0] / 6e307 - 1.0).abs() < 1e-14);
+        assert!((huge.energies(at(&q)).unwrap()[0] / 6e307 - 1.0).abs() < 1e-14);
         let mut many = vec![1.0];
         many.extend(std::iter::repeat_n(2.0_f64.powi(-53), 256));
         many.extend([-1.0, -2.0_f64.powi(-46)]);
-        let bands = longitudinal_chain(1.0, &many).solve_band_onek(&q).unwrap();
+        let bands = longitudinal_chain(1.0, &many).energies(at(&q)).unwrap();
         assert!((bands[0] / 2.0_f64.powi(-44) - 1.0).abs() < 1e-14);
     }
 
@@ -1349,7 +1295,7 @@ mod tests {
         }
         magnon.ham[[0, 5, 5]] = -1e-13;
         assert!(matches!(
-            magnon.solve_band_onek(&array![0.0]),
+            magnon.energies(at(&array![0.0])),
             Err(TbError::InvalidMagnonInvariant {
                 invariant: "positive_semidefinite_bdg",
                 ..
@@ -1378,7 +1324,7 @@ mod tests {
         }
         // At Γ the sine terms cancel analytically. The BdG Hessian has
         // one zero eigenvalue, and the uncoupled finite band is 2 K.
-        let bands = magnon.solve_band_onek(&array![0.0]).unwrap();
+        let bands = magnon.energies(at(&array![0.0])).unwrap();
         assert!(bands[0].abs() < 1e-10);
         assert!((bands[1] - 2.0 * k).abs() < 1e-14);
     }
@@ -1394,7 +1340,7 @@ mod tests {
             .assign(&block.t());
         magnon.spiral = Some(SpiralOrder::new(&array![0.125], [0., 1., 0.]).unwrap());
         let gamma = array![0.0];
-        assert!(magnon.solve_band_onek(&gamma).unwrap()[0] < 1e-14);
+        assert!(magnon.energies(at(&gamma)).unwrap()[0] < 1e-14);
 
         // At integer and half-integer turns, the DMI block stays entirely
         // in the mixed longitudinal/transverse sector, with zero curvature.
@@ -1407,7 +1353,7 @@ mod tests {
         magnon.hamR = array![[0], [2], [-2]];
         for turns in [0.25, 0.5] {
             magnon.spiral = Some(SpiralOrder::new(&array![turns], [0., 1., 0.]).unwrap());
-            assert_eq!(magnon.solve_band_onek(&gamma).unwrap()[0], 0.0);
+            assert_eq!(magnon.energies(at(&gamma)).unwrap()[0], 0.0);
         }
 
         // A half-turn around x+z swaps x and z. Its Rxx coefficient
@@ -1420,7 +1366,7 @@ mod tests {
         magnon.ham[[0, 2, 0]] = 0.1;
         magnon.ham[[1, 0, 0]] = -0.1;
         magnon.ham[[2, 0, 0]] = -0.1;
-        assert!(magnon.solve_band_onek(&gamma).unwrap()[0] < 1e-14);
+        assert!(magnon.energies(at(&gamma)).unwrap()[0] < 1e-14);
     }
 
     /// Two-site chain: `parallel` moments (ferromagnet) or +z / -z (antiferromagnet).
@@ -1505,7 +1451,7 @@ mod tests {
         let magnon = chain(j, spin);
         for q in [0.0, 0.125, 0.25, 0.5] {
             let point = array![q];
-            let omega = magnon.solve_band_onek(&point).unwrap()[0];
+            let omega = magnon.energies(at(&point)).unwrap()[0];
             let expected = 4.0 * j * (1.0 - (std::f64::consts::TAU * q).cos()) / spin;
             assert!(
                 (omega - expected).abs() < 1e-12,
@@ -1517,8 +1463,8 @@ mod tests {
     #[test]
     fn test_dispersion_scales_as_inverse_spin() {
         let point = array![0.25];
-        let light = chain(0.01, 1.5).solve_band_onek(&point).unwrap()[0];
-        let heavy = chain(0.01, 0.75).solve_band_onek(&point).unwrap()[0];
+        let light = chain(0.01, 1.5).energies(at(&point)).unwrap()[0];
+        let heavy = chain(0.01, 0.75).energies(at(&point)).unwrap()[0];
         assert!((heavy / light - 2.0).abs() < 1e-12, "{heavy} vs {light}");
     }
 
@@ -1530,7 +1476,7 @@ mod tests {
         let magnon = afm_chain(j, spin);
         for q in [0.0, 0.125, 0.25, 0.375, 0.5] {
             let point = array![q];
-            let omega = magnon.solve_band_onek(&point).unwrap();
+            let omega = magnon.energies(at(&point)).unwrap();
             let expected = 4.0 * j.abs() / spin * (std::f64::consts::PI * q).sin().abs();
             for value in omega.iter() {
                 assert!(
@@ -1544,7 +1490,7 @@ mod tests {
     #[test]
     fn test_ring_has_three_exact_goldstone_modes() {
         let magnon = ring_120(-0.02, 1.5);
-        let omega = magnon.solve_band_onek(&array![0.0]).unwrap();
+        let omega = magnon.energies(at(&array![0.0])).unwrap();
         assert_eq!(omega.len(), 3);
         for value in omega.iter() {
             assert!(value.abs() < 1e-8, "Goldstone mode {value} is not zero");
@@ -1552,7 +1498,7 @@ mod tests {
         // Away from the ordering vector this reference is a saddle of the
         // bipartite chain: an independent frozen-magnon Hessian has the same
         // negative eigenvalue, and the solver reports the indefinite BdG.
-        let error = magnon.solve_band_onek(&array![1.0 / 3.0]).unwrap_err();
+        let error = magnon.energies(at(&array![1.0 / 3.0])).unwrap_err();
         match error {
             TbError::InvalidMagnonInvariant { invariant, .. } => {
                 assert_eq!(invariant, "positive_semidefinite_bdg");
@@ -1598,14 +1544,14 @@ mod tests {
         // Gapless at the magnetic Gamma point, which the chemical-zone folding
         // places at q = 0 and q = Q.
         for q in [array![0.0, 0.0], array![1.0 / 3.0, 1.0 / 3.0]] {
-            let omega = magnon.solve_band_onek(&q).unwrap()[0];
+            let omega = magnon.energies(at(&q)).unwrap()[0];
             assert!(omega.abs() < 1e-8, "q = {q:?}: {omega}");
         }
         // TB2J reference value for the same model (S = 1.5, j = -0.02).
-        let omega = magnon.solve_band_onek(&array![0.25, 0.0]).unwrap()[0];
+        let omega = magnon.energies(at(&array![0.25, 0.0])).unwrap()[0];
         assert!((omega - 8.432740427116e-2).abs() < 1e-10, "{omega}");
         for q in [array![0.5, 0.5], array![0.4, 0.1], array![0.125, 0.375]] {
-            let omega = magnon.solve_band_onek(&q).unwrap()[0];
+            let omega = magnon.energies(at(&q)).unwrap()[0];
             assert!(omega.is_finite() && omega >= -1e-10, "q = {q:?}: {omega}");
         }
     }
@@ -1613,9 +1559,7 @@ mod tests {
     #[test]
     fn test_single_ion_anisotropy_gap() {
         let (k, spin) = (0.01, 1.5);
-        let omega = single_site_sia(k, spin)
-            .solve_band_onek(&array![0.0])
-            .unwrap();
+        let omega = single_site_sia(k, spin).energies(at(&array![0.0])).unwrap();
         assert_eq!(omega.len(), 1);
         assert!((omega[0] - 2.0 * k / spin).abs() < 1e-12, "{omega:?}");
     }
@@ -1668,7 +1612,7 @@ mod tests {
         // Antiferromagnetic coupling with a ferromagnetic reference: the BdG
         // matrix is indefinite.
         let magnon = chain(-0.02, 1.5);
-        let error = magnon.solve_band_onek(&array![0.25]).unwrap_err();
+        let error = magnon.energies(at(&array![0.25])).unwrap_err();
         match error {
             TbError::InvalidMagnonInvariant { invariant, .. } => {
                 assert_eq!(invariant, "positive_semidefinite_bdg");
@@ -1685,9 +1629,9 @@ mod tests {
         let magnon = chain(-0.02, 1.5)
             .with_spiral(&array![0.5], [1.0, 0.0, 0.0])
             .unwrap();
-        let omega = magnon.solve_band_onek(&array![0.0]).unwrap();
+        let omega = magnon.energies(at(&array![0.0])).unwrap();
         assert!(omega[0].abs() < 1e-8, "{omega:?}");
-        let gapped = magnon.solve_band_onek(&array![0.25]).unwrap();
+        let gapped = magnon.energies(at(&array![0.25])).unwrap();
         assert!(gapped[0] > 1e-3, "{gapped:?}");
     }
 
@@ -1695,8 +1639,8 @@ mod tests {
     fn test_band_all_matches_serial_and_parallel() {
         let magnon = chain(0.01, 1.5);
         let points = ndarray::Array2::from_shape_fn((7, 1), |(row, _)| row as f64 / 8.0);
-        let serial = magnon.solve_band_all(&points).unwrap();
-        let parallel = magnon.solve_band_all_parallel(&points).unwrap();
+        let serial = magnon.energies(on(&points)).unwrap();
+        let parallel = magnon.energies(on(&points).parallel()).unwrap();
         assert_eq!(serial.dim(), (7, 1));
         for row in 0..7 {
             assert!((serial[[row, 0]] - parallel[[row, 0]]).abs() < 1e-14);
@@ -1708,11 +1652,16 @@ mod tests {
         use crate::kpath::Kpath;
         let magnon = chain(0.01, 1.5);
         let path = array![[0.0], [0.5], [0.0]];
-        let (points, distances, nodes) = magnon.k_path(&path, 11).unwrap();
+        let crate::KPath {
+            points,
+            distance: distances,
+            nodes,
+            ..
+        } = magnon.kpath(&path, 11).unwrap();
         assert_eq!(points.dim(), (11, 1));
         assert_eq!(distances.len(), 11);
         assert_eq!(nodes.len(), 3);
-        let bands = magnon.solve_band_all(&points).unwrap();
+        let bands = magnon.energies(on(&points)).unwrap();
         assert_eq!(bands.dim(), (11, 1));
         assert!(
             bands
@@ -1734,7 +1683,11 @@ mod tests {
     fn test_dos_normalization() {
         let magnon = chain(0.01, 1.5);
         let (omega, dos) = magnon
-            .dos(&array![16usize], -0.01, 0.1, 401, 0.002)
+            .dos(
+                &KMesh::new([16]).unwrap(),
+                &EnergyGrid::new(-0.01, 0.1, 401).unwrap(),
+                0.002,
+            )
             .unwrap();
         assert_eq!(omega.len(), 401);
         let d_omega = omega[1] - omega[0];
@@ -1745,9 +1698,9 @@ mod tests {
     #[test]
     fn test_q_point_validation() {
         let magnon = chain(0.01, 1.5);
-        let error = magnon.solve_band_onek(&array![0.0, 0.0]).unwrap_err();
+        let error = magnon.energies(at(&array![0.0, 0.0])).unwrap_err();
         assert!(matches!(error, TbError::DimensionMismatch { .. }));
-        let error = magnon.solve_band_onek(&array![f64::NAN]).unwrap_err();
+        let error = magnon.energies(at(&array![f64::NAN])).unwrap_err();
         match error {
             TbError::InvalidMagnonInvariant { invariant, .. } => {
                 assert_eq!(invariant, "finite_q_point")
@@ -1766,7 +1719,7 @@ mod tests {
             (0.25, 7.639320225002e-3, 5.236067977500e-2),
             (0.5, 2.0e-2, 4.0e-2),
         ] {
-            let omega = magnon.solve_band_onek(&array![q]).unwrap();
+            let omega = magnon.energies(at(&array![q])).unwrap();
             assert!((omega[0] - low).abs() < 1e-10, "q = {q}: {omega:?}");
             assert!((omega[1] - high).abs() < 1e-10, "q = {q}: {omega:?}");
         }
@@ -1894,7 +1847,7 @@ mod tests {
             let cosine = (std::f64::consts::TAU * q).cos();
             let expected =
                 4.0 / spin * (effective_xy * (1.0 - cosine) * (effective_xy - jz * cosine)).sqrt();
-            let energy = magnon.solve_band_onek(&point).unwrap()[0];
+            let energy = magnon.energies(at(&point)).unwrap()[0];
             assert!(energy.is_finite() && energy > 0.0);
             assert!(
                 (energy - expected).abs() < 1e-13,
@@ -1930,8 +1883,8 @@ mod tests {
             let n = magnon.nspin();
             let point = array![q];
             let h = magnon.gen_bdg(&point).unwrap();
-            let (frequencies, vectors) = magnon.solve_onek(&point).unwrap();
-            let bands = magnon.solve_band_onek(&point).unwrap();
+            let (frequencies, vectors) = magnon.eigenpairs(at(&point)).unwrap().into_parts();
+            let bands = magnon.energies(at(&point)).unwrap();
             assert_eq!(frequencies, bands, "q = {q}");
             assert_eq!(vectors.dim(), (n, 2 * n));
             let scale = h.iter().map(|z| z.norm()).fold(0.0, f64::max).max(1.0);
@@ -2085,8 +2038,8 @@ mod tests {
         for q in [0.13, 0.27] {
             let point = array![q];
             let h = magnon.gen_bdg(&point).unwrap();
-            let (frequencies, vectors) = magnon.solve_onek(&point).unwrap();
-            assert_eq!(frequencies, magnon.solve_band_onek(&point).unwrap());
+            let (frequencies, vectors) = magnon.eigenpairs(at(&point)).unwrap().into_parts();
+            assert_eq!(frequencies, magnon.energies(at(&point)).unwrap());
             let scale = h.iter().map(|z| z.norm()).fold(0.0, f64::max);
             for mode in 0..2 {
                 let phi = vectors.row(mode).to_owned();
@@ -2121,10 +2074,10 @@ mod tests {
         // null and must not split the two Goldstone branches into
         // +/- sqrt(eps * gap) noise.
         let magnon = afm_chain(-0.02, 1.5);
-        let bands = magnon.solve_band_onek(&array![0.0]).unwrap();
+        let bands = magnon.energies(at(&array![0.0])).unwrap();
         assert_eq!(bands[0], 0.0);
         assert_eq!(bands[1], 0.0);
-        let (frequencies, vectors) = magnon.solve_onek(&array![0.0]).unwrap();
+        let (frequencies, vectors) = magnon.eigenpairs(at(&array![0.0])).unwrap().into_parts();
         assert_eq!(frequencies, bands);
         // A nondegenerate Goldstone direction is a g-null null vector of H.
         let h = magnon.gen_bdg(&array![0.0]).unwrap();
@@ -2140,13 +2093,13 @@ mod tests {
     fn small_resolvable_gap_is_not_clamped_to_zero() {
         let mut magnon = chain(0.01, 1.5);
         magnon.ham[[0, 2, 2]] = 1e-7;
-        let omega = magnon.solve_band_onek(&array![0.0]).unwrap()[0];
+        let omega = magnon.energies(at(&array![0.0])).unwrap()[0];
         assert!(omega > 0.0, "gap was clamped to zero: {omega:e}");
         assert!(
             (omega - 2.0 * 1e-7 / 1.5).abs() < 1e-12,
             "unexpected gap {omega:e}"
         );
-        let (frequencies, _) = magnon.solve_onek(&array![0.0]).unwrap();
+        let (frequencies, _) = magnon.eigenpairs(at(&array![0.0])).unwrap().into_parts();
         assert_eq!(frequencies[0], omega);
     }
 
@@ -2154,14 +2107,14 @@ mod tests {
     fn eigenmodes_all_match_onek() {
         let magnon = afm_chain(-0.02, 1.5);
         let qs = array![[0.0], [0.25], [0.5]];
-        let (serial_w, serial_v) = magnon.solve_all(&qs).unwrap();
-        let (parallel_w, parallel_v) = magnon.solve_all_parallel(&qs).unwrap();
+        let (serial_w, serial_v) = magnon.eigenpairs(on(&qs)).unwrap().into_parts();
+        let (parallel_w, parallel_v) = magnon.eigenpairs(on(&qs).parallel()).unwrap().into_parts();
         assert_eq!(serial_w.dim(), (qs.nrows(), 2));
         assert_eq!(serial_v.dim(), (qs.nrows(), 2, 4));
         assert_eq!(parallel_w.dim(), (qs.nrows(), 2));
         assert_eq!(parallel_v.dim(), (qs.nrows(), 2, 4));
-        for (row, q) in qs.axis_iter(Axis(0)).enumerate() {
-            let (one_w, one_v) = magnon.solve_onek(&q).unwrap();
+        for (row, q) in qs.outer_iter().enumerate() {
+            let (one_w, one_v) = magnon.eigenpairs(at(&q)).unwrap().into_parts();
             for (other_w, other_v) in [
                 (serial_w.row(row), serial_v.slice(s![row, .., ..])),
                 (parallel_w.row(row), parallel_v.slice(s![row, .., ..])),
@@ -2184,26 +2137,56 @@ mod tests {
             }
         }
         assert!(matches!(
-            magnon.solve_all(&array![[0.0, 0.0]]),
+            magnon.eigenpairs(on(&array![[0.0, 0.0]])),
             Err(TbError::DimensionMismatch { .. })
         ));
     }
 
     #[test]
-    fn solve_range_onek_filters_half_open_window() {
+    fn empty_batch_still_validates_shape_and_preserves_nambu_axes() {
+        let m = afm_chain(-0.02, 1.5);
+        let valid = Array2::zeros((0, 1));
+        let wrong = Array2::zeros((0, 2));
+        for q in [on(&valid), on(&valid).parallel()] {
+            assert_eq!(m.energies(q).unwrap().dim(), (0, 2));
+            let states = m.eigenpairs(q).unwrap();
+            assert_eq!(states.energies.dim(), (0, 2));
+            assert_eq!(states.vectors.dim(), (0, 2, 4));
+        }
+        assert!(m.energies(on(&wrong)).is_err());
+        assert!(m.eigenpairs(on(&wrong).parallel()).is_err());
+        let origin = array![[0.]];
+        let huge = origin.broadcast((isize::MAX as usize / 4, 1)).unwrap();
+        assert!(m.energies(on(&huge)).is_err());
+        assert!(m.eigenpairs(on(&huge).parallel()).is_err());
+    }
+
+    #[test]
+    fn window_filters_half_open_interval() {
         let magnon = chain_two_site(0.01, 1.0, 2.0, true);
         let q = array![0.25];
-        let (all_w, all_v) = magnon.solve_onek(&q).unwrap();
+        let (all_w, all_v) = magnon.eigenpairs(at(&q)).unwrap().into_parts();
         let mid = 0.5 * (all_w[0] + all_w[1]);
-        let band_low = magnon.solve_band_range_onek(&q, (0.0, mid), 0.0).unwrap();
+        let band_low = magnon.energies(at(&q).window(0.0, mid, 0.0)).unwrap();
         assert_eq!(band_low.len(), 1);
         assert!((band_low[0] - all_w[0]).abs() < 1e-14);
-        let (w_hi, v_hi) = magnon.solve_range_onek(&q, (mid, 1.0), 0.0).unwrap();
+        let (w_hi, v_hi) = magnon
+            .eigenpairs(at(&q).window(mid, 1.0, 0.0))
+            .unwrap()
+            .into_parts();
         assert_eq!(w_hi.len(), 1);
         assert_eq!(v_hi.dim(), (1, 4));
         assert!((w_hi[0] - all_w[1]).abs() < 1e-14);
         assert_eq!(v_hi.row(0), all_v.row(1));
-        assert!(magnon.solve_band_range_onek(&q, (1.0, 0.0), 0.0).is_err());
+        let endpoints = at(&q).window(all_w[0], all_w[1], -1.);
+        let selected = magnon.eigenpairs(endpoints).unwrap();
+        assert_eq!(selected.energies, w_hi);
+        assert_eq!(selected.vectors, v_hi);
+        let empty = magnon.eigenpairs(at(&q).window(all_w[1], 1., 0.)).unwrap();
+        assert!(empty.energies.is_empty());
+        assert_eq!(empty.vectors.dim(), (0, 4));
+        assert!(magnon.energies(at(&q).window(1.0, 0.0, 0.0)).is_err());
+        assert!(magnon.eigenpairs(at(&q).window(-1., 1., f64::NAN)).is_err());
     }
 
     #[test]
@@ -2226,7 +2209,7 @@ mod tests {
         // mode around z while generating strong anomalous B coupling).
         let q = array![0.0];
         let h = magnon.gen_bdg(&q).unwrap();
-        let (freqs, vecs) = magnon.solve_onek(&q).unwrap();
+        let (freqs, vecs) = magnon.eigenpairs(at(&q)).unwrap().into_parts();
         assert_eq!(freqs[0], 0.0);
         assert!(
             freqs[1] > 0.1,
@@ -2263,7 +2246,7 @@ mod tests {
             )
             .unwrap();
         let h2 = aniso.gen_bdg(&q).unwrap();
-        let (f2, v2) = aniso.solve_onek(&q).unwrap();
+        let (f2, v2) = aniso.eigenpairs(at(&q)).unwrap().into_parts();
         let scale2 = h2.iter().map(|z| z.norm()).fold(0.0, f64::max).max(1.0);
         for mode in 0..2 {
             let phi = v2.row(mode).to_owned();
@@ -2283,7 +2266,7 @@ mod tests {
     fn eigenmodes_reject_unstable_reference() {
         let magnon = single_site_sia(-1e-14, 1.0);
         assert!(matches!(
-            magnon.solve_onek(&array![0.0]),
+            magnon.eigenpairs(at(&array![0.0])),
             Err(TbError::InvalidMagnonInvariant {
                 invariant: "positive_semidefinite_bdg",
                 ..
@@ -2294,12 +2277,14 @@ mod tests {
     #[test]
     fn test_dos_rejects_invalid_parameters() {
         let magnon = chain(0.01, 1.5);
-        let mesh = array![4usize];
-        let error = magnon.dos(&mesh, 0.1, 0.0, 11, 0.002).unwrap_err();
+        let mesh = KMesh::new([4]).unwrap();
+        let error = EnergyGrid::new(0.1, 0.0, 11).unwrap_err();
         assert!(matches!(error, TbError::InvalidEnergyRange { .. }));
-        let error = magnon.dos(&mesh, 0.0, 0.1, 0, 0.002).unwrap_err();
+        let error = EnergyGrid::new(0.0, 0.1, 0).unwrap_err();
         assert!(matches!(error, TbError::InvalidDosParameter { .. }));
-        let error = magnon.dos(&mesh, 0.0, 0.1, 11, 0.0).unwrap_err();
+        let error = magnon
+            .dos(&mesh, &EnergyGrid::new(0.0, 0.1, 11).unwrap(), 0.0)
+            .unwrap_err();
         assert!(matches!(error, TbError::InvalidDosParameter { .. }));
     }
 }

@@ -1,31 +1,25 @@
-//!This module handles output in various standard formats, including:
+//! Wannier90 and POSCAR output. For band plots, see [`crate::plot::bands`].
 //!
-//!wannier90_hr.dat format
-//!
-//!wannier90_centres.xyz format
-//!
-//!wannier90.win format
-//!
-//!All-in-one Wannier90 format
-//!
-//!POSCAR format
+//! Wannier90 writers concatenate `path` and `seedname`: include a trailing
+//! separator in the path when writing into a directory.
 //!
 //! # Examples
 //!
 //! ```no_run
-//! use ndarray::{arr1, arr2, array, Array2};
+//! use ndarray::{arr2, array, Array2};
 //! use Rustb::*;
 //!
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
 //!
-//! // Band structure: data files plus a PDF named after the last argument.
-//! let path = arr2(&[[0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]);
-//! let labels = vec!["Γ", "X", "Γ"];
-//! model.show_band(&path, &labels, 101, "band_output")?;
+//! // Plot the result of an explicit band calculation.
+//! let nodes = arr2(&[[0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]);
+//! let path = model.kpath(&nodes, 101)?;
+//! let bands = model.energies(on(&path).parallel())?;
+//! plot::bands(&path, &bands, &["Γ", "X", "Γ"], "target/example-output/bands")?;
 //!
 //! // Wannier90 interchange files.
 //! model.output_hr("target/example-output/", "seedname")?;
@@ -37,27 +31,23 @@
 //!     AtomType::Si,
 //!     [OrbitalId::new(0)],
 //! )];
-//! let silicon = Model::<false, 3>::tb_model(
+//! let silicon = Model::<false, 3>::new(
 //!     Array2::eye(3),
 //!     array![[0.0, 0.0, 0.0]],
 //!     Some(atoms),
 //! )?;
-//! silicon.output_POSCAR("target/example-output/")?;
+//! silicon.output_poscar("target/example-output/")?;
 //! silicon.output_xyz("target/example-output/", "seedname")?;
 //!
-//! // Heat maps render a 2D array through gnuplot.
-//! draw_heatmap(&arr2(&[[1.0, 2.0], [3.0, 4.0]]), "heatmap");
+//! // Heat maps use the first index for x and the second for y.
+//! draw_heatmap(&arr2(&[[1.0, 2.0], [3.0, 4.0]]), "target/example-output/heatmap.pdf")?;
 //! # Ok(())
 //! # }
 //! ```
 
-use crate::atom_struct::{AtomType, OrbProj};
-use crate::{HasRMatrix, Model};
-
-use crate::RMatrixData;
+use crate::atom_struct::{Atom, AtomType, OrbProj};
 use crate::error::{Result, TbError};
-use crate::kpath::*;
-use crate::solve_ham::Solve;
+use crate::{HasRMatrix, Model, RMatrixData};
 use ndarray::prelude::*;
 use ndarray::*;
 use num_complex::Complex64;
@@ -233,7 +223,7 @@ impl<const SPIN: bool, const DIM: usize> Model<SPIN, DIM, HasRMatrix> {
     /// Writes Cartesian position matrices (Å) to `{seedname}_r.dat` as `5I5,6F12.6`.
     ///
     /// Uses the same lexicographic translation order `(Rx, Ry, Rz)` and 1-based
-    /// indices as [`OutPut::output_hr`], without a degeneracy section. Absent
+    /// indices as [`Self::output_hr`], without a degeneracy section. Absent
     /// Cartesian axes are padded with zero.
     /// Non-finite values and fields that do not fit are rejected.
     pub fn output_r(&self, path: &str, seedname: &str) -> Result<()> {
@@ -247,26 +237,14 @@ impl<const SPIN: bool, const DIM: usize> Model<SPIN, DIM, HasRMatrix> {
     }
 }
 
-pub trait OutPut {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Writes the Hamiltonian to `{seedname}_hr.dat` as `5I5,2F12.6`.
     ///
     /// Translation blocks are sorted by `(Rx, Ry, Rz)` in ascending order
     /// (`Rz` varies fastest). The model is not reordered. Records use unit
     /// degeneracies and 1-based indices. No conjugate blocks are added.
     /// Non-finite values and fields that do not fit are rejected.
-    fn output_hr(&self, path: &str, seedname: &str) -> Result<()>;
-    fn output_POSCAR(&self, path: &str) -> Result<()>;
-    fn output_win(&self, path: &str, seedname: &str) -> Result<()>;
-    /// Writes a Wannier90 `_centres.xyz` file.
-    ///
-    /// Returns [`TbError::MissingAtomicStructure`] when the model has no
-    /// atom metadata (e.g. built via `tb_model(..., None)`).
-    fn output_xyz(&self, path: &str, seedname: &str) -> Result<()>;
-    fn show_band(&self, path: &Array2<f64>, label: &[&str], nk: usize, name: &str) -> Result<()>;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> OutPut for Model<SPIN, DIM, R> {
-    fn output_hr(&self, path: &str, seedname: &str) -> Result<()> {
+    pub fn output_hr(&self, path: &str, seedname: &str) -> Result<()> {
         write_wannier_matrix::<DIM>(
             &format!("{path}{seedname}_hr.dat"),
             &self.hamR,
@@ -276,107 +254,17 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> OutPut for Model<SPIN, 
         )
     }
 
-    fn output_POSCAR(&self, path: &str) -> Result<()> {
-        let name = format!("{path}POSCAR");
-        let mut file = File::create(&name)?;
-        writeln!(file, "Generate by Rustb")?;
-        writeln!(file, "1.0")?;
-        let s = match self.dim_r() {
-            3 => {
-                let mut s = String::new();
-                s.push_str(&format!("    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",self.lat[[0,0]],self.lat[[0,1]],self.lat[[0,2]],self.lat[[1,0]],self.lat[[1,1]],self.lat[[1,2]],self.lat[[2,0]],self.lat[[2,1]],self.lat[[2,2]]));
-                s
-            }
-            2 => {
-                let mut s = String::new();
-                s.push_str(&format!("    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",self.lat[[0,0]],self.lat[[0,1]],0.0,self.lat[[1,0]],self.lat[[1,1]],0.0,0.0,0.0,10.0));
-                s
-            }
-            1 => {
-                let mut s = String::new();
-                s.push_str(&format!("    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",self.lat[[0,0]],0.0,0.0,0.0,10.0,0.0,0.0,0.0,10.0));
-                s
-            }
-            _ => unreachable!(),
-        };
-        writeln!(file, "{}", s)?;
-        //开始弄atom
-        let mut atom_type = vec![];
-        let mut atom_num = vec![];
-        let mut new_atom_position: Vec<Vec<Array1<f64>>> = Vec::new();
-        for i in 0..self.natom() {
-            let mut have_atom = false;
-            for j in 0..atom_type.len() {
-                if self.atoms[i].atom_type() == atom_type[j] {
-                    have_atom = true;
-                    atom_num[j] += 1;
-                    new_atom_position[j].push(self.atom_position().row(i).to_owned());
-                }
-            }
-            if have_atom == false {
-                atom_num.push(1);
-                atom_type.push(self.atoms[i].atom_type());
-                new_atom_position.push(vec![self.atom_position().row(i).to_owned()]);
-            }
-        }
-        let mut s = String::new();
-        for i in 0..atom_type.len() {
-            s.push_str(&format!("   {}", atom_type[i]));
-        }
-        writeln!(file, "{}", s)?;
-        let mut s = String::new();
-        for i in 0..atom_type.len() {
-            s.push_str(&format!("{:>4}", atom_num[i]));
-        }
-        writeln!(file, "{}", s)?;
-        writeln!(file, "Direct")?;
-        let _s = String::new();
-        for i in 0..atom_type.len() {
-            for j in 0..new_atom_position[i].len() {
-                let s = match self.dim_r() {
-                    3 => {
-                        let mut s = String::new();
-                        s.push_str(&format!(
-                            "{:>15.8}   {:>15.8}   {:>15.8}",
-                            new_atom_position[i][j][[0]],
-                            new_atom_position[i][j][[1]],
-                            new_atom_position[i][j][[2]]
-                        ));
-                        s
-                    }
-                    2 => {
-                        let mut s = String::new();
-                        s.push_str(&format!(
-                            "{:>15.8}   {:>15.8}   {:>15.8}",
-                            new_atom_position[i][j][[0]],
-                            new_atom_position[i][j][[1]],
-                            0.0
-                        ));
-                        s
-                    }
-                    1 => {
-                        let mut s = String::new();
-                        s.push_str(&format!(
-                            "{:>15.8}   {:>15.8}   {:>15.8}",
-                            new_atom_position[i][j][[0]],
-                            0.0,
-                            0.0
-                        ));
-                        s
-                    }
-                    _ => unreachable!(),
-                };
-                writeln!(file, "{}", s)?;
-            }
-        }
-        Ok(())
+    /// Write the crystal to `POSCAR` inside this directory in direct coordinates.
+    /// Requires explicit atomic metadata.
+    pub fn output_poscar(&self, path: &str) -> Result<()> {
+        self.validate()?;
+        write_poscar(path, &self.lat, &self.atoms)
     }
 
-    fn output_win(&self, path: &str, seedname: &str) -> Result<()> {
-        //!Output a Wannier90 `.win` file. The projection block is derived from
-        //!the model Atom ownership, `orb_projection`, and the model orbital order.
-        //!Pure and individual hybrid projections are written in that order; no
-        //!empty placeholder or out-of-order compact hybrid expansion is emitted.
+    /// Write a Wannier90 `.win` file. The projection block follows the atom
+    /// ownership and orbital order, including individual hybrid projections.
+    pub fn output_win(&self, path: &str, seedname: &str) -> Result<()> {
+        self.validate()?;
         let name = format!("{path}{seedname}.win");
         let mut file = File::create(&name)?;
         writeln!(file, "num_wann = {}", self.nsta())?;
@@ -461,7 +349,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> OutPut for Model<SPIN, 
                 s.push_str(&format!("{:>10.6}  ", self.lat[[0, 0]]));
                 s.push_str("   0.000000     0.000000");
                 writeln!(file, "{}", s)?;
-                writeln!(file, "   0.000000     0.000000     1.000000")?;
+                writeln!(file, "   0.000000     1.000000     0.000000")?;
                 writeln!(file, "   0.000000     0.000000     1.000000")?;
             }
             _ => {
@@ -532,15 +420,14 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> OutPut for Model<SPIN, 
         writeln!(file, "end projections")?;
         Ok(())
     }
-    fn output_xyz(&self, path: &str, seedname: &str) -> Result<()> {
+
+    /// Write a Wannier90 `_centres.xyz` file.
+    ///
+    /// Returns [`TbError::MissingAtomicStructure`] when the model has no atom metadata.
+    pub fn output_xyz(&self, path: &str, seedname: &str) -> Result<()> {
+        self.validate()?;
         if self.natom() == 0 {
             return Err(TbError::MissingAtomicStructure);
-        }
-        if !(1..=3).contains(&DIM) {
-            return Err(TbError::InvalidDimension {
-                dim: DIM,
-                supported: vec![1, 2, 3],
-            });
         }
         let name = format!("{path}{seedname}_centres.xyz");
         let mut file = BufWriter::new(File::create(&name)?);
@@ -564,133 +451,151 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> OutPut for Model<SPIN, 
         file.flush()?;
         Ok(())
     }
-
-    ///Quickly plot a band structure using Python (gnuplot), since Rust-side
-    ///plotting is less convenient.
-    #[allow(non_snake_case)]
-    fn show_band(&self, path: &Array2<f64>, label: &[&str], nk: usize, name: &str) -> Result<()> {
-        use gnuplot::AutoOption::*;
-        use gnuplot::AxesCommon;
-        use gnuplot::Tick::*;
-        use gnuplot::{Color, Figure, Font, LineStyle, Solid};
-        use std::fs::create_dir_all;
-        use std::path::Path;
-        if path.len_of(Axis(0)) != label.len() {
-            return Err(TbError::PathLengthMismatch {
-                expected: path.len_of(Axis(0)),
-                actual: label.len(),
-            });
-        }
-        let (k_vec, k_dist, k_node) = self.k_path(&path, nk)?;
-        let eval = self.solve_band_all_parallel(&k_vec)?;
-        create_dir_all(name).map_err(|e| TbError::DirectoryCreation {
-            path: name.to_string(),
-            message: e.to_string(),
-        })?;
-        let mut name0 = String::new();
-        name0.push_str("./");
-        name0.push_str(&name);
-        let name = name0;
-        let mut band_name = name.clone();
-        band_name.push_str("/BAND.dat");
-        let band_name = Path::new(&band_name);
-        let mut file = File::create(band_name)?;
-        for i in 0..nk {
-            let mut s = String::new();
-            let aa = format!("{:.6}", k_dist[[i]]);
-            s.push_str(&aa);
-            for j in 0..self.nsta() {
-                if eval[[i, j]] >= 0.0 {
-                    s.push_str("     ");
-                } else {
-                    s.push_str("    ");
-                }
-                let aa = format!("{:.6}", eval[[i, j]]);
-                s.push_str(&aa);
-            }
-            writeln!(file, "{}", s)?;
-        }
-        let mut k_name = name.clone();
-        k_name.push_str("/KLABELS");
-        let k_name = Path::new(&k_name);
-        let mut file = File::create(k_name)?; //写下高对称点的位置
-        for i in 0..path.len_of(Axis(0)) {
-            let mut s = String::new();
-            let aa = format!("{:.6}", k_node[[i]]);
-            s.push_str(&aa);
-            s.push_str("      ");
-            s.push_str(&label[i]);
-            writeln!(file, "{}", s)?;
-        }
-        let mut py_name = name.clone();
-        py_name.push_str("/print.py");
-        let py_name = Path::new(&py_name);
-        let mut file = File::create(py_name)?;
-        writeln!(
-            file,
-            "import numpy as np\nimport matplotlib.pyplot as plt\ndata=np.loadtxt('BAND.dat')\nk_nodes=[]\nlabel=[]\nf=open('KLABELS')\nfor i in f.readlines():\n    k_nodes.append(float(i.split()[0]))\n    label.append(i.split()[1])\nfig,ax=plt.subplots()\nax.plot(data[:,0],data[:,1:],c='b')\nfor x in k_nodes:\n    ax.axvline(x,c='k')\nax.set_xticks(k_nodes)\nax.set_xticklabels(label)\nax.set_xlim([0,k_nodes[-1]])\nfig.savefig('band.pdf')"
-        )?;
-        //开始绘制pdf图片
-        let mut fg = Figure::new();
-        let x: Vec<f64> = k_dist.to_vec();
-        let axes = fg.axes2d();
-        for i in 0..self.nsta() {
-            let y: Vec<f64> = eval.slice(s![.., i]).to_owned().to_vec();
-            axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-        }
-        let axes = axes.set_x_range(Fix(0.0), Fix(k_node[[k_node.len() - 1]]));
-        let label = label;
-        let mut show_ticks = Vec::new();
-        for i in 0..k_node.len() {
-            let A = k_node[[i]];
-            let B = label[i];
-            show_ticks.push(Major(A, Fix(B)));
-        }
-        axes.set_x_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 24.0)],
-        );
-
-        let _k_node = k_node.to_vec();
-        let mut pdf_name = name.clone();
-        pdf_name.push_str("/plot.pdf");
-        fg.set_terminal("pdfcairo", &pdf_name);
-        fg.show()
-            .map_err(|e| TbError::Other(format!("gnuplot: {e}")))?;
-        Ok(())
-    }
 }
 
-pub fn draw_heatmap<A: Data<Elem = f64>>(data: &ArrayBase<A, Ix2>, name: &str) {
-    //!Draw a heatmap from a 2D matrix, producing a pixel-based image.
-    use gnuplot::{AutoOption::Fix, AxesCommon, Figure, RAINBOW};
-    let mut fg = Figure::new();
-    let (height, width): (usize, usize) = (data.shape()[0], data.shape()[1]);
-    let mut heatmap_data = vec![];
-
-    for j in 0..width {
-        for i in 0..height {
-            heatmap_data.push(data[(i, j)]);
+// Shared by electronic and magnon models after validating their geometry.
+pub(crate) fn write_poscar(path: &str, lat: &Array2<f64>, atoms: &[Atom]) -> Result<()> {
+    if atoms.is_empty() {
+        return Err(TbError::MissingAtomicStructure);
+    }
+    std::fs::create_dir_all(path).map_err(|e| TbError::DirectoryCreation {
+        path: path.to_owned(),
+        message: e.to_string(),
+    })?;
+    let mut file = BufWriter::new(File::create(std::path::Path::new(path).join("POSCAR"))?);
+    writeln!(file, "Generate by Rustb\n1.0")?;
+    for i in 0..3 {
+        for j in 0..3 {
+            let pad = if i == j { 10.0 } else { 0.0 };
+            let x = lat.get([i, j]).copied().unwrap_or(pad);
+            write!(file, "    {x:>15.8}")?;
+        }
+        writeln!(file)?;
+    }
+    // Preserve first appearance of each species and atom order within species.
+    let mut groups: Vec<(AtomType, Vec<&Atom>)> = Vec::new();
+    for atom in atoms {
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(kind, _)| *kind == atom.atom_type())
+        {
+            group.push(atom);
+        } else {
+            groups.push((atom.atom_type(), vec![atom]));
         }
     }
-    let axes = fg.axes2d();
-    axes.set_title("Heatmap", &[]);
-    axes.set_cb_label("Values", &[]);
-    axes.set_palette(RAINBOW);
-    axes.image(heatmap_data.iter(), width, height, None, &[]);
-    let size = data.shape();
-    let axes = axes.set_x_range(Fix(0.0), Fix((size[0] - 1) as f64));
-    let axes = axes.set_y_range(Fix(0.0), Fix((size[1] - 1) as f64));
-    let _axes = axes.set_aspect_ratio(Fix(1.0));
-    fg.set_terminal("pdfcairo", name);
-    fg.show().expect("Unable to draw heatmap");
+    for (kind, _) in &groups {
+        write!(file, "   {kind}")?;
+    }
+    writeln!(file)?;
+    for (_, group) in &groups {
+        write!(file, "{:>4}", group.len())?;
+    }
+    writeln!(file, "\nDirect")?;
+    for (_, group) in groups {
+        for atom in group {
+            for i in 0..3 {
+                let x = atom.position_ref().get(i).copied().unwrap_or(0.0);
+                write!(file, "    {x:>15.8}")?;
+            }
+            writeln!(file)?;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// Render `data[(x, y)]` to a heatmap (PDF by default, or `.svg`/`.png`).
+/// Both axes need at least two samples, with `(0, 0)` at the lower left.
+/// NaNs mask individual cells; at least one value must be finite.
+pub fn draw_heatmap<A: Data<Elem = f64>>(data: &ArrayBase<A, Ix2>, name: &str) -> Result<()> {
+    use crate::plot::{Heatmap, heatmap, save_svg};
+    let (nx, ny) = data.dim();
+    if nx < 2
+        || ny < 2
+        || !data.iter().any(|x| x.is_finite())
+        || data.iter().any(|x| x.is_infinite())
+    {
+        return Err(TbError::Other(
+            "a heatmap needs a 2x2 or larger grid with finite values or masked cells".into(),
+        ));
+    }
+    if name.is_empty()
+        || name.starts_with('|')
+        || name.contains('`')
+        || name.chars().any(char::is_control)
+    {
+        return Err(TbError::Other("invalid heatmap output path".into()));
+    }
+    save_svg(&heatmap(data, Heatmap::Values)?, name.as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn heatmap_rejects_invalid_inputs() {
+        assert!(draw_heatmap(&Array2::zeros((0, 2)), "unused").is_err());
+        assert!(draw_heatmap(&Array2::zeros((2, 1)), "unused").is_err());
+        assert!(draw_heatmap(&Array2::from_elem((2, 2), f64::NAN), "unused").is_err());
+        assert!(draw_heatmap(&array![[0., 1.], [2., f64::INFINITY]], "unused").is_err());
+        for invalid in ["", "|pipe", "bad`name", "bad\nname"] {
+            assert!(draw_heatmap(&Array2::ones((2, 2)), invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn heatmap_writes_masked_cells_as_a_pdf_image() -> Result<()> {
+        let output = std::env::temp_dir().join(format!("rustb-heatmap-{}.pdf", std::process::id()));
+        draw_heatmap(
+            &array![[7., 7.], [7., f64::NAN]].t(),
+            output.to_str().unwrap(),
+        )?;
+        let bytes = std::fs::read(&output)?;
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.starts_with("%PDF-") && pdf.trim_end().ends_with("%%EOF"));
+        assert!(pdf.contains("/Subtype /Image") && pdf.contains("/SMask"));
+        std::fs::remove_file(output)?;
+        Ok(())
+    }
+
+    #[test]
+    fn output_poscar_groups_species_and_pads_missing_axes() -> Result<()> {
+        use crate::OrbitalId;
+        let dir = format!("target/test-output/poscar-{}", std::process::id());
+        let orb = array![[0.], [0.25], [0.5]];
+        let mut model = Model::<false, 1>::new(array![[2.]], orb, None)?;
+        assert!(matches!(
+            model.output_poscar(&dir),
+            Err(TbError::MissingAtomicStructure)
+        ));
+        model.atoms = [AtomType::O, AtomType::Fe, AtomType::O]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                Atom::with_orbitals(model.orb.row(i).to_owned(), kind, [OrbitalId::new(i)])
+            })
+            .collect();
+        model.output_poscar(&dir)?;
+        let text = std::fs::read_to_string(format!("{dir}/POSCAR"))?;
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[5].split_whitespace().collect::<Vec<_>>(), ["O", "Fe"]);
+        assert_eq!(lines[6].split_whitespace().collect::<Vec<_>>(), ["2", "1"]);
+        assert_eq!(lines[7], "Direct");
+        let numbers = |line: &str| {
+            line.split_whitespace()
+                .map(|s| s.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(lines[3]), [0., 10., 0.]);
+        assert_eq!(numbers(lines[4]), [0., 0., 10.]);
+        assert_eq!(numbers(lines[9]), [0.5, 0., 0.]);
+        assert_eq!(numbers(lines[10]), [0.25, 0., 0.]);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn utc_timestamp_has_iso_shape() {
@@ -710,7 +615,7 @@ mod tests {
 
         let dir = format!("target/test-output/output_xyz_{}/", std::process::id());
         std::fs::create_dir_all(&dir).unwrap();
-        let model = Model::<true, 2>::tb_model(
+        let model = Model::<true, 2>::new(
             array![[2.0, 0.5], [0.0, 1.0]],
             array![[0.0, 0.625], [-0.25, 0.375], [0.5, -1_000_000.25]],
             Some(vec![
@@ -752,7 +657,7 @@ mod tests {
 
         let dir = format!("target/test-output/output_win_{}/", std::process::id());
         std::fs::create_dir_all(&dir).unwrap();
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             Array2::eye(3),
             array![
                 [0.0, 0.0, 0.0],
@@ -803,7 +708,7 @@ mod tests {
         );
         std::fs::create_dir_all(&dir).unwrap();
         let orbitals = (0..4).map(OrbitalId::new).collect::<Vec<_>>();
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             Array2::eye(3),
             Array2::zeros((4, 3)),
             Some(vec![Atom::with_orbitals(
@@ -835,7 +740,7 @@ mod tests {
             std::process::id()
         );
         std::fs::create_dir_all(&dir).unwrap();
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
             Some(vec![
@@ -861,7 +766,7 @@ mod tests {
             std::process::id()
         );
         std::fs::create_dir_all(&dir).unwrap();
-        let mut model = Model::<true, 3>::tb_model(
+        let mut model = Model::<true, 3>::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -890,7 +795,7 @@ mod tests {
             std::process::id()
         );
         std::fs::create_dir_all(&dir).unwrap();
-        let mut two_d = Model::<false, 2>::tb_model(
+        let mut two_d = Model::<false, 2>::new(
             Array2::eye(2),
             array![[0.0, 0.0], [0.5, 0.0]],
             Some(vec![
@@ -902,7 +807,7 @@ mod tests {
         two_d.orb_projection = vec![OrbProj::s, OrbProj::px];
         two_d.output_win(&dir, "two_d").unwrap();
 
-        let mut one_d = Model::<false, 1>::tb_model(
+        let mut one_d = Model::<false, 1>::new(
             array![[1.0]],
             array![[0.0], [0.5]],
             Some(vec![
@@ -918,6 +823,13 @@ mod tests {
             let text = std::fs::read_to_string(format!("{dir}{seed}.win")).unwrap();
             assert!(text.contains("num_wann = 2"), "{text}");
             assert!(text.contains("f="), "{text}");
+            let (_, cell) = text.split_once("begin unit_cell_cart").unwrap();
+            let (cell, _) = cell.split_once("end unit_cell_cart").unwrap();
+            let entries: Vec<f64> = cell
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            assert_eq!(entries, [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -930,7 +842,7 @@ mod tests {
         );
         std::fs::create_dir_all(&dir).unwrap();
         let mut model =
-            Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None)
+            Model::<false, 3, HasRMatrix>::new(Array2::eye(3), Array2::zeros((2, 3)), None)
                 .unwrap();
         let translations = [
             [0, 0, 0],
@@ -1027,7 +939,7 @@ mod tests {
         );
         std::fs::create_dir_all(&dir).unwrap();
         let mut model =
-            Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.5]], None).unwrap();
+            Model::<false, 1, HasRMatrix>::new(array![[1.0]], array![[0.5]], None).unwrap();
         model.output_hr(&dir, "seed").unwrap();
         model.output_r(&dir, "seed").unwrap();
         let hr_path = format!("{dir}seed_hr.dat");

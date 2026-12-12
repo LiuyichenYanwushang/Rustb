@@ -79,12 +79,12 @@
 //!     Atom::with_orbitals(array![0.5], AtomType::Fe, [OrbitalId::new(1)]),
 //! ];
 //! let mut model =
-//!     Model::<true, 1>::tb_model(array![[1.0]], array![[0.0], [0.5]], Some(atoms))?;
+//!     Model::<true, 1>::new(array![[1.0]], array![[0.0], [0.5]], Some(atoms))?;
 //! model.atoms[0].set_magnetic_moment([0.0, 0.0, 3.0])?;
 //! model.atoms[1].set_magnetic_moment([0.0, 0.0, 3.0])?;
-//! model.set_hop(0.3, 0, 1, &array![0isize], None);
-//! model.set_onsite_one(0.5, 0, SpinDirection::Z);
-//! model.set_onsite_one(0.5, 1, SpinDirection::Z);
+//! model.set_hop(0.3, 0, 1, &array![0isize], None)?;
+//! model.set_onsite_one(0.5, 0, SpinDirection::Z)?;
+//! model.set_onsite_one(0.5, 1, SpinDirection::Z)?;
 //!
 //! let params = ExchangeParams::new(&array![3usize]).with_nz(33);
 //! let magnon = Magnon::from_model(&model, &params)?;
@@ -255,20 +255,36 @@ impl ExchangeParams {
 /// Electronic input accepted by [`Magnon::from_model`].
 ///
 /// Implemented for spinful `Model<true, DIM, R>` and `CollinearModel<DIM, R>`.
-/// Concrete models retain inherent `to_magnon` methods forwarding to this trait;
-/// [`Magnon::from_model`] uses the same implementation. Neither call style needs
-/// a trait import. Use this trait for generic bounds or an explicit UFCS call.
-/// All routes borrow the source without modifying it.
+/// Prefer [`Magnon::from_model`], which needs no trait import. To call
+/// `source.to_magnon(&params)` instead, bring `Rustb::ToMagnon` into scope
+/// directly or via `Rustb::prelude::*`. Both routes borrow the source.
 ///
 /// ```rust
 /// use ndarray::array;
 /// use Rustb::{ExchangeParams, Model, SpinDirection, ToMagnon};
-/// let mut model = Model::<true, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
-/// model.set_onsite_one(-1.0, 0, SpinDirection::Z);
+/// let mut model = Model::<true, 1>::new(array![[1.0]], array![[0.0]], None)?;
+/// model.set_onsite_one(-1.0, 0, SpinDirection::Z)?;
 /// let params = ExchangeParams::new(&array![3usize]).with_nz(17);
-/// let magnon = ToMagnon::to_magnon(&model, &params)?;
+/// let magnon = model.to_magnon(&params)?;
 /// assert_eq!(magnon.nspin(), 1);
+/// assert_eq!(magnon.ham, ToMagnon::to_magnon(&model, &params)?.ham);
 /// # Ok::<(), Rustb::TbError>(())
+/// ```
+///
+/// Neither source has an inherent `to_magnon` method:
+///
+/// ```compile_fail,E0599
+/// use Rustb::{ExchangeParams, Model};
+/// fn missing_trait(model: &Model<true, 1>, params: &ExchangeParams) {
+///     let _ = model.to_magnon(params);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use Rustb::{CollinearModel, ExchangeParams};
+/// fn missing_trait(pair: &CollinearModel<1>, params: &ExchangeParams) {
+///     let _ = pair.to_magnon(params);
+/// }
 /// ```
 pub trait ToMagnon<const DIM: usize> {
     /// Extract isotropic exchange using the common zero Fermi-energy reference.
@@ -276,26 +292,6 @@ pub trait ToMagnon<const DIM: usize> {
     /// Implementations must validate their source before indexing it and return
     /// a validated magnon model without modifying the input.
     fn to_magnon(&self, params: &ExchangeParams) -> Result<Magnon<DIM>>;
-}
-
-impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
-    /// Extract isotropic exchange without modifying this spinful collinear model.
-    ///
-    /// For the input requirements, see [`Magnon::from_model`]. This convenience
-    /// method forwards to the single [`ToMagnon`] implementation.
-    pub fn to_magnon(&self, params: &ExchangeParams) -> Result<Magnon<DIM>> {
-        <Self as ToMagnon<DIM>>::to_magnon(self, params)
-    }
-}
-
-impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
-    /// Extract isotropic exchange without modifying this collinear model.
-    ///
-    /// For the input requirements, see [`Magnon::from_model`]. This convenience
-    /// method forwards to the single [`ToMagnon`] implementation.
-    pub fn to_magnon(&self, params: &ExchangeParams) -> Result<Magnon<DIM>> {
-        <Self as ToMagnon<DIM>>::to_magnon(self, params)
-    }
 }
 
 impl<const DIM: usize, R: RMatrixData> ToMagnon<DIM> for Model<true, DIM, R> {
@@ -425,10 +421,10 @@ impl<const DIM: usize> Magnon<DIM> {
     /// use Rustb::{CollinearModel, Model};
     /// use Rustb::magnon::{ExchangeParams, Magnon};
     ///
-    /// let mut up = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
+    /// let mut up = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None)?;
     /// let mut down = up.clone();
-    /// up.set_onsite(&array![-1.0], None);
-    /// down.set_onsite(&array![1.0], None);
+    /// up.set_onsite(&array![-1.0], None)?;
+    /// down.set_onsite(&array![1.0], None)?;
     /// let pair = CollinearModel::new(up, down)?;
     /// let params = ExchangeParams::new(&array![3usize]).with_nz(17);
     /// let magnon = Magnon::from_model(&pair, &params)?;
@@ -441,7 +437,7 @@ impl<const DIM: usize> Magnon<DIM> {
     /// ```compile_fail
     /// use ndarray::array;
     /// use Rustb::{ExchangeParams, Magnon, Model};
-    /// let channel = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+    /// let channel = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
     /// let params = ExchangeParams::new(&array![3usize]);
     /// let magnon = Magnon::<1>::from_model(&channel, &params);
     /// ```
@@ -1343,11 +1339,13 @@ mod tests {
         atoms[0].set_magnetic_moment(moments[0]).unwrap();
         atoms[1].set_magnetic_moment(moments[1]).unwrap();
         let mut model =
-            Model::<true, 1>::tb_model(array![[1.0]], array![[0.0], [0.5]], Some(atoms)).unwrap();
-        model.set_hop(t, 0, 1, &array![0isize], None);
-        model.set_hop(t, 1, 0, &array![1isize], None);
+            Model::<true, 1>::new(array![[1.0]], array![[0.0], [0.5]], Some(atoms)).unwrap();
+        model.set_hop(t, 0, 1, &array![0isize], None).unwrap();
+        model.set_hop(t, 1, 0, &array![1isize], None).unwrap();
         for (site, splitting) in delta.iter().enumerate() {
-            model.set_onsite_one(splitting / 2.0, site, SpinDirection::Z);
+            model
+                .set_onsite_one(splitting / 2.0, site, SpinDirection::Z)
+                .unwrap();
         }
         model
     }
@@ -1363,14 +1361,15 @@ mod tests {
             atoms[0].set_magnetic_moment(moments[0]).unwrap();
             atoms[1].set_magnetic_moment(moments[1]).unwrap();
             let mut model =
-                Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.5]], Some(atoms))
-                    .unwrap();
-            model.set_hop(t, 0, 1, &array![0isize], None);
-            model.set_hop(t, 1, 0, &array![1isize], None);
-            model.set_onsite(
-                &array![shift * delta[0] / 2.0, shift * delta[1] / 2.0],
-                None,
-            );
+                Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.5]], Some(atoms)).unwrap();
+            model.set_hop(t, 0, 1, &array![0isize], None).unwrap();
+            model.set_hop(t, 1, 0, &array![1isize], None).unwrap();
+            model
+                .set_onsite(
+                    &array![shift * delta[0] / 2.0, shift * delta[1] / 2.0],
+                    None,
+                )
+                .unwrap();
             model
         };
         (build(1.0), build(-1.0))
@@ -1451,18 +1450,15 @@ mod tests {
 
     #[test]
     fn test_orbital_only_conversions_keep_up_centres() {
-        let mut up = Model::<false, 1>::tb_model(array![[1.0]], array![[0.1]], None).unwrap();
-        let mut down = Model::<false, 1>::tb_model(array![[1.0]], array![[0.2]], None).unwrap();
-        up.set_onsite(&array![-1.0], None);
-        down.set_onsite(&array![1.0], None);
+        let mut up = Model::<false, 1>::new(array![[1.0]], array![[0.1]], None).unwrap();
+        let mut down = Model::<false, 1>::new(array![[1.0]], array![[0.2]], None).unwrap();
+        up.set_onsite(&array![-1.0], None).unwrap();
+        down.set_onsite(&array![1.0], None).unwrap();
         let pair = CollinearModel::new(up, down).unwrap();
-        let mut spinful = Model::<true, 1>::tb_model_with_state_centres(
-            array![[1.0]],
-            array![[0.1], [0.2]],
-            None,
-        )
-        .unwrap();
-        spinful.set_onsite_one(-1.0, 0, SpinDirection::Z);
+        let mut spinful =
+            Model::<true, 1>::from_state_centres(array![[1.0]], array![[0.1], [0.2]], None)
+                .unwrap();
+        spinful.set_onsite_one(-1.0, 0, SpinDirection::Z).unwrap();
         let params = ExchangeParams::new(&array![3usize]).with_nz(17);
         for magnon in [
             Magnon::from_model(&pair, &params).unwrap(),
@@ -1483,13 +1479,13 @@ mod tests {
         let lat = array![[1.0, 0.0], [0.0, 1.0]];
         let centres = array![[0.1, 0.2]];
         let mut spinful =
-            Model::<true, 2, HasRMatrix>::tb_model(lat.clone(), centres.clone(), None).unwrap();
-        spinful.set_onsite_one(-1.0, 0, SpinDirection::Z);
+            Model::<true, 2, HasRMatrix>::new(lat.clone(), centres.clone(), None).unwrap();
+        spinful.set_onsite_one(-1.0, 0, SpinDirection::Z).unwrap();
         let mut up =
-            Model::<false, 2, HasRMatrix>::tb_model(lat.clone(), centres.clone(), None).unwrap();
+            Model::<false, 2, HasRMatrix>::new(lat.clone(), centres.clone(), None).unwrap();
         let mut down = up.clone();
-        up.set_onsite(&array![-1.0], None);
-        down.set_onsite(&array![1.0], None);
+        up.set_onsite(&array![-1.0], None).unwrap();
+        down.set_onsite(&array![1.0], None).unwrap();
         let pair = CollinearModel::new(up, down).unwrap();
         let params = ExchangeParams::new(&array![3usize, 3]).with_nz(17);
         for magnon in [
@@ -1512,7 +1508,7 @@ mod tests {
         reordered.hamR = down.hamR.select(Axis(0), &[0, 2, 1]);
         reordered.ham = down.ham.select(Axis(0), &[0, 2, 1]);
         let mut extended = down;
-        extended.set_hop(0.1, 0, 0, &array![2isize], None);
+        extended.set_hop(0.1, 0, 0, &array![2isize], None).unwrap();
         let params = ExchangeParams::new(&array![3usize]).with_nz(17);
         for down in [reordered, extended] {
             // Both pairs are valid CollinearModels: only extraction requires
@@ -1530,7 +1526,7 @@ mod tests {
 
     #[test]
     fn test_extracted_magnon_has_a_gapped_spectrum() {
-        use crate::Solve;
+        use crate::{Solve, at};
         // Two-sublattice antiferromagnet; the contour choice only shifts the
         // couplings, and the semicircle keeps this reference a minimum.
         let model = spinful_model(0.3, [1.0, -1.0], [[0.0, 0.0, 3.0], [0.0, 0.0, -3.0]]);
@@ -1539,7 +1535,7 @@ mod tests {
             .with_semicircle_contour();
         let magnon = Magnon::from_model(&model, &params).unwrap();
         // The ferromagnetic Goldstone mode is zero at the Gamma point.
-        let omega = magnon.solve_band_onek(&array![0.0]).unwrap();
+        let omega = magnon.energies(at(&array![0.0])).unwrap();
         for value in omega.iter() {
             assert!(
                 value.abs() < 1e-8,
@@ -1547,7 +1543,7 @@ mod tests {
             );
         }
         // Away from Gamma the modes are real and positive.
-        let gapped = magnon.solve_band_onek(&array![0.5]).unwrap();
+        let gapped = magnon.energies(at(&array![0.5])).unwrap();
         assert!(gapped.iter().all(|value| value.is_finite() && *value > 0.0));
     }
 
@@ -1581,16 +1577,16 @@ mod tests {
             Atom::with_orbitals(array![0.5], AtomType::Fe, [OrbitalId::new(2)]),
         ];
         let mut model =
-            Model::<true, 1>::tb_model(array![[1.0]], array![[0.0], [0.25], [0.5]], Some(atoms))
+            Model::<true, 1>::new(array![[1.0]], array![[0.0], [0.25], [0.5]], Some(atoms))
                 .unwrap();
         model.atoms[0].set_magnetic_moment([0.0, 0.0, 2.0]).unwrap();
         model.atoms[2]
             .set_magnetic_moment([0.0, 0.0, -2.0])
             .unwrap();
-        model.set_hop(0.2, 0, 1, &array![0isize], None);
-        model.set_hop(0.2, 1, 2, &array![0isize], None);
-        model.set_onsite_one(1.0, 0, SpinDirection::Z);
-        model.set_onsite_one(-1.0, 2, SpinDirection::Z);
+        model.set_hop(0.2, 0, 1, &array![0isize], None).unwrap();
+        model.set_hop(0.2, 1, 2, &array![0isize], None).unwrap();
+        model.set_onsite_one(1.0, 0, SpinDirection::Z).unwrap();
+        model.set_onsite_one(-1.0, 2, SpinDirection::Z).unwrap();
         let params = ExchangeParams::new(&array![3usize]);
         let magnon = Magnon::from_model(&model, &params).unwrap();
         assert_eq!(magnon.nspin(), 2);
@@ -1620,7 +1616,7 @@ mod tests {
                 [OrbitalId::new(2), OrbitalId::new(3)],
             ),
         ];
-        let mut model = Model::<true, 1>::tb_model(
+        let mut model = Model::<true, 1>::new(
             array![[1.0]],
             array![[0.0], [0.0], [0.5], [0.5]],
             Some(atoms),
@@ -1638,10 +1634,12 @@ mod tests {
             (1, 3),
             (3, 1),
         ] {
-            model.set_hop(0.2, i, j, &array![0isize], None);
+            model.set_hop(0.2, i, j, &array![0isize], None).unwrap();
         }
         for orbital in 0..4 {
-            model.set_onsite_one(1.0, orbital, SpinDirection::Z);
+            model
+                .set_onsite_one(1.0, orbital, SpinDirection::Z)
+                .unwrap();
         }
         let params = ExchangeParams::new(&array![3usize]);
         let magnon = Magnon::from_model(&model, &params).unwrap();
@@ -1662,14 +1660,14 @@ mod tests {
             Atom::with_orbitals(array![0.5], AtomType::Fe, [OrbitalId::new(1)]),
         ];
         let mut model =
-            Model::<true, 1>::tb_model(array![[1.0]], array![[0.0], [0.5]], Some(atoms)).unwrap();
+            Model::<true, 1>::new(array![[1.0]], array![[0.0], [0.5]], Some(atoms)).unwrap();
         model.atoms[0].set_magnetic_moment([0.0, 0.0, 2.0]).unwrap();
         model.atoms[1]
             .set_magnetic_moment([0.0, 0.0, -2.0])
             .unwrap();
-        model.set_hop(0.2, 0, 1, &array![0isize], None);
-        model.set_onsite_one(1.0, 0, SpinDirection::Z);
-        model.set_onsite_one(-1.0, 1, SpinDirection::Z);
+        model.set_hop(0.2, 0, 1, &array![0isize], None).unwrap();
+        model.set_onsite_one(1.0, 0, SpinDirection::Z).unwrap();
+        model.set_onsite_one(-1.0, 1, SpinDirection::Z).unwrap();
 
         let params = ExchangeParams::new(&array![3usize]).with_magnetic_atoms(vec![1]);
         let magnon = Magnon::from_model(&model, &params).unwrap();
@@ -1744,7 +1742,7 @@ mod tests {
 
         // A common onsite shift leaves the spin splitting unchanged, but
         // now both channels lie above zero and neither site has a moment.
-        model.add_onsite(&array![4.0, 4.0], None);
+        model.add_onsite(&array![4.0, 4.0], None).unwrap();
         assert!(matches!(
             Magnon::from_model(&model, &params),
             Err(TbError::InvalidMagnonInvariant {
@@ -1804,7 +1802,9 @@ mod tests {
         assert!(matches!(error, TbError::DimensionMismatch { .. }));
         // A non-collinear model is rejected.
         let mut spinor = spinful_model(0.3, [1.0, -1.0], [[0.0, 0.0, 3.0], [0.0, 0.0, -3.0]]);
-        spinor.set_hop(0.05, 0, 0, &array![0isize], SpinDirection::X);
+        spinor
+            .set_hop(0.05, 0, 0, &array![0isize], SpinDirection::X)
+            .unwrap();
         let params = ExchangeParams::new(&array![3usize]).with_nz(65);
         let error = Magnon::from_model(&spinor, &params).unwrap_err();
         match error {

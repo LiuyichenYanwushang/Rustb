@@ -5,10 +5,10 @@
 //! [`OrbitalId`] handles of the model orbitals it owns, and an optional
 //! Cartesian magnetic moment. [`OrbProj`] labels the angular character of each orbital. The model
 //! owns the dense orbital arrays; atoms only reference them, so an orbital-only
-//! model created by `tb_model(..., None)` remains valid.
+//! model created by `Model::new(..., None)` remains valid.
 //!
 //! Atom metadata is required by crystal-symmetry analysis, atom-based
-//! Hamiltonian symmetrization and [`crate::Model::orb_angular`] (the atomic
+//! Hamiltonian symmetrization and [`crate::Model::orbital_angular`] (the atomic
 //! angular-momentum matrices).
 //!
 //! # Examples
@@ -22,7 +22,7 @@
 //!     Atom::with_orbitals(array![0.0, 0.0, 0.0], AtomType::Si, [OrbitalId::new(0)]),
 //!     Atom::with_orbitals(array![0.5, 0.5, 0.5], AtomType::O, [OrbitalId::new(1)]),
 //! ];
-//! let mut model = Model::<false, 3>::tb_model(
+//! let mut model = Model::<false, 3>::new(
 //!     Array2::eye(3),
 //!     array![[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]],
 //!     Some(atoms),
@@ -36,7 +36,7 @@
 //! assert_eq!(orbital.position().len(), 3);
 //!
 //! // Projections drive orbital-aware analysis and Wannier90 orbital matching.
-//! model.set_projection(&vec![OrbProj::s, OrbProj::pz]);
+//! model.set_projection(&[OrbProj::s, OrbProj::pz])?;
 //! assert_eq!(model.orbital(OrbitalId::new(1))?.projection(), &OrbProj::pz);
 //!
 //! // Optional magnetic moments feed magnetic-space-group detection.

@@ -359,3 +359,16 @@ pub enum TbError {
 
 /// A specialized `Result` type for this library's operations.
 pub type Result<T> = std::result::Result<T, TbError>;
+
+/// Reject output shapes that overflow before allocating or traversing a
+/// broadcast input. ndarray also requires the product of nonzero axes to fit.
+pub(crate) fn check_array_size<T>(shape: &[usize]) -> Result<()> {
+    shape
+        .iter()
+        .try_fold(size_of::<T>(), |bytes, &n| bytes.checked_mul(n.max(1)))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(|| {
+            TbError::Other(format!("array shape {shape:?} exceeds addressable memory"))
+        })?;
+    Ok(())
+}

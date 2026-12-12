@@ -43,17 +43,14 @@ fn triangle_area_fixed(coords: &[[f64; 3]; 3]) -> f64 {
 }
 
 /// Clip the original triangle by $E_n(k)\le\mu$ for a partially occupied
-/// triangle, returning 1–2 sub-triangles as barycentrics.
+/// triangle. Return one triangle, a pair covering a quadrilateral, or two
+/// alternative pairs to average when neither diagonal is preferred.
 ///
 /// The caller guarantees `min(E) + eps < mu < max(E) - eps`, so the empty and
 /// fully occupied cases are handled before this function is called.
-///
-/// The fixed buffer avoids one heap allocation per partial triangle, band and
-/// chemical potential. The returned count is in `1..=2`; only the first
-/// `count` entries of the buffer are initialized and may be read.
-fn clip_triangle_partial(energy_v: [f64; 3], mu: f64) -> ([[[f64; 3]; 3]; 2], usize) {
+fn clip_triangle_partial(energy_v: [f64; 3], mu: f64) -> ([[[f64; 3]; 3]; 4], usize) {
     let eps = ENERGY_CUT_EPS;
-    let mut out = [[[0.0; 3]; 3]; 2];
+    let mut out = [[[0.0; 3]; 3]; 4];
 
     let mut idx: [usize; 3] = [0, 1, 2];
     idx.sort_by(|&i, &j| energy_v[i].partial_cmp(&energy_v[j]).unwrap());
@@ -85,10 +82,20 @@ fn clip_triangle_partial(energy_v: [f64; 3], mu: f64) -> ([[[f64; 3]; 3]; 2], us
         out[0] = [unit(a), cut(a, b), cut(a, c)];
         (out, 1)
     } else {
-        // 2 vertices below (a,b) → quadrilateral → two sub‑triangles
-        out[0] = [unit(a), unit(b), cut(a, c)];
-        out[1] = [unit(b), cut(a, c), cut(b, c)];
-        (out, 2)
+        let ac = cut(a, c);
+        let bc = cut(b, c);
+        out[0] = [unit(a), unit(b), ac];
+        out[1] = [unit(b), ac, bc];
+        // Swapping the low vertices flips the quadrilateral's diagonal.
+        // For a tie, average both splits so eigensolver roundoff cannot
+        // change the quadrature of a nonconstant Berry kernel.
+        if energy_v[b] - energy_v[a] <= eps {
+            out[2] = [unit(b), unit(a), bc];
+            out[3] = [unit(a), bc, ac];
+            (out, 4)
+        } else {
+            (out, 2)
+        }
     }
 }
 
@@ -121,6 +128,7 @@ fn triangle_partial_hybrid(
     k_buf: &mut [Complex<f64>],
 ) -> f64 {
     let (sub_tris, n_sub_tris) = clip_triangle_partial(e_v, mu);
+    let split_weight = if n_sub_tris == 4 { 0.5 } else { 1.0 };
     let mut total = 0.0;
     for sub_tri in &sub_tris[..n_sub_tris] {
         let sub_area = sub_tri_area_2d(coords, sub_tri);
@@ -129,12 +137,45 @@ fn triangle_partial_hybrid(
         }
         for (alpha, &weight) in TRI_QUAD_PTS_3.iter().zip(&TRI_QUAD_WTS_3) {
             let lam = combine_bary(alpha, &sub_tri[0], &sub_tri[1], &sub_tri[2]);
-            total += sub_area
+            total += split_weight
+                * sub_area
                 * weight
                 * eval_berry_band_at_lam_buf(n, bands, kmats, &lam, eta, nsta, e_buf, k_buf);
         }
     }
     total
+}
+
+#[test]
+fn nearly_tied_low_vertices_average_the_two_quadrilateral_splits() {
+    let coords = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    let mut k = Array2::zeros((2, 2));
+    k[[0, 1]] = Complex::new(0., -0.5);
+    let integral = |shift: f64| {
+        // Unequal gaps make the two quadratures distinguishable even
+        // when the two occupied energies coincide.
+        let a = [-1. + shift, 0.];
+        let b = [-1., 2.];
+        let c = [1., 3.];
+        triangle_partial_hybrid(
+            &coords,
+            [a[0], b[0], c[0]],
+            &[&a, &b, &c],
+            &[&k; 3],
+            0.,
+            0.1,
+            0,
+            2,
+            &mut [0.; 2],
+            &mut [Complex::default(); 2],
+        )
+    };
+    let left = integral(-2. * ENERGY_CUT_EPS);
+    let right = integral(2. * ENERGY_CUT_EPS);
+    assert!((left - right).abs() > 1e-6);
+    for shift in [-f64::EPSILON, 0., f64::EPSILON] {
+        assert!((integral(shift) - 0.5 * (left + right)).abs() < 1e-11);
+    }
 }
 
 /// T=0 occupancy‑cut with hybrid vertex‑Ω / K‑quadrature.

@@ -24,7 +24,7 @@ fn adjoint_mismatch(z: Complex<f64>, y: Complex<f64>) -> bool {
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// After Model::validate, distinguish exact bare adjoints from admissible
     /// roundoff. A material discrepancy is an invalid physical Hamiltonian.
-    pub(super) fn floquet_hopping_pair_exact(
+    pub(crate) fn floquet_hopping_pair_exact(
         &self,
         ir: usize,
         partner: Option<usize>,

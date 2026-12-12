@@ -122,19 +122,19 @@ fn build_medium() -> Model<false, 2> {
     let delta = 0.7;
     let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
     let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_onsite(&arr1(&[-delta, delta]), None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
     let r0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        model.add_hop(t, 0, 1, &r.to_owned(), None);
+        model.add_hop(t, 0, 1, &r.to_owned(), None).unwrap();
     }
     let r0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        model.add_hop(t2 * li, 0, 0, &r.to_owned(), None);
+        model.add_hop(t2 * li, 0, 0, &r.to_owned(), None).unwrap();
     }
     let r0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
     for r in r0.axis_iter(Axis(0)) {
-        model.add_hop(t2 * li, 1, 1, &r.to_owned(), None);
+        model.add_hop(t2 * li, 1, 1, &r.to_owned(), None).unwrap();
     }
     model
         .make_supercell(&array![[3.0, 0.0], [0.0, 3.0]])
@@ -166,7 +166,8 @@ fn run_floquet(case: floquet_fixture::Case, rss: bool) {
         // One public construction only: no warmup or fixture validation here.
         let output = black_box(
             black_box(&model)
-                .floquet_effective_model(black_box(&light), Some(black_box(&options)))
+                .driven(black_box(&light))
+                .effective(black_box(&options))
                 .unwrap(),
         );
         println!(
@@ -177,14 +178,11 @@ fn run_floquet(case: floquet_fixture::Case, rss: bool) {
         return;
     }
 
-    drop(black_box(
-        model
-            .floquet_effective_model(&light, Some(&options))
-            .unwrap(),
-    ));
+    drop(black_box(model.driven(&light).effective(&options).unwrap()));
     let m = measure(|| {
         black_box(&model)
-            .floquet_effective_model(black_box(&light), Some(black_box(&options)))
+            .driven(black_box(&light))
+            .effective(black_box(&options))
             .unwrap()
     });
     black_box(&m.value);
@@ -302,11 +300,23 @@ fn main() {
         integration: Integration::EnergyCut,
     };
 
-    let _ = model.hall_conductivity(&hall_direct, directions, eta, None);
-    let _ = model.hall_conductivity(&hall_cut, directions, eta, None);
-    let _ = model.optical_conductivity_tensor(&optical, eta);
-    let _ = model.quantum_geometry(&geometry, directions, eta);
-    let _ = model.intrinsic_nonlinear_hall(&intrinsic, directions3);
+    model
+        .response(&hall_direct)
+        .hall(directions, eta, None)
+        .unwrap();
+    model
+        .response(&hall_cut)
+        .hall(directions, eta, None)
+        .unwrap();
+    model.response(&optical).optical_tensor(eta).unwrap();
+    model
+        .response(&geometry)
+        .quantum_geometry(directions, eta)
+        .unwrap();
+    model
+        .response(&intrinsic)
+        .intrinsic_hall(directions3)
+        .unwrap();
 
     if !ALLOCATION_COUNTING {
         println!("# allocator counting disabled under mimalloc/jemalloc features");
@@ -338,22 +348,22 @@ fn main() {
 
     report!(
         "hall_direct_fixed_mu",
-        model.hall_conductivity(&hall_direct, directions, eta, None)
+        model.response(&hall_direct).hall(directions, eta, None)
     );
     report!(
         "hall_energy_cut_mu16",
-        model.hall_conductivity(&hall_cut, directions, eta, None)
+        model.response(&hall_cut).hall(directions, eta, None)
     );
     report!(
         "optical_tensor_simplex_omega16",
-        model.optical_conductivity_tensor(&optical, eta)
+        model.response(&optical).optical_tensor(eta)
     );
     report!(
         "qgt_simplex_temperature3",
-        model.quantum_geometry(&geometry, directions, eta)
+        model.response(&geometry).quantum_geometry(directions, eta)
     );
     report!(
         "intrinsic_energy_cut_2d_mu16",
-        model.intrinsic_nonlinear_hall(&intrinsic, directions3)
+        model.response(&intrinsic).intrinsic_hall(directions3)
     );
 }

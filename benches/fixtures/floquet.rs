@@ -4,7 +4,7 @@
 //! count does not pad independent copies of a smaller model. These are not a
 //! substitute for the user's as-yet unspecified slow model.
 
-use Rustb::{FloquetDrive, FloquetEffectiveOptions, LightMode, Model};
+use Rustb::{Floquet, FloquetDrive, FloquetEffectiveOptions, LightMode, Model, on};
 use ndarray::{Array1, Array2, array};
 use num_complex::Complex;
 use std::collections::BTreeSet;
@@ -131,20 +131,22 @@ impl Case {
             };
             numerator as f64 / (nsta + 1) as f64
         });
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
         let onsite = Array1::from_shape_fn(nsta, |i| 0.12 * (i as f64 - 0.5 * (nsta - 1) as f64));
-        model.set_onsite(&onsite, None);
+        model.set_onsite(&onsite, None).unwrap();
         let normalization = (nsta as f64).sqrt();
         for i in 0..nsta {
             for j in (i + 1)..nsta {
                 let phase = 0.37 * (i + 1) as f64 + 0.19 * (j + 1) as f64;
-                model.set_hop(
-                    Complex::new(phase.sin(), 0.7 * phase.cos()) * (0.2 / normalization),
-                    i,
-                    j,
-                    &array![0, 0],
-                    None,
-                );
+                model
+                    .set_hop(
+                        Complex::new(phase.sin(), 0.7 * phase.cos()) * (0.2 / normalization),
+                        i,
+                        j,
+                        &array![0, 0],
+                        None,
+                    )
+                    .unwrap();
             }
         }
         for x in -self.radius..=self.radius {
@@ -162,13 +164,15 @@ impl Case {
                                 - 0.31 * y as f64;
                         let im_phase =
                             0.29 * ((i + 1) * (j + 1)) as f64 - 0.17 * x as f64 + 0.13 * y as f64;
-                        model.set_hop(
-                            Complex::new(re_phase.sin(), 0.7 * im_phase.cos()) * scale,
-                            i,
-                            j,
-                            &array![x, y],
-                            None,
-                        );
+                        model
+                            .set_hop(
+                                Complex::new(re_phase.sin(), 0.7 * im_phase.cos()) * scale,
+                                i,
+                                j,
+                                &array![x, y],
+                                None,
+                            )
+                            .unwrap();
                     }
                 }
             }
@@ -251,7 +255,8 @@ pub fn validate_case(case: Case) -> f64 {
     let drive = case.light();
     let options = case.options();
     let effective = model
-        .floquet_effective_model(&drive, Some(&options))
+        .driven(&drive)
+        .effective(&options)
         .expect("Floquet benchmark construction failed");
     effective
         .validate()
@@ -328,8 +333,8 @@ pub fn validate_case(case: Case) -> f64 {
     let max_bloch_difference = |left: &Model<false, 2>, right: &Model<false, 2>| {
         left.validate().expect("invalid Floquet comparison model");
         right.validate().expect("invalid Floquet comparison model");
-        let lhs = left.gen_ham_batch(&points, Gauge::Lattice);
-        let rhs = right.gen_ham_batch(&points, Gauge::Lattice);
+        let lhs = left.hamiltonian(on(&points), Gauge::Lattice).unwrap();
+        let rhs = right.hamiltonian(on(&points), Gauge::Lattice).unwrap();
         assert_eq!(lhs.dim(), rhs.dim(), "{}: Bloch shape mismatch", case.name);
         lhs.iter()
             .zip(rhs.iter())
@@ -373,7 +378,8 @@ pub fn validate_case(case: Case) -> f64 {
     let e2_max_entry = if case.order == 2 {
         let first_options = case.options().with_order(1);
         let first = model
-            .floquet_effective_model(&drive, Some(&first_options))
+            .driven(&drive)
+            .effective(&first_options)
             .expect("Floquet order-1 comparison failed");
         let correction = max_bloch_difference(&effective, &first);
         assert!(
@@ -392,10 +398,12 @@ pub fn validate_case(case: Case) -> f64 {
         let odd_options = case.options().with_order(2).with_harmonic_max(1);
         let average_options = case.options().with_order(0);
         let odd = model
-            .floquet_effective_model(&drive, Some(&odd_options))
+            .driven(&drive)
+            .effective(&odd_options)
             .expect("Floquet odd-harmonic control failed");
         let average = model
-            .floquet_effective_model(&drive, Some(&average_options))
+            .driven(&drive)
+            .effective(&average_options)
             .expect("Floquet time-average control failed");
         let correction = max_bloch_difference(&odd, &average);
         assert!(

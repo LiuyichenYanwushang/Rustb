@@ -3,7 +3,7 @@
 //! This is the band-space operator of Eq. (3) in
 //! [Busch, Mertig and Göbel (2023)](https://doi.org/10.1103/PhysRevResearch.5.043052),
 //! including complex off-diagonal matrix elements. It is distinct from the
-//! local atomic-orbital approximation [`Model::orb_angular`] and is not the
+//! local atomic-orbital approximation [`Model::orbital_angular`] and is not the
 //! Brillouin-zone integral for bulk orbital magnetization.
 //!
 //! # Examples
@@ -11,17 +11,16 @@
 //! ```rust
 //! use ndarray::{arr1, arr2, array, Axis};
 //! use Rustb::*;
-//! use Rustb::orbital_angular::OrbitalAngular;
 //!
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
-//! model.set_onsite(&arr1(&[0.3, -0.3]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+//! model.set_onsite(&arr1(&[0.3, -0.3]), None)?;
 //! let k = arr1(&[0.2, 0.1]);
 //!
-//! let angular = model.orbital_angular_momentum_onek(&k)?;
+//! let angular = model.orbital_angular_momentum(at(&k))?;
 //! assert_eq!(angular.dim(), (3, model.nsta(), model.nsta()));
 //!
 //! // The operator is already expressed in the ascending-energy band basis:
@@ -37,23 +36,24 @@ use crate::error::{Result, TbError};
 
 use crate::ndarray_lapack::eigh_full;
 use crate::phy_const::{Element_charge, hbar, mass_charge};
-use crate::velocity::Velocity;
-use crate::{Gauge, Model, RMatrixData};
+use crate::{Gauge, Model, Point, RMatrixData};
 use ndarray::prelude::*;
 use ndarray_linalg::UPLO;
 use num_complex::Complex;
 
-/// Band-space Bloch-electron orbital angular momentum.
-pub trait OrbitalAngular: Velocity {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Compute the band-space Bloch-electron orbital angular momentum.
+    ///
     /// Return `L / hbar` with shape `(3, nsta, nsta)` in ascending-energy band order.
     /// The first axis is always `(Lx, Ly, Lz)`; a two-dimensional model lies in
     /// the xy plane and only `Lz` can be nonzero. A one-dimensional model returns zero.
     ///
-    /// `kvec` is fractional reciprocal momentum. Hamiltonian energies are eV;
-    /// lattice vectors and stored position matrices use angstroms, following
-    /// the velocity convention. The orbital g-factor is the electron value 1.
+    /// Use [`at(&k)`](crate::at) with a fractional reciprocal coordinate.
+    /// Hamiltonian energies are eV; lattice vectors and stored position matrices
+    /// use angstroms, following the velocity convention. The orbital g-factor
+    /// is the electron value 1.
     ///
-    /// With `D^a` the Cartesian derivatives returned by [`Velocity::gen_v`],
+    /// With `D^a` the Cartesian derivatives returned by [`Model::velocity`],
     /// transformed to the band basis, the convention is
     /// ```math
     /// (L_a/\hbar)_{mn} = -\frac{i m_e e u^2}{2\hbar^2}
@@ -69,11 +69,8 @@ pub trait OrbitalAngular: Velocity {
     /// and band gaps at or below `1e-10` eV. The quoted single-band formula does
     /// not define a prescription inside degenerate subspaces; no gap is silently
     /// replaced by a cutoff or discarded.
-    fn orbital_angular_momentum_onek(&self, kvec: &Array1<f64>) -> Result<Array3<Complex<f64>>>;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> OrbitalAngular for Model<SPIN, DIM, R> {
-    fn orbital_angular_momentum_onek(&self, kvec: &Array1<f64>) -> Result<Array3<Complex<f64>>> {
+    pub fn orbital_angular_momentum(&self, point: Point<'_>) -> Result<Array3<Complex<f64>>> {
+        let kvec = &point.k;
         if !(1..=3).contains(&DIM) {
             return Err(TbError::InvalidDimension {
                 dim: DIM,
@@ -173,16 +170,21 @@ fn orbital_from_band(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::at;
     use std::f64::consts::TAU;
 
     // H = sin(qx) sigma_x + sin(qy) sigma_y + mass sigma_z, q=2pi*k.
     fn dirac_model(mass: f64) -> Model<false, 2> {
-        let mut model = Model::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![mass, -mass], None);
-        model.add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None);
-        model.add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None);
-        model.add_hop(-0.5, 0, 1, &array![0, 1], None);
-        model.add_hop(0.5, 0, 1, &array![0, -1], None);
+        let mut model = Model::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![mass, -mass], None).unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None)
+            .unwrap();
+        model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
+        model.add_hop(0.5, 0, 1, &array![0, -1], None).unwrap();
         model
     }
 
@@ -192,7 +194,7 @@ mod tests {
         let model = dirac_model(mass);
         let unit = 1e-10;
         for k in [array![0.0, 0.0], array![0.13, 0.07], array![0.31, 0.1]] {
-            let angular = model.orbital_angular_momentum_onek(&k).unwrap();
+            let angular = model.orbital_angular_momentum(at(&k)).unwrap();
             let (x, y) = (TAU * k[0], TAU * k[1]);
             let expected = -mass_charge * Element_charge * unit * unit / (hbar * hbar)
                 * mass
@@ -218,11 +220,21 @@ mod tests {
     fn bloch_angular_scales_with_lattice_and_preserves_energy_origin() {
         let mut model = dirac_model(0.7);
         let k = array![0.13, 0.07];
-        let reference = model.orbital_angular_momentum_onek(&k).unwrap();
+        let reference = model.orbital_angular_momentum(at(&k)).unwrap();
+        let padded = array![k[0], f64::NAN, k[1]];
+        let strided = model
+            .orbital_angular_momentum(at(&padded.slice(s![..;2])))
+            .unwrap();
+        assert!(
+            reference
+                .iter()
+                .zip(&strided)
+                .all(|(a, b)| (a - b).norm() < 1e-12)
+        );
         for n in 0..2 {
             model.ham[[0, n, n]] += 17.0;
         }
-        let shifted = model.orbital_angular_momentum_onek(&k).unwrap();
+        let shifted = model.orbital_angular_momentum(at(&k)).unwrap();
         assert!(
             reference
                 .iter()
@@ -232,7 +244,7 @@ mod tests {
         // Lengths stay in angstroms: shrinking the physical lattice by ten
         // scales the two velocity factors, and hence L/hbar, by 1/100.
         model.lat *= 0.1;
-        let scaled = model.orbital_angular_momentum_onek(&k).unwrap();
+        let scaled = model.orbital_angular_momentum(at(&k)).unwrap();
         assert!(
             reference
                 .iter()
@@ -270,38 +282,35 @@ mod tests {
     #[test]
     fn bloch_angular_rejects_undefined_inputs() {
         let model = dirac_model(0.7);
-        assert!(model.orbital_angular_momentum_onek(&array![0.0]).is_err());
+        assert!(model.orbital_angular_momentum(at(&array![0.0])).is_err());
         assert!(
             model
-                .orbital_angular_momentum_onek(&array![f64::NAN, 0.0])
+                .orbital_angular_momentum(at(&array![f64::NAN, 0.0]))
                 .is_err()
         );
         assert!(
             dirac_model(0.0)
-                .orbital_angular_momentum_onek(&array![0.0, 0.0])
+                .orbital_angular_momentum(at(&array![0.0, 0.0]))
                 .is_err()
         );
-        let chain = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+        let chain = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
         assert_eq!(
-            chain.orbital_angular_momentum_onek(&array![0.2]).unwrap(),
+            chain.orbital_angular_momentum(at(&array![0.2])).unwrap(),
             Array3::zeros((3, 1, 1))
         );
 
         // A non-Hermitian position operator produces non-Hermitian velocities,
         // even when the Hamiltonian and all array shapes are valid.
-        let mut invalid = Model::<false, 2, crate::HasRMatrix>::tb_model(
-            Array2::eye(2),
-            Array2::zeros((2, 2)),
-            None,
-        )
-        .unwrap();
-        invalid.set_onsite(&array![-1.0, 1.0], None);
+        let mut invalid =
+            Model::<false, 2, crate::HasRMatrix>::new(Array2::eye(2), Array2::zeros((2, 2)), None)
+                .unwrap();
+        invalid.set_onsite(&array![-1.0, 1.0], None).unwrap();
         invalid.rmatrix[[0, 0, 0, 1]] = Complex::new(1.0, 0.0);
         invalid.rmatrix[[0, 1, 0, 1]] = Complex::new(1.0, 0.0);
         invalid.rmatrix[[0, 1, 1, 0]] = Complex::new(1.0, 0.0);
         assert!(
             invalid
-                .orbital_angular_momentum_onek(&array![0.0, 0.0])
+                .orbital_angular_momentum(at(&array![0.0, 0.0]))
                 .is_err()
         );
     }

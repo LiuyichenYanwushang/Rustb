@@ -5,7 +5,7 @@
 //! eigenstates; band-basis representations are obtained by the caller.
 
 use super::{Model, RMatrixData, SpinDirection};
-use crate::error::{Result, TbError};
+use crate::error::{Result, TbError, check_array_size};
 use ndarray::*;
 use num_complex::Complex;
 
@@ -26,8 +26,8 @@ impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
     /// use ndarray::{array, Array2};
     /// use num_complex::Complex;
     /// use Rustb::{Model, SpinDirection};
-    /// let model = Model::<true, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
-    /// let sz: Array2<Complex<f64>> = model.build_spin_matrix(SpinDirection::Z);
+    /// let model = Model::<true, 1>::new(array![[1.0]], array![[0.0]], None)?;
+    /// let sz: Array2<Complex<f64>> = model.spin(SpinDirection::Z)?;
     /// assert_eq!(sz.diag(), array![Complex::new(0.5, 0.0), Complex::new(-0.5, 0.0)]);
     /// # Ok::<(), Rustb::TbError>(())
     /// ```
@@ -37,10 +37,20 @@ impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
     /// ```compile_fail,E0599
     /// use Rustb::{Model, SpinDirection};
     /// fn spinless(model: &Model<false, 2>) {
-    ///     model.build_spin_matrix(SpinDirection::Z);
+    ///     let _ = model.spin(SpinDirection::Z);
     /// }
     /// ```
-    pub fn build_spin_matrix(&self, spin: SpinDirection) -> Array2<Complex<f64>> {
+    pub fn spin(&self, spin: SpinDirection) -> Result<Array2<Complex<f64>>> {
+        self.validate()?;
+        check_array_size::<Complex<f64>>(&[self.nsta(), self.nsta()])?;
+        Ok(self.build_spin_matrix(spin))
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    // Generic response kernels check SPIN and validate the model once per request.
+    pub(crate) fn build_spin_matrix(&self, spin: SpinDirection) -> Array2<Complex<f64>> {
+        debug_assert!(SPIN);
         let norb = self.norb();
         let mut matrix = Array2::<Complex<f64>>::zeros((self.nsta(), self.nsta()));
         let half = Complex::new(0.5, 0.0);
@@ -63,9 +73,7 @@ impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
         }
         matrix
     }
-}
 
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// 构造局域原子轨道角动量矩阵，数值以 ℏ 为单位，即返回 `L / ℏ`。
     ///
     /// 返回形状始终为 `(3, nsta, nsta)`，第一轴依次是 `Lx, Ly, Lz`，
@@ -76,7 +84,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// 无自旋时基底按全局轨道编号排列；有自旋时依次为
     /// `(全部轨道 ↑, 全部轨道 ↓)`，每个分量返回 `diag(L_a, L_a)`，
     /// 两个交叉自旋块均为零。这是轨道角动量，不含自旋角动量 `S`。
-    /// 若 [`Solve::solve_onek`](crate::solve_ham::Solve::solve_onek) 返回的
+    /// 若 [`Solve::eigenpairs`](crate::solve_ham::Solve::eigenpairs) 返回的
     /// 本征矢矩阵为 `C[band, basis]`（每行存一个 ket 的系数），则能带表象为
     /// `C.mapv(|z| z.conj()).dot(&L_a).dot(&C.t())`；不能漏掉左侧共轭。
     ///
@@ -93,7 +101,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     ///
     /// 没有原子结构、存在未归属原子的轨道或模型校验失败时返回错误。
     #[inline(always)]
-    pub fn orb_angular(&self) -> Result<Array3<Complex<f64>>> {
+    pub fn orbital_angular(&self) -> Result<Array3<Complex<f64>>> {
         if self.atoms.is_empty() {
             return Err(TbError::MissingAtomicStructure);
         }
@@ -105,11 +113,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let owners = self.orbital_owners()?;
         if let Some(unowned) = owners.iter().position(Option::is_none) {
             return Err(TbError::Other(format!(
-                "orb_angular requires every orbital to be owned by an atom, \
+                "orbital_angular requires every orbital to be owned by an atom, \
                  but orbital {unowned} has no owner. \
                  Remove the orbital or attach it to an Atom first."
             )));
         }
+        check_array_size::<Complex<f64>>(&[3, self.nsta(), self.nsta()])?;
         let li = Complex::i() * 1.0;
         let norb = self.norb();
         let mut L = Array3::<Complex<f64>>::zeros((3, self.nsta(), self.nsta()));
@@ -191,7 +200,7 @@ mod angular_momentum_tests {
     use crate::{HasRMatrix, NoRMatrix};
 
     fn atomic<const SPIN: bool, const DIM: usize>(projections: &[OrbProj]) -> Model<SPIN, DIM> {
-        let mut model = Model::tb_model(
+        let mut model = Model::new(
             Array2::eye(DIM),
             Array2::zeros((projections.len(), DIM)),
             Some(vec![Atom::with_orbitals(
@@ -201,7 +210,7 @@ mod angular_momentum_tests {
             )]),
         )
         .unwrap();
-        model.set_projection(&projections.to_vec());
+        model.set_projection(projections).unwrap();
         model
     }
 
@@ -222,7 +231,7 @@ mod angular_momentum_tests {
     fn spin_matrices_have_spin_major_half_spin_eigenstates() {
         fn check<R: RMatrixData>() {
             let model =
-                Model::<true, 1, R>::tb_model(array![[1.0]], array![[0.1], [0.7]], None).unwrap();
+                Model::<true, 1, R>::new(array![[1.0]], array![[0.1], [0.7]], None).unwrap();
             let zero = Complex::new(0.0, 0.0);
             let one = Complex::new(1.0, 0.0);
             let c = Complex::new(std::f64::consts::FRAC_1_SQRT_2, 0.0);
@@ -233,7 +242,7 @@ mod angular_momentum_tests {
                 (SpinDirection::Y, [c, ic], [c, -ic]),
                 (SpinDirection::Z, [one, zero], [zero, one]),
             ] {
-                let spin = model.build_spin_matrix(direction);
+                let spin = model.spin(direction).unwrap();
                 assert_eq!(spin.dim(), (4, 4));
                 for orbital in 0..2 {
                     for (eigenvalue, spinor) in [(0.5, positive), (-0.5, negative)] {
@@ -257,9 +266,9 @@ mod angular_momentum_tests {
     fn spin_matrices_obey_hermiticity_commutators_and_casimir() {
         fn check<R: RMatrixData>() {
             let model =
-                Model::<true, 3, R>::tb_model(Array2::eye(3), Array2::zeros((3, 3)), None).unwrap();
+                Model::<true, 3, R>::new(Array2::eye(3), Array2::zeros((3, 3)), None).unwrap();
             let spin = [SpinDirection::X, SpinDirection::Y, SpinDirection::Z]
-                .map(|direction| model.build_spin_matrix(direction));
+                .map(|direction| model.spin(direction).unwrap());
             let mut casimir = Array2::<Complex<f64>>::zeros((6, 6));
             for d in 0..3 {
                 let (a, b, c) = (&spin[d], &spin[(d + 1) % 3], &spin[(d + 2) % 3]);
@@ -286,7 +295,7 @@ mod angular_momentum_tests {
 
     fn check_p<const DIM: usize>() {
         let angular = atomic::<false, DIM>(&[OrbProj::px, OrbProj::py, OrbProj::pz])
-            .orb_angular()
+            .orbital_angular()
             .unwrap();
         let expected = p_generators();
         assert_eq!(angular.dim(), (3, 3, 3));
@@ -328,7 +337,7 @@ mod angular_momentum_tests {
             ],
         ];
         for (l, projections) in shells.iter().enumerate() {
-            let angular = atomic::<false, 3>(projections).orb_angular().unwrap();
+            let angular = atomic::<false, 3>(projections).orbital_angular().unwrap();
             let mut casimir = Array2::<Complex<f64>>::zeros((projections.len(), projections.len()));
             for d in 0..3 {
                 let a = angular.index_axis(Axis(0), d);
@@ -347,7 +356,7 @@ mod angular_momentum_tests {
     #[test]
     fn spinful_operator_has_two_identical_blocks_and_no_spin_flip() {
         let model = atomic::<true, 3>(&[OrbProj::px, OrbProj::py, OrbProj::pz]);
-        let angular = model.orb_angular().unwrap();
+        let angular = model.orbital_angular().unwrap();
         assert_eq!(angular.dim(), (3, model.nsta(), model.nsta()));
         let p = p_generators();
         for d in 0..3 {
@@ -375,7 +384,7 @@ mod angular_momentum_tests {
         for &i in &groups[1] {
             orbitals[[i, 0]] = 0.4;
         }
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             Array2::eye(3),
             orbitals,
             Some(vec![
@@ -392,15 +401,17 @@ mod angular_momentum_tests {
             ]),
         )
         .unwrap();
-        model.set_projection(&vec![
-            OrbProj::py,
-            OrbProj::pz,
-            OrbProj::pz,
-            OrbProj::px,
-            OrbProj::px,
-            OrbProj::py,
-        ]);
-        let angular = model.orb_angular().unwrap();
+        model
+            .set_projection(&[
+                OrbProj::py,
+                OrbProj::pz,
+                OrbProj::pz,
+                OrbProj::px,
+                OrbProj::px,
+                OrbProj::py,
+            ])
+            .unwrap();
+        let angular = model.orbital_angular().unwrap();
         let mut expected = Array3::zeros((3, 6, 6));
         let p = p_generators();
         for group in &groups {
@@ -428,7 +439,7 @@ mod angular_momentum_tests {
             OrbProj::sp3_3,
             OrbProj::sp3_4,
         ])
-        .orb_angular()
+        .orbital_angular()
         .unwrap();
         let transform = array![
             [1., 1., 1., 1.],
@@ -439,7 +450,7 @@ mod angular_momentum_tests {
         .mapv(|value| Complex::new(0.5 * value, 0.0));
         let p = p_generators();
         let partial = atomic::<false, 3>(&[OrbProj::px, OrbProj::py])
-            .orb_angular()
+            .orbital_angular()
             .unwrap();
         for d in 0..3 {
             let mut sp = Array2::zeros((4, 4));
