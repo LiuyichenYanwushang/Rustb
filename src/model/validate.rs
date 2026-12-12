@@ -1,5 +1,6 @@
 use super::{Model, ORBITAL_ATOM_POSITION_TOLERANCE, RMatrixData};
 use crate::error::{Result, TbError};
+use crate::math::all_finite;
 use ndarray_linalg::Inverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -94,7 +95,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 });
             }
         }
-        self.orbital_owners()?;
+        if !self.atoms.is_empty() {
+            self.orbital_owners()?;
+        }
         // Orbital/Wannier centres are often displaced from their parent atom
         // (for example, bond- or plaquette-centred Wannier functions). This is
         // a soft diagnostic, not a structural error: the owner mapping and all
@@ -139,11 +142,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 message: format!("expected {DIM} columns, found {}", self.hamR.ncols()),
             });
         }
-        if self
-            .ham
-            .iter()
-            .any(|z| !z.re.is_finite() || !z.im.is_finite())
-        {
+        if !all_finite(&self.ham) {
             return Err(TbError::InvalidModelInvariant {
                 invariant: "finite_hamiltonian",
                 message: "all Hamiltonian matrix elements must be finite".into(),
@@ -160,12 +159,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     ),
                 });
             }
-            if self
-                .rmatrix
-                .as_array4()
-                .iter()
-                .any(|z| !z.re.is_finite() || !z.im.is_finite())
-            {
+            if !all_finite(self.rmatrix.as_array4()) {
                 return Err(TbError::InvalidModelInvariant {
                     invariant: "finite_position_matrix",
                     message: "all position matrix elements must be finite".into(),

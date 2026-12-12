@@ -52,6 +52,7 @@ use crate::Gauge;
 use crate::Model;
 use crate::RMatrixData;
 use crate::error::{Result, TbError, check_array_size};
+use crate::math::all_finite;
 use crate::ndarray_lapack::{eigh_full, eigh_r, eigvalsh_r, eigvalsh_v};
 use crate::{Batch, Eigenpairs, EnergyWindow, Point};
 use ndarray::prelude::*;
@@ -309,7 +310,7 @@ fn batch_plan(
 pub(crate) fn check_finite_hamiltonian<S: Data<Elem = Complex<f64>>>(
     ham: &ArrayBase<S, Ix2>,
 ) -> Result<()> {
-    if ham.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
+    if !all_finite(ham) {
         return Err(TbError::Other(
             "H(k) contains nonfinite matrix elements".into(),
         ));
