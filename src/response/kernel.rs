@@ -100,30 +100,55 @@ pub(crate) fn prepare_berry_row<const NV: usize>(
 
 /// Evaluate the triangle/tetrahedron rule in parallel SIMD lanes, one per
 /// quadrature point. Each lane still sums vertices and bands in input order.
+/// Separating this loop from the sub-simplex geometry avoids a measured
+/// slowdown of the four-point rule on x86-64.
+#[inline(never)]
 pub(crate) fn berry_quadrature<const NV: usize>(
     row: &[BerryTransition<NV>],
     lambda: &[[f64; NV]; NV],
     eta: f64,
 ) -> [f64; NV] {
+    let eta2 = eta * eta;
     let mut sum = [0.0; NV];
-    for transition in row {
-        let mut gap = [0.0; NV];
-        let mut imag = [0.0; NV];
-        for v in 0..NV {
+    // For multiple transitions check the weights once per sub-simplex.
+    // Interior points use every vertex, and eta² can rule out the denominator
+    // cutoff for the entire row. Keep the two-band case on the short path.
+    if row.len() > 1 && eta2 >= 1e-30 && !lambda.as_flattened().contains(&0.0) {
+        let weights: [[_; NV]; NV] = std::array::from_fn(|v| lambda.map(|p| p[v]));
+        for transition in row {
+            let mut gap = [0.0; NV];
+            let mut imag = [0.0; NV];
+            for v in 0..NV {
+                for q in 0..NV {
+                    gap[q] += transition.gap[v] * weights[v][q];
+                    imag[q] += transition.imag[v] * weights[v][q];
+                }
+            }
             for q in 0..NV {
-                let w = lambda[q][v];
-                // A zero-weight vertex can have an overflowing gap.
-                gap[q] += if w == 0.0 { 0.0 } else { transition.gap[v] * w };
-                imag[q] += if w == 0.0 {
-                    0.0
-                } else {
-                    transition.imag[v] * w
-                };
+                let denom = gap[q] * gap[q] + eta2;
+                sum[q] += imag[q] / denom;
             }
         }
-        for q in 0..NV {
-            let denom = gap[q] * gap[q] + eta * eta;
-            sum[q] += if denom < 1e-30 { 0.0 } else { imag[q] / denom };
+    } else {
+        for transition in row {
+            let mut gap = [0.0; NV];
+            let mut imag = [0.0; NV];
+            for v in 0..NV {
+                for q in 0..NV {
+                    let w = lambda[q][v];
+                    // A zero-weight vertex can have an overflowing gap.
+                    gap[q] += if w == 0.0 { 0.0 } else { transition.gap[v] * w };
+                    imag[q] += if w == 0.0 {
+                        0.0
+                    } else {
+                        transition.imag[v] * w
+                    };
+                }
+            }
+            for q in 0..NV {
+                let denom = gap[q] * gap[q] + eta2;
+                sum[q] += if denom < 1e-30 { 0.0 } else { imag[q] / denom };
+            }
         }
     }
     sum.map(|value| -2.0 * value)
@@ -585,6 +610,8 @@ mod tests {
                 }),
                 nonlinear: None,
             });
+            let mut interior = rule;
+            interior.rotate_left(1); // A symmetric weight matrix hides a transpose.
             rule[0] = [0.; NV];
             rule[0][1] = 1.;
             let bands = vertices.each_ref().map(|v| v.band.as_slice().unwrap());
@@ -592,32 +619,50 @@ mod tests {
             let mut row = Vec::new();
             for n in 0..5 {
                 prepare_berry_row(vertices.each_ref(), n, &mut row);
-                for eta in [0., 0.05] {
-                    let packed = berry_quadrature(&row, &rule, eta);
-                    for (q, lam) in rule.iter().enumerate() {
-                        let (_, expected) = eval_berry_complex_at_lam_buf(
-                            n,
-                            &bands,
-                            &kernels,
-                            lam,
-                            eta,
-                            5,
-                            &mut [0.; 5],
-                            &mut [Complex::default(); 5],
-                        );
-                        assert_eq!(packed[q].to_bits(), expected.to_bits());
+                for eta in [0., 1e-15_f64.next_down(), 1e-15, 0.05] {
+                    for points in [rule, interior] {
+                        let packed = berry_quadrature(&row, &points, eta);
+                        for (q, lam) in points.iter().enumerate() {
+                            let (_, expected) = eval_berry_complex_at_lam_buf(
+                                n,
+                                &bands,
+                                &kernels,
+                                lam,
+                                eta,
+                                5,
+                                &mut [0.; 5],
+                                &mut [Complex::default(); 5],
+                            );
+                            assert_eq!(packed[q].to_bits(), expected.to_bits());
+                        }
+                        if points == rule {
+                            assert_eq!(packed[0], vertex_berry(&vertices[1], n, eta));
+                        }
                     }
-                    assert_eq!(packed[0], vertex_berry(&vertices[1], n, eta));
                 }
             }
         }
         check(TRI_QUAD_PTS_3);
         check(TET_QUAD_PTS_4);
-        let row = [BerryTransition {
-            gap: [f64::INFINITY, 1., 2.],
-            imag: [4., 2., 3.],
-        }];
+        let row = [
+            BerryTransition {
+                gap: [f64::INFINITY, 1., 2.],
+                imag: [4., 2., 3.],
+            },
+            BerryTransition {
+                gap: [0.; 3],
+                imag: [0.; 3],
+            },
+        ];
         assert_eq!(berry_quadrature(&row, &[[0., 1., 0.]; 3], 0.), [-4.; 3]);
+        // Only the last point has a zero weight. Even -0.0 must mask infinity.
+        let mut points = TRI_QUAD_PTS_3;
+        points[2] = [-0., 0.5, 0.5];
+        assert_eq!(berry_quadrature(&row, &points, 1.)[2], -5.0 / 3.25);
+        // A nonzero weight must not suppress an indeterminate interpolated gap.
+        let mut row = row;
+        row[0].gap[1] = f64::NEG_INFINITY;
+        assert!(berry_quadrature(&row, &TRI_QUAD_PTS_3, 1.)[0].is_nan());
 
         // A 2 eV splitting at 2^53 is one ULP. Interpolating the absolute
         // energies first could erase it even for three identical vertices.
