@@ -481,6 +481,28 @@ impl FloquetDrive {
     pub fn add_mode(&mut self, mode: LightMode) {
         self.modes.push(mode);
     }
+
+    // For other operators in the electronic Sambe gauge. The caller checks
+    // dimensions and truncation first. Use the same compensated field, link
+    // projection and resolved DFT fallback as for a hopping-only link.
+    pub(crate) fn peierls_sampler(
+        &self,
+        span: isize,
+    ) -> impl Fn(&Array1<f64>) -> Result<Array1<Complex<f64>>> + '_ {
+        let field = coherent_cartesian_field(self);
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        move |d| {
+            let projected = coherent_link_drive(d, self, &field)?;
+            position_peierls_coeffs(
+                &projected,
+                phase_harmonic_gcd(&projected),
+                -(span as i128),
+                span as i128,
+                f64::INFINITY,
+                &warned,
+            )
+        }
+    }
 }
 
 /// Photon-sector and time-grid truncation for a commensurate drive.

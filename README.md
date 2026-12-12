@@ -397,6 +397,26 @@ It leaves DMI, traceless anisotropy and onsite terms undressed. Avoid charge
 resonances `U ≈ mW`, converge the harmonic cutoff and check reference-state stability.
 See the [superexchange derivation](src/magnon/driven_theory.md).
 
+### Nonequilibrium Keldysh–LKAG exchange
+
+Use `model.keldysh(&mesh)?` for stationary electrons or
+`model.driven(&drive).keldysh(&mesh, &trunc)?` for a periodic steady state.
+Both accept a spinful model or a collinear pair. The [dimer example](examples/keldysh.rs)
+compares a Fermi bath, two biased sites and a light drive:
+
+```sh
+OPENBLAS_NUM_THREADS=1 cargo run --release --features openblas-system --example keldysh
+```
+
+`solver.exchange(&bonds, &edges, &bath)?` returns the two directed 3×3
+responses per bond in eV. For a collinear +z reference, compare `forward[[0,0]]`
+with `reverse[[0,0]]`. A nonzero `nonreciprocal()` cannot be represented by a
+conservative pair Hamiltonian. This is a frozen single-particle calculation:
+`gamma_ev` is a physical bath linewidth, not a numerical contour shift. The
+driven calculation solves the full truncated Sambe problem, sampling each
+photon sector at `E - nW`. Supply bin edges spanning exactly one zone from
+`-W/2` to `W/2`. See [conventions, convergence and two-time kernels](SKILLS.md#nonequilibrium-keldyshlkag-exchange).
+
 ## Wannier90 and optional symmetry
 
 `Model::<false, 3, HasRMatrix>::from_hr("data/", "seed", ef)?` reads
