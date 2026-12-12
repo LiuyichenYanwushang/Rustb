@@ -19,8 +19,24 @@
 //! assert!(gauss(0.0, 0.1) > gauss(0.1, 0.1));
 //! ```
 
-use ndarray::{Array2, ArrayBase, Data, Ix2, LinalgScalar};
+use ndarray::{Array2, ArrayBase, ArrayRef, Data, Dimension, Ix2, LinalgScalar};
+use num_complex::Complex64;
 use std::f64::consts::PI;
+
+/// Check both components without a branch per element in standard layout.
+/// Reduce in chunks to retain early exit on large invalid arrays.
+pub(crate) fn all_finite<D: Dimension>(values: &ArrayRef<Complex64, D>) -> bool {
+    if let Some(data) = values.as_slice() {
+        data.chunks(512).all(|chunk| {
+            chunk
+                .iter()
+                .fold(true, |ok, z| ok & z.re.is_finite() & z.im.is_finite())
+        })
+    } else {
+        values.iter().all(|z| z.is_finite())
+    }
+}
+
 pub fn gauss(x: f64, eta: f64) -> f64 {
     //高斯函数
     let a = x / eta;
@@ -50,4 +66,34 @@ where
 {
     //! Compute the anti-commutator $\lbrace A, B\rbrace = AB + BA$.
     A.dot(B) + B.dot(A)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Array2, Complex64, all_finite};
+    use ndarray::s;
+
+    #[test]
+    fn test_all_finite_across_layouts() {
+        let finite = Complex64::new(f64::MAX, -f64::MAX);
+        let mut a = Array2::from_elem((2, 513), finite); // Two 512-element chunks and a tail.
+        assert!(all_finite(&a.slice(s![..0, ..])));
+        assert!(all_finite(&a));
+        assert!(all_finite(&a.t()));
+        assert!(all_finite(&a.slice(s![.., ..;-1])));
+
+        for (row, col) in [(0, 0), (0, 511), (0, 512), (1, 512)] {
+            for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for z in [Complex64::new(x, 0.0), Complex64::new(0.0, x)] {
+                    a[(row, col)] = z;
+                    assert!(!all_finite(&a), "({row}, {col}): {z:?}");
+                    assert!(!all_finite(&a.t()));
+                    assert!(!all_finite(&a.slice(s![.., ..;-1])));
+                    // Only even columns belong to this view.
+                    assert_eq!(all_finite(&a.slice(s![.., ..;2])), col % 2 == 1);
+                }
+            }
+            a[(row, col)] = finite;
+        }
+    }
 }

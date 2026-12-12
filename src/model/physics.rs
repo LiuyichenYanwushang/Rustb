@@ -33,6 +33,7 @@
 //! # }
 //! ```
 use crate::error::{Result, TbError, check_array_size};
+use crate::math::all_finite;
 use crate::solve_ham::{Solve, check_finite_hamiltonian};
 use crate::{Batch, EnergyGrid, Gauge, KMesh, Model, Point, RMatrixData, on};
 use ndarray::prelude::*;
@@ -187,7 +188,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
         for ham in h.outer_iter() {
             check_finite_hamiltonian(&ham)?;
         }
-        if v.iter().any(|z| !z.is_finite()) {
+        // The GEMM buffer has an H matrix between contiguous velocity blocks.
+        if v.outer_iter().any(|block| !all_finite(&block)) {
             return Err(TbError::Other(
                 "velocity contains nonfinite matrix elements".into(),
             ));
@@ -653,6 +655,24 @@ mod tests {
         assert!(model.velocity(at(&point), gauge).is_err());
         model.hamR = Array2::zeros((2, 1));
         assert!(model.velocity(on(&empty), gauge).is_err());
+    }
+
+    #[test]
+    fn velocity_checks_later_blocks_even_when_all_hamiltonians_are_finite() {
+        let mut model = Model::<false, 1>::new(array![[1.]], array![[0.]], None).unwrap();
+        model.add_hop(1., 0, 0, &array![1], None).unwrap();
+        // H = 2 cos(2πk); only the second projected derivative overflows.
+        let points = array![[0.], [0.25]];
+        let weights = array![[1e308]];
+        model
+            .velocity_projected(at(&points.row(0)), Gauge::Lattice, &weights)
+            .unwrap();
+        for batch in [on(&points), on(&points).parallel()] {
+            assert!(matches!(
+                model.velocity_projected(batch, Gauge::Lattice, &weights),
+                Err(TbError::Other(s)) if s == "velocity contains nonfinite matrix elements"
+            ));
+        }
     }
 
     #[test]
