@@ -113,7 +113,7 @@ pub(crate) use occupancy::{integrate_fermi_cut_2d, integrate_fermi_cut_3d};
 #[cfg(test)]
 mod thermal_tests {
     use super::fermi_surface::{
-        accumulate_tetrahedron_intrinsic_kquad, accumulate_triangle_dipole_kquad,
+        DipoleRow, accumulate_tetrahedron_intrinsic_kquad, accumulate_triangle_dipole_kquad,
         accumulate_triangle_intrinsic_kquad, energy_gradient_3d, kquad_line_cut_dipole,
         kquad_surface_cut_intrinsic, tet_plane_intersection,
     };
@@ -191,8 +191,7 @@ mod thermal_tests {
             diag: SimplexDiagnostics::default(),
         };
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
-        let mut e_buf = [0.0; 2];
-        let mut k_buf = [Complex::new(0.0, 0.0); 2];
+        let mut dipole_row = DipoleRow::default();
         let mut row = IntrinsicRow::default();
         for (width, expected_dipole, expected_intrinsic) in [
             (
@@ -247,8 +246,7 @@ mod thermal_tests {
                 &mu,
                 thermal.as_ref(),
                 &mut dipole,
-                &mut e_buf,
-                &mut k_buf,
+                &mut dipole_row,
             );
             accumulate_triangle_intrinsic_kquad(
                 &sim,
@@ -328,26 +326,30 @@ mod thermal_tests {
         ];
         // Synthetic constant amplitude: unit Berry curvature and -Q = 1.
         // The cut energies independently set a large, finite linear gradient.
-        let band = [0.0, 1.0];
-        let bands = [&band[..]; 4];
-        let mut kernel = Array2::zeros((2, 2));
-        kernel[[0, 1]] = Complex::new(0.5, -0.5);
-        let kmats = [&kernel; 4];
-        let mut e_buf = [0.0; 2];
-        let mut k_buf = [Complex::new(0.0, 0.0); 6];
+        let kernel = Array2::from_elem((2, 2), Complex::new(0.5, -0.5));
+        let vertex = VertexKernel {
+            band: array![0.0, 1.0],
+            k_ab: kernel.clone(),
+            nonlinear: Some(NonlinearKernel {
+                k_bc: kernel.clone(),
+                k_ac: kernel,
+                vdiag: Array1::ones(2),
+                vdiag_a: Array1::zeros(2),
+                vdiag_b: Array1::zeros(2),
+            }),
+        };
+        let mut dipole_row = DipoleRow::default();
         let mut dipole = |energies, mu, velocity| {
             kquad_line_cut_dipole(
                 &triangle,
                 energies,
-                &bands[..3],
-                &kmats[..3],
+                [&vertex; 3],
                 [velocity; 3],
                 mu,
                 0.0,
                 0,
-                2,
-                &mut e_buf,
-                &mut k_buf,
+                &mut None,
+                &mut dipole_row,
             )
         };
         let line = dipole([0.0, 1e200, 1e200], 5e199, 1.0);
@@ -358,6 +360,12 @@ mod thermal_tests {
         assert_eq!(dipole([-f64::MAX; 3], f64::MAX, 1.0), 0.0);
         assert_eq!(dipole([0.0; 3], 0.0, 1.0), 0.0);
 
+        // An overflowing gradient matters only for a nonzero cut segment.
+        let steep = [0.0, f64::MAX, f64::MAX];
+        assert_eq!(dipole(steep, -1.0, 1.0), 0.0);
+        assert_eq!(dipole(steep, 0.0, 1.0), 0.0);
+        assert!(dipole(steep, f64::MAX / 2.0, 1.0).is_nan());
+
         let (_, _, _, norm) = energy_gradient_3d(&tetrahedron, [1e200; 3]);
         assert!(norm.is_finite());
         assert_eq!(
@@ -365,18 +373,6 @@ mod thermal_tests {
             (0.0, 0.0, 0.0, 0.0)
         );
         assert!(energy_gradient_3d(&tetrahedron, [f64::MAX; 3]).3.is_nan());
-        let intrinsic = Array2::from_elem((2, 2), kernel[[0, 1]]);
-        let vertex = VertexKernel {
-            band: Array1::from_vec(band.to_vec()),
-            k_ab: intrinsic.clone(),
-            nonlinear: Some(NonlinearKernel {
-                k_bc: intrinsic.clone(),
-                k_ac: intrinsic,
-                vdiag: Array1::ones(2),
-                vdiag_a: Array1::zeros(2),
-                vdiag_b: Array1::zeros(2),
-            }),
-        };
         let mut row = IntrinsicRow::default();
         prepare_intrinsic_row([&vertex; 4], 0, &mut row);
         let order = [0, 1, 2, 3];

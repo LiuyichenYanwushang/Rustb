@@ -1,14 +1,13 @@
 //! Kernel evaluators at quadrature points.
 //!
-//! Each function takes interpolated band energies $E_n(q)$ and the
-//! gauge‑invariant velocity kernel $K^{ab}_{nm}(q) = v^a_{nm}v^b_{mn}$
-//! at a single quadrature point $q$, then evaluates the singular
-//! denominator:
+//! The evaluators use band energies $E_n(q)$ and the gauge‑invariant
+//! velocity kernel $K^{ab}_{nm}(q) = v^a_{nm}v^b_{mn}$ to evaluate the
+//! singular denominator at each quadrature point $q$:
 //!
 //! | Function | Denominator | Returns |
 //! |----------|-------------|---------|
 //! | `vertex_berry` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ at one vertex |
-//! | `berry_quadrature` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ at all points of a clipped simplex |
+//! | `berry_quadrature` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ at each supplied quadrature point |
 //! | `eval_berry_complex_at_lam_buf` | $\Delta_{nm}^2 + \eta^2$ | $(g_n, \Omega_n)$ (single band) |
 //! | `eval_intrinsic_G_at_lam` | $\Delta_{nm}^3$ | $G^{ij}_n$ (single band, no $\eta$) |
 //! | `optical_spectrum` | $\Delta_{nm}(\Delta_{nm}+\omega+i\eta)$ | $\sum_{nm} -i(f_n-f_m)K_{nm}/{\rm denom}$ |
@@ -98,43 +97,43 @@ pub(crate) fn prepare_berry_row<const NV: usize>(
     }
 }
 
-/// Evaluate the triangle/tetrahedron rule in parallel SIMD lanes, one per
-/// quadrature point. Each lane still sums vertices and bands in input order.
+/// Evaluate `NQ` quadrature points in parallel SIMD lanes, one per point.
+/// Each lane sums the `NV` vertices and the bands in input order.
 /// Separating this loop from the sub-simplex geometry avoids a measured
 /// slowdown of the four-point rule on x86-64.
 #[inline(never)]
-pub(crate) fn berry_quadrature<const NV: usize>(
+pub(crate) fn berry_quadrature<const NV: usize, const NQ: usize>(
     row: &[BerryTransition<NV>],
-    lambda: &[[f64; NV]; NV],
+    lambda: &[[f64; NV]; NQ],
     eta: f64,
-) -> [f64; NV] {
+) -> [f64; NQ] {
     let eta2 = eta * eta;
-    let mut sum = [0.0; NV];
+    let mut sum = [0.0; NQ];
     // For multiple transitions check the weights once per sub-simplex.
     // Interior points use every vertex, and eta² can rule out the denominator
     // cutoff for the entire row. Keep the two-band case on the short path.
     if row.len() > 1 && eta2 >= 1e-30 && !lambda.as_flattened().contains(&0.0) {
-        let weights: [[_; NV]; NV] = std::array::from_fn(|v| lambda.map(|p| p[v]));
+        let weights: [[_; NQ]; NV] = std::array::from_fn(|v| lambda.map(|p| p[v]));
         for transition in row {
-            let mut gap = [0.0; NV];
-            let mut imag = [0.0; NV];
+            let mut gap = [0.0; NQ];
+            let mut imag = [0.0; NQ];
             for v in 0..NV {
-                for q in 0..NV {
+                for q in 0..NQ {
                     gap[q] += transition.gap[v] * weights[v][q];
                     imag[q] += transition.imag[v] * weights[v][q];
                 }
             }
-            for q in 0..NV {
+            for q in 0..NQ {
                 let denom = gap[q] * gap[q] + eta2;
                 sum[q] += imag[q] / denom;
             }
         }
     } else {
         for transition in row {
-            let mut gap = [0.0; NV];
-            let mut imag = [0.0; NV];
+            let mut gap = [0.0; NQ];
+            let mut imag = [0.0; NQ];
             for v in 0..NV {
-                for q in 0..NV {
+                for q in 0..NQ {
                     let w = lambda[q][v];
                     // A zero-weight vertex can have an overflowing gap.
                     gap[q] += if w == 0.0 { 0.0 } else { transition.gap[v] * w };
@@ -145,7 +144,7 @@ pub(crate) fn berry_quadrature<const NV: usize>(
                     };
                 }
             }
-            for q in 0..NV {
+            for q in 0..NQ {
                 let denom = gap[q] * gap[q] + eta2;
                 sum[q] += if denom < 1e-30 { 0.0 } else { imag[q] / denom };
             }
@@ -610,7 +609,7 @@ mod tests {
 
     #[test]
     fn packed_berry_points_match_scalar_rows_including_zero_weights() {
-        fn check<const NV: usize>(mut rule: [[f64; NV]; NV]) {
+        fn check<const NV: usize, const NQ: usize>(mut rule: [[f64; NV]; NQ]) {
             // Non-symmetric, column-major matrices expose accidental transposes.
             // Include an exactly degenerate pair and a gap near the cutoff.
             let vertices: [_; NV] = std::array::from_fn(|v| VertexKernel {
@@ -652,6 +651,7 @@ mod tests {
                 }
             }
         }
+        check([[0.125, 0.25, 0.625], [0.5, 0.375, 0.125]]);
         check(TRI_QUAD_PTS_3);
         check(TET_QUAD_PTS_4);
         let row = [
