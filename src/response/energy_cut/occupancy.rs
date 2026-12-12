@@ -27,17 +27,6 @@ fn sub_tri_area_2d(coords: &[[f64; 3]; 3], tri: &[[f64; 3]; 3]) -> f64 {
     0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs()
 }
 
-#[inline]
-fn triangle_area_fixed(coords: &[[f64; 3]; 3]) -> f64 {
-    let x0 = coords[0][0];
-    let y0 = coords[0][1];
-    let x1 = coords[1][0];
-    let y1 = coords[1][1];
-    let x2 = coords[2][0];
-    let y2 = coords[2][1];
-    0.5 * ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs()
-}
-
 /// Clip the original triangle by $E_n(k)\le\mu$ for a partially occupied
 /// triangle. Return one triangle, a pair covering a quadrilateral, or two
 /// alternative pairs to average when neither diagonal is preferred.
@@ -210,7 +199,7 @@ fn integrate_fermi_cut_2d_t0(
                 let ix = idx / ny;
                 let sims = build_triangles_2d_diagavg(ix, iy, nx, ny, inv_nx, inv_ny, all_pts);
                 for sim in &sims {
-                    let area = triangle_area_fixed(&sim.coords);
+                    let area = super::triangle_area(&sim.coords);
                     if area < ENERGY_CUT_EPS {
                         continue;
                     }

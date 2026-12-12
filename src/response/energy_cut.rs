@@ -38,18 +38,9 @@
 //! window $w(x) = e^x/(1+e^x)^2$. Vertex preparation is shared; cuts and
 //! thermal integration are evaluated separately for each temperature.
 
-use ndarray::prelude::*;
-
 const ENERGY_CUT_EPS: f64 = 1e-12;
 const FERMI_X_CUT: f64 = 18.0;
 const FERMI_X_STEPS: usize = 72;
-
-/// Convert fixed `[[f64; 3]; NV]` coordinates to `Array2<f64>`.
-/// Allocates a small Vec (9–12 elements); called once per simplex.
-fn fixed_coords_to_array2<const NV: usize>(coords: &[[f64; 3]; NV]) -> Array2<f64> {
-    let flat: Vec<f64> = coords.iter().flatten().copied().collect();
-    Array2::from_shape_vec((NV, 3), flat).unwrap()
-}
 
 #[inline]
 fn fermi_window_x(x: f64) -> f64 {
@@ -87,13 +78,13 @@ fn thermal_quadrature(thermal_width: f64) -> Option<ThermalQuadrature> {
 }
 
 #[inline]
-fn triangle_area(coords: &Array2<f64>) -> f64 {
-    let x0 = coords[[0, 0]];
-    let y0 = coords[[0, 1]];
-    let x1 = coords[[1, 0]];
-    let y1 = coords[[1, 1]];
-    let x2 = coords[[2, 0]];
-    let y2 = coords[[2, 1]];
+fn triangle_area(coords: &[[f64; 3]; 3]) -> f64 {
+    let x0 = coords[0][0];
+    let y0 = coords[0][1];
+    let x1 = coords[1][0];
+    let y1 = coords[1][1];
+    let x2 = coords[2][0];
+    let y2 = coords[2][1];
     0.5 * ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)).abs()
 }
 
@@ -131,7 +122,7 @@ mod thermal_tests {
     use crate::response::types::{
         NonlinearKernel, SimplexDiagnostics, TrackedSimplex, VertexKernel,
     };
-    use ndarray::{Array1, array};
+    use ndarray::{Array1, Array2, array};
     use num_complex::Complex;
 
     fn distinct_vertices() -> [VertexKernel; 4] {
@@ -199,6 +190,9 @@ mod thermal_tests {
             diag: SimplexDiagnostics::default(),
         };
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
+        let mut e_buf = [0.0; 2];
+        let mut k_buf = [Complex::new(0.0, 0.0); 2];
+        let mut row = Vec::new();
         for (width, expected_dipole, expected_intrinsic) in [
             (
                 0.0,
@@ -246,8 +240,22 @@ mod thermal_tests {
             let mut dipole = Array1::from_elem(mu.len(), 0.125);
             let mut intrinsic = dipole.clone();
             let thermal = thermal_quadrature(width);
-            accumulate_triangle_dipole_kquad(&sim, 0.17, &mu, thermal.as_ref(), &mut dipole);
-            accumulate_triangle_intrinsic_kquad(&sim, &mu, thermal.as_ref(), &mut intrinsic);
+            accumulate_triangle_dipole_kquad(
+                &sim,
+                0.17,
+                &mu,
+                thermal.as_ref(),
+                &mut dipole,
+                &mut e_buf,
+                &mut k_buf,
+            );
+            accumulate_triangle_intrinsic_kquad(
+                &sim,
+                &mu,
+                thermal.as_ref(),
+                &mut intrinsic,
+                &mut row,
+            );
             assert_cut(&dipole, &expected_dipole);
             assert_cut(&intrinsic, &expected_intrinsic);
         }
@@ -268,6 +276,7 @@ mod thermal_tests {
             diag: SimplexDiagnostics::default(),
         };
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
+        let mut row = Vec::new();
         for (width, expected) in [
             (
                 0.0,
@@ -296,19 +305,25 @@ mod thermal_tests {
         ] {
             let mut intrinsic = Array1::from_elem(mu.len(), 0.125);
             let thermal = thermal_quadrature(width);
-            accumulate_tetrahedron_intrinsic_kquad(&sim, &mu, thermal.as_ref(), &mut intrinsic);
+            accumulate_tetrahedron_intrinsic_kquad(
+                &sim,
+                &mu,
+                thermal.as_ref(),
+                &mut intrinsic,
+                &mut row,
+            );
             assert_cut(&intrinsic, &expected);
         }
     }
 
     #[test]
     fn nonlinear_cuts_preserve_large_finite_gradients_and_poison_overflow() {
-        let triangle = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-        let tetrahedron = array![
+        let triangle = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let tetrahedron = [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0]
+            [0.0, 0.0, 1.0],
         ];
         // Synthetic constant amplitude: unit Berry curvature and -Q = 1.
         // The cut energies independently set a large, finite linear gradient.
@@ -355,9 +370,11 @@ mod thermal_tests {
                 kernels: [kernel[[0, 1]]; 3],
             })
         });
+        let order = [0, 1, 2, 3];
         let surface = kquad_surface_cut_intrinsic(
             &tetrahedron,
             [0.0, 1e200, 1e200, 1e200],
+            order,
             &row,
             [1.0; 4],
             [0.0; 4],
@@ -367,9 +384,13 @@ mod thermal_tests {
             norm,
         );
         assert!((surface / 1.25e-201 - 1.0).abs() < 1e-14);
-        let (verts, count) = tet_plane_intersection([-f64::MAX, f64::MAX, f64::MAX, f64::MAX], 0.0);
+        let (verts, count) =
+            tet_plane_intersection([-f64::MAX, f64::MAX, f64::MAX, f64::MAX], order, 0.0);
         assert!(verts[..count].iter().flatten().any(|x| x.is_nan()));
-        assert_eq!(tet_plane_intersection([0.0, 1.0, 1.0, 1.0], 1.0).1, 0);
+        assert_eq!(
+            tet_plane_intersection([0.0, 1.0, 1.0, 1.0], order, 1.0).1,
+            0
+        );
     }
 
     #[test]
