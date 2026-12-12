@@ -178,6 +178,27 @@ fn nearly_tied_low_vertices_average_the_two_quadrilateral_splits() {
     }
 }
 
+#[test]
+fn flat_band_at_repeated_mu_uses_full_vertex_average() {
+    let mut k_ab = Array2::zeros((2, 2));
+    k_ab[[0, 1]] = num_complex::Complex::new(0., -0.5);
+    let pts = [VertexKernel {
+        band: array![0., 1.],
+        k_ab,
+        nonlinear: None,
+    }];
+    let mu = array![-2. * ENERGY_CUT_EPS, 0., 0., 0.5];
+    for result in [
+        integrate_fermi_cut_2d(&pts, &array![1, 1], &mu, 0., 0.),
+        integrate_fermi_cut_3d(&pts, &array![1, 1, 1], &mu, 0., 0.),
+    ] {
+        assert_eq!(result[0], 0.0);
+        for &value in result.iter().skip(1) {
+            assert!((value - 1.).abs() < 1e-14);
+        }
+    }
+}
+
 /// T=0 occupancy‑cut with hybrid vertex‑Ω / K‑quadrature.
 fn integrate_fermi_cut_2d_t0(
     all_pts: &[VertexKernel],

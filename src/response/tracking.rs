@@ -211,62 +211,65 @@ fn neighbour_indices(i: usize, k_mesh: &[usize]) -> Vec<usize> {
 
 // ── Simplex builders (zero-clone, borrow from `all_pts`) ────────────────
 
-pub(crate) fn build_triangles_2d<'a>(
+// Tracking can permute the spectrum: adjacent gaps alone are insufficient.
+// All simplices touching a corner share its minimum pair gap.
+fn vertex_min_gap(v: &VertexKernel) -> f64 {
+    let n = v.band.len();
+    (0..n)
+        .flat_map(|i| (i + 1..n).map(move |j| (v.band[i] - v.band[j]).abs()))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn cell_triangles<const N: usize>(
     ix: usize,
     iy: usize,
     nx: usize,
     ny: usize,
     inv_nx: f64,
     inv_ny: f64,
-    all_pts: &'a [VertexKernel],
-) -> [TrackedSimplex<'a, 3>; 2] {
-    let ixp = (ix + 1) % nx;
-    let iyp = (iy + 1) % ny;
-    let i00 = ix * ny + iy;
-    let i10 = ixp * ny + iy;
-    let i11 = ixp * ny + iyp;
-    let i01 = ix * ny + iyp;
-    let frac =
-        |ixv: usize, iyv: usize| -> [f64; 3] { [ixv as f64 * inv_nx, iyv as f64 * inv_ny, 0.0] };
-    let tri_vol = inv_nx * inv_ny / 2.0;
-    let coord_of = |idx: usize| -> [f64; 3] {
-        if idx == i00 {
-            frac(ix, iy)
-        } else if idx == i10 {
-            frac(ix + 1, iy)
-        } else if idx == i11 {
-            frac(ix + 1, iy + 1)
-        } else {
-            frac(ix, iy + 1)
-        }
-    };
-    let vertices_of = |v0: usize, v1: usize, v2: usize| -> [&'a VertexKernel; 3] {
-        [&all_pts[v0], &all_pts[v1], &all_pts[v2]]
-    };
-    let min_gap_of = |vs: &[&VertexKernel; 3]| -> f64 {
-        vs.iter().fold(f64::INFINITY, |mg, v| {
-            let n = v.band.len();
-            (0..n)
-                .flat_map(|i| (i + 1..n).map(move |j| (v.band[[i]] - v.band[[j]]).abs()))
-                .fold(mg, f64::min)
-        })
-    };
+    all_pts: &[VertexKernel],
+    triangles: [[usize; 3]; N],
+) -> [TrackedSimplex<'_, 3>; N] {
+    // Wrap only the data indices. Even on a one-point periodic axis, the
+    // two ends of a cell have different physical coordinates.
+    let corners = [(ix, iy), (ix + 1, iy), (ix + 1, iy + 1), (ix, iy + 1)];
+    let coords = corners.map(|(x, y)| [x as f64 * inv_nx, y as f64 * inv_ny, 0.]);
+    let points = corners.map(|(x, y)| &all_pts[(x % nx) * ny + y % ny]);
+    let gaps = points.map(vertex_min_gap);
+    triangles.map(|indices| TrackedSimplex {
+        vertices: indices.map(|i| points[i]),
+        coords: indices.map(|i| coords[i]),
+        volume: inv_nx * inv_ny / N as f64,
+        diag: SimplexDiagnostics {
+            min_gap: indices
+                .into_iter()
+                .map(|i| gaps[i])
+                .fold(f64::INFINITY, f64::min),
+            min_assignment_overlap: 1.0,
+            tracking_conflict: false,
+        },
+    })
+}
 
-    let tri = |v0: usize, v1: usize, v2: usize| -> TrackedSimplex<'a, 3> {
-        let vertices = vertices_of(v0, v1, v2);
-        let mg = min_gap_of(&vertices);
-        TrackedSimplex {
-            vertices,
-            coords: [coord_of(v0), coord_of(v1), coord_of(v2)],
-            volume: tri_vol,
-            diag: SimplexDiagnostics {
-                min_gap: mg,
-                min_assignment_overlap: 1.0,
-                tracking_conflict: false,
-            },
-        }
-    };
-    [tri(i00, i10, i01), tri(i11, i10, i01)]
+pub(crate) fn build_triangles_2d(
+    ix: usize,
+    iy: usize,
+    nx: usize,
+    ny: usize,
+    inv_nx: f64,
+    inv_ny: f64,
+    all_pts: &[VertexKernel],
+) -> [TrackedSimplex<'_, 3>; 2] {
+    cell_triangles(
+        ix,
+        iy,
+        nx,
+        ny,
+        inv_nx,
+        inv_ny,
+        all_pts,
+        [[0, 1, 3], [2, 1, 3]],
+    )
 }
 
 pub(crate) fn build_triangles_2d_diagavg<'a>(
@@ -278,55 +281,17 @@ pub(crate) fn build_triangles_2d_diagavg<'a>(
     inv_ny: f64,
     all_pts: &'a [VertexKernel],
 ) -> [TrackedSimplex<'a, 3>; 4] {
-    let ixp = (ix + 1) % nx;
-    let iyp = (iy + 1) % ny;
-    let i00 = ix * ny + iy;
-    let i10 = ixp * ny + iy;
-    let i11 = ixp * ny + iyp;
-    let i01 = ix * ny + iyp;
-    let frac =
-        |ixv: usize, iyv: usize| -> [f64; 3] { [ixv as f64 * inv_nx, iyv as f64 * inv_ny, 0.0] };
-    let half_vol = inv_nx * inv_ny / 4.0;
-    let coord_of = |idx: usize| -> [f64; 3] {
-        if idx == i00 {
-            frac(ix, iy)
-        } else if idx == i10 {
-            frac(ix + 1, iy)
-        } else if idx == i11 {
-            frac(ix + 1, iy + 1)
-        } else {
-            frac(ix, iy + 1)
-        }
-    };
-    let min_gap_of = |vs: &[&VertexKernel]| -> f64 {
-        vs.iter().fold(f64::INFINITY, |mg, v| {
-            let n = v.band.len();
-            (0..n)
-                .flat_map(|i| (i + 1..n).map(move |j| (v.band[[i]] - v.band[[j]]).abs()))
-                .fold(mg, f64::min)
-        })
-    };
-    let tri = |v0: usize, v1: usize, v2: usize| -> TrackedSimplex<'a, 3> {
-        let vs = [&all_pts[v0], &all_pts[v1], &all_pts[v2]];
-        let mg = min_gap_of(&vs);
-        TrackedSimplex {
-            vertices: vs,
-            coords: [coord_of(v0), coord_of(v1), coord_of(v2)],
-            volume: half_vol,
-            diag: SimplexDiagnostics {
-                min_gap: mg,
-                min_assignment_overlap: 1.0,
-                tracking_conflict: false,
-            },
-        }
-    };
-    // Both diagonals: ↘ uses (i10,i01), ↗ uses (i00,i11)
-    [
-        tri(i00, i10, i01),
-        tri(i11, i10, i01), // ↘
-        tri(i00, i10, i11),
-        tri(i00, i11, i01), // ↗
-    ]
+    // Both diagonals: (i10,i01) followed by (i00,i11).
+    cell_triangles(
+        ix,
+        iy,
+        nx,
+        ny,
+        inv_nx,
+        inv_ny,
+        all_pts,
+        [[0, 1, 3], [2, 1, 3], [0, 1, 2], [0, 2, 3]],
+    )
 }
 
 pub(crate) fn build_tetrahedra_3d_diagavg<'a>(
@@ -374,40 +339,28 @@ pub(crate) fn build_tetrahedra_3d_diagavg<'a>(
     ];
     let cube_vol = inv_nx * inv_ny * inv_nz;
 
-    let min_gap_of = |vs: &[&VertexKernel]| -> f64 {
-        vs.iter().fold(f64::INFINITY, |mg, v| {
-            let n = v.band.len();
-            (0..n)
-                .flat_map(|i| (i + 1..n).map(move |j| (v.band[[i]] - v.band[[j]]).abs()))
-                .fold(mg, f64::min)
-        })
-    };
-
-    let make_tet = |local_v: &[usize; 4], vol: f64| -> TrackedSimplex<'a, 4> {
-        let &[lv0, lv1, lv2, lv3] = local_v;
-        let (g0, g1, g2, g3) = (c[lv0], c[lv1], c[lv2], c[lv3]);
-        let vs = [&all_pts[g0], &all_pts[g1], &all_pts[g2], &all_pts[g3]];
-        let mg = min_gap_of(&vs);
+    let points = c.map(|i| &all_pts[i]);
+    let gaps = points.map(vertex_min_gap);
+    std::array::from_fn(|i| {
+        let indices = if i < 5 {
+            CUBE_TETS[i]
+        } else {
+            CUBE_TETS_ALT[i - 5]
+        };
         TrackedSimplex {
-            vertices: vs,
-            coords: [corners[lv0], corners[lv1], corners[lv2], corners[lv3]],
-            volume: vol,
+            vertices: indices.map(|j| points[j]),
+            coords: indices.map(|j| corners[j]),
+            volume: cube_vol * TET_VOL_FACTOR[i % 5] * 0.5,
             diag: SimplexDiagnostics {
-                min_gap: mg,
+                min_gap: indices
+                    .into_iter()
+                    .map(|j| gaps[j])
+                    .fold(f64::INFINITY, f64::min),
                 min_assignment_overlap: 1.0,
                 tracking_conflict: false,
             },
         }
-    };
-
-    let mut out = std::array::from_fn(|_i| make_tet(&CUBE_TETS[0], 0.0));
-    for (i, tet) in CUBE_TETS.iter().enumerate() {
-        out[i] = make_tet(tet, cube_vol * TET_VOL_FACTOR[i] * 0.5);
-    }
-    for (i, tet) in CUBE_TETS_ALT.iter().enumerate() {
-        out[5 + i] = make_tet(tet, cube_vol * TET_VOL_FACTOR[i] * 0.5);
-    }
-    out
+    })
 }
 
 #[cfg(test)]
@@ -437,6 +390,50 @@ mod tests {
                 vdiag_b: diagonal(30.0),
             }),
         }
+    }
+
+    #[test]
+    fn cell_corners_wrap_data_not_coordinates_and_share_gap_diagnostics() {
+        let mut points = [vertex(0.), vertex(10.)];
+        // The nearest pair is not adjacent in the tracked ordering.
+        points[1].band = array![5., -3., 5.125];
+        for (nx, ny) in [(1, 2), (2, 1)] {
+            let dx = 1. / nx as f64;
+            let dy = 1. / ny as f64;
+            let single = build_triangles_2d(nx - 1, ny - 1, nx, ny, dx, dy, &points);
+            let both = build_triangles_2d_diagavg(nx - 1, ny - 1, nx, ny, dx, dy, &points);
+            for sim in single.iter().chain(&both) {
+                let [[x0, y0, _], [x1, y1, _], [x2, y2, _]] = sim.coords;
+                assert_eq!(
+                    ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)).abs(),
+                    dx * dy
+                );
+                assert_eq!(sim.diag.min_gap, 0.125);
+                for ([x, y, _], v) in sim.coords.into_iter().zip(sim.vertices) {
+                    let index = (x / dx) as usize % nx * ny + (y / dy) as usize % ny;
+                    assert!(std::ptr::eq(v, &points[index]));
+                }
+            }
+        }
+        let tets = build_tetrahedra_3d_diagavg(0, 0, 0, 1, 1, 2, 1., 1., 0.5, &points);
+        for tet in &tets {
+            assert_eq!(tet.diag.min_gap, 0.125);
+        }
+        assert!((tets.iter().map(|t| t.volume).sum::<f64>() - 0.5).abs() < 1e-15);
+    }
+
+    #[test]
+    fn gap_diagnostics_exclude_corners_outside_the_simplex() {
+        let mut points: [_; 8] = std::array::from_fn(|_| vertex(0.));
+        // Only the origin has the narrow gap; all other corners have gap 4.
+        points[0].band = array![5., -3., 5.125];
+        let triangles = build_triangles_2d_diagavg(0, 0, 2, 2, 0.5, 0.5, &points[..4]);
+        assert_eq!(triangles.map(|t| t.diag.min_gap), [0.125, 4., 0.125, 0.125]);
+        let tets = build_tetrahedra_3d_diagavg(0, 0, 0, 2, 2, 2, 0.5, 0.5, 0.5, &points);
+        assert_eq!(
+            tets.map(|t| t.diag.min_gap),
+            [0.125, 4., 4., 4., 4., 0.125, 0.125, 0.125, 4., 0.125]
+        );
     }
 
     fn assert_vertex_permutation(

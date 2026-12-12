@@ -15,78 +15,79 @@ use crate::response::types::{SIMPLEX_GAP_TOL, TrackedSimplex, VertexKernel};
 
 // ── K‑quadrature line‑cut helpers ──────────────────────────────────────
 
-/// Find the two intersection points of the iso‑energy line $E=\mu$ with
-/// the triangle edges, returning both physical coordinates and barycentrics.
-fn find_line_intersections(
-    coords: &Array2<f64>,
-    energy_v: [f64; 3],
-    energy: f64,
-) -> ([[f64; 2]; 2], [[f64; 3]; 2], usize) {
-    let mut pts = [[0.0f64; 2]; 2];
-    let mut bcs = [[0.0f64; 3]; 2];
-    let mut count = 0usize;
+/// Squared length and endpoint barycentrics of the cut segment. An edge
+/// through a vertex can report that vertex twice, but a line has at most
+/// two distinct endpoints on a nondegenerate triangle.
+fn line_segment(coords: &Array2<f64>, energy_v: [f64; 3], energy: f64) -> (f64, [[f64; 3]; 2]) {
+    let mut first = None::<([f64; 2], [f64; 3])>;
+    let mut segment = (0.0, [[0.0; 3]; 2]);
     if !energy.is_finite() || energy_v.iter().any(|e| !e.is_finite()) {
-        return ([[f64::NAN; 2]; 2], [[f64::NAN; 3]; 2], 2);
+        return (f64::NAN, [[f64::NAN; 3]; 2]);
     }
     let xy = [
         [coords[[0, 0]], coords[[0, 1]]],
         [coords[[1, 0]], coords[[1, 1]]],
         [coords[[2, 0]], coords[[2, 1]]],
     ];
-    for &(i, j) in &[(0usize, 1usize), (1, 2), (2, 0)] {
-        let ei = energy_v[i];
-        let ej = energy_v[j];
-        let denom = ej - ei;
-        let offset = energy - ei;
-        if !denom.is_finite() || !offset.is_finite() {
-            // An edge outside the cut needs no representable subtraction.
-            if energy < ei.min(ej) || energy > ei.max(ej) {
-                continue;
-            }
-            return ([[f64::NAN; 2]; 2], [[f64::NAN; 3]; 2], 2);
+    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+        let (ei, ej) = (energy_v[i], energy_v[j]);
+        // Test the original bracket before division. Clamping a near miss
+        // can create a spurious third point far from the physical segment.
+        if energy < ei.min(ej) || energy > ei.max(ej) {
+            continue;
         }
+        let denom = ej - ei;
         if denom.abs() < ENERGY_CUT_EPS {
             continue;
         }
-        let t = offset / denom;
-        if !t.is_finite() {
-            if energy < ei.min(ej) || energy > ei.max(ej) {
-                continue;
-            }
-            return ([[f64::NAN; 2]; 2], [[f64::NAN; 3]; 2], 2);
+        let t = (energy - ei) / denom;
+        if !denom.is_finite() || !t.is_finite() {
+            return (f64::NAN, [[f64::NAN; 3]; 2]);
         }
-        if (-ENERGY_CUT_EPS..=1.0 + ENERGY_CUT_EPS).contains(&t) {
-            let tc = t.clamp(0.0, 1.0);
-            let px = xy[i][0] + tc * (xy[j][0] - xy[i][0]);
-            let py = xy[i][1] + tc * (xy[j][1] - xy[i][1]);
-            if !px.is_finite() || !py.is_finite() {
-                return ([[f64::NAN; 2]; 2], [[f64::NAN; 3]; 2], 2);
+        let px = xy[i][0] + t * (xy[j][0] - xy[i][0]);
+        let py = xy[i][1] + t * (xy[j][1] - xy[i][1]);
+        if !px.is_finite() || !py.is_finite() {
+            return (f64::NAN, [[f64::NAN; 3]; 2]);
+        }
+        let mut lam = [0.0; 3];
+        lam[i] = 1.0 - t;
+        lam[j] = t;
+        if let Some(([x, y], start)) = first {
+            let dx = x - px;
+            let dy = y - py;
+            let distance2 = dx * dx + dy * dy;
+            if !distance2.is_finite() {
+                return (f64::NAN, [[f64::NAN; 3]; 2]);
             }
-            // Deduplicate
-            let mut dup = false;
-            for k in 0..count {
-                let dx = pts[k][0] - px;
-                let dy = pts[k][1] - py;
-                let distance2 = dx * dx + dy * dy;
-                if !distance2.is_finite() {
-                    return ([[f64::NAN; 2]; 2], [[f64::NAN; 3]; 2], 2);
-                }
-                if distance2 < 1e-24 {
-                    dup = true;
-                    break;
-                }
+            if distance2 >= 1e-24 && segment.0 == 0.0 {
+                segment = (distance2, [start, lam]);
             }
-            if !dup {
-                pts[count] = [px, py];
-                let mut lam = [0.0; 3];
-                lam[i] = 1.0 - tc;
-                lam[j] = tc;
-                bcs[count] = lam;
-                count += 1;
-            }
+        } else {
+            first = Some(([px, py], lam));
         }
     }
-    (pts, bcs, count)
+    segment
+}
+
+#[test]
+fn line_cut_near_a_vertex_rejects_spurious_edges() {
+    let coords = ndarray::array![[0., 0.], [0.5, 0.], [0., 0.5]];
+    for (middle, mu) in [(1., 1. - 4e-12), (1e-11, 2e-12)] {
+        let (length2, [a, b]) = line_segment(&coords, [0., middle, 10.], mu);
+        // The second edge clamps to vertex 1. The true endpoints are on
+        // edges 0 and 2; taking the longest pair would give 5x in case 2.
+        assert_eq!(a[1], mu / middle);
+        assert!((b[2] - mu / 10.).abs() < 1e-15);
+        let expected = (0.5 * mu / middle).powi(2) + (mu / 20.).powi(2);
+        assert!((length2 - expected).abs() < 1e-15);
+    }
+    // An off-edge hit previously survived deduplication against the vertex
+    // itself or turned a sub-tolerance segment into a half-cell cut.
+    for mu in [-1e-12, 0., 1e-24] {
+        assert_eq!(line_segment(&coords, [0., 5e-12, 10.], mu).0, 0.);
+    }
+    let (length2, _) = line_segment(&coords, [0., 1., 2.], 1.);
+    assert_eq!(length2, 0.3125); // genuine vertex and opposite edge
 }
 
 /// K‑quadrature line‑cut for the Berry curvature dipole amplitude
@@ -107,12 +108,9 @@ pub(super) fn kquad_line_cut_dipole(
     e_buf: &mut [f64],
     k_buf: &mut [Complex<f64>],
 ) -> f64 {
-    let (pts, bcs, n_pts) = find_line_intersections(coords, energy_v, energy);
-    if pts.iter().flatten().any(|x| !x.is_finite()) {
-        return f64::NAN;
-    }
-    if n_pts < 2 {
-        return 0.0;
+    let (best_l2, [lam0, lam1]) = line_segment(coords, energy_v, energy);
+    if !best_l2.is_finite() || best_l2 == 0.0 {
+        return best_l2;
     }
 
     // |∇E|
@@ -141,28 +139,10 @@ pub(super) fn kquad_line_cut_dipole(
         return 0.0;
     }
 
-    // Find the two most distant points
-    let mut best = (0usize, 1usize);
-    let mut best_l2 = -1.0;
-    for i in 0..n_pts {
-        for j in i + 1..n_pts {
-            let dx = pts[i][0] - pts[j][0];
-            let dy = pts[i][1] - pts[j][1];
-            let l2 = dx * dx + dy * dy;
-            if !l2.is_finite() {
-                return f64::NAN;
-            }
-            if l2 > best_l2 {
-                best_l2 = l2;
-                best = (i, j);
-            }
-        }
-    }
     if best_l2 <= ENERGY_CUT_EPS * ENERGY_CUT_EPS {
         return 0.0;
     }
     let length = best_l2.sqrt();
-    let (lam0, lam1) = (bcs[best.0], bcs[best.1]);
 
     // 2-point Gauss-Legendre along [0,1]
     const SQ3: f64 = 0.5773502691896257; // 1/√3
@@ -343,38 +323,18 @@ fn kquad_line_cut_intrinsic(
     k_buf: &mut [Complex<f64>],
     grad_norm: f64,
 ) -> f64 {
-    let (pts, bcs, n_pts) = find_line_intersections(coords, energy_v, energy);
-    if pts.iter().flatten().any(|x| !x.is_finite()) {
-        return f64::NAN;
-    }
-    if n_pts < 2 {
-        return 0.0;
+    let (best_l2, [lam0, lam1]) = line_segment(coords, energy_v, energy);
+    if !best_l2.is_finite() || best_l2 == 0.0 {
+        return best_l2;
     }
     if !grad_norm.is_finite() {
         return f64::NAN;
     }
 
-    let mut best = (0usize, 1usize);
-    let mut best_l2 = -1.0;
-    for i in 0..n_pts {
-        for j in i + 1..n_pts {
-            let dx = pts[i][0] - pts[j][0];
-            let dy = pts[i][1] - pts[j][1];
-            let l2 = dx * dx + dy * dy;
-            if !l2.is_finite() {
-                return f64::NAN;
-            }
-            if l2 > best_l2 {
-                best_l2 = l2;
-                best = (i, j);
-            }
-        }
-    }
     if best_l2 <= ENERGY_CUT_EPS * ENERGY_CUT_EPS {
         return 0.0;
     }
     let length = best_l2.sqrt();
-    let (lam0, lam1) = (bcs[best.0], bcs[best.1]);
 
     const SQ3: f64 = 0.5773502691896257;
     let t_vals = [0.5 * (1.0 - SQ3), 0.5 * (1.0 + SQ3)];
