@@ -285,12 +285,8 @@ pub(crate) fn integrate_fermi_cut_2d(
     );
     assert_eq!(k_mesh.len(), 2);
 
-    if thermal_width == 0.0 {
-        return integrate_fermi_cut_2d_t0(all_pts, k_mesh, mu, eta);
-    }
-
-    thermal_convolution(mu, thermal_width, |shifted_mu| {
-        integrate_fermi_cut_2d_t0(all_pts, k_mesh, shifted_mu, eta)
+    occupancy_cuts(mu, thermal_width, |points| {
+        integrate_fermi_cut_2d_t0(all_pts, k_mesh, points, eta)
     })
 }
 
@@ -442,6 +438,39 @@ fn tetrahedron_partial_hybrid(
     }
 }
 
+#[test]
+fn cut_prism_averages_both_diagonals_in_vertex_order() {
+    let coords = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let energy = [1., -3., 5., -1.];
+    let mut k_ab = Array2::zeros((2, 2));
+    k_ab[[0, 1]] = num_complex::Complex::new(0., -0.5);
+    let vertices = std::array::from_fn(|i| VertexKernel {
+        band: array![energy[i], energy[i] + [6., 0.5, 1., 4.][i]],
+        k_ab: k_ab.clone(),
+        nonlinear: None,
+    });
+    let mut row = Vec::new();
+    prepare_berry_row(vertices.each_ref(), 0, &mut row);
+    // Edge intersections at mu = 0 in the original (c, a, d, b) order.
+    let a = [0., 1., 0., 0.];
+    let b = [0., 0., 0., 1.];
+    let ac = [0.75, 0.25, 0., 0.];
+    let ad = [0., 0.625, 0.375, 0.];
+    let bc = [0.5, 0., 0., 0.5];
+    let bd = [0., 0., 1. / 6., 1. - 1. / 6.];
+    let q = |sub| sub_tet_k_quad(&sub, &row, 0.125, &coords);
+    let first = q([a, b, ac, bd]) + q([a, ac, ad, bd]) + q([b, bc, bd, ac]);
+    let second = q([a, b, ad, bc]) + q([a, ad, ac, bc]) + q([b, bd, bc, ad]);
+    assert!((first - second).abs() > 1e-4);
+    let got = occupancy_cuts(&array![0., 0.], 0., |points| {
+        assert_eq!(points.len(), 1);
+        points.mapv(|mu| {
+            tetrahedron_partial_hybrid(&coords, energy, [1, 3, 0, 2], 0., &row, mu, 0.125)
+        })
+    });
+    assert_eq!(got, Array1::from_elem(2, 0.5 * (first + second)));
+}
+
 /// T=0 3D hybrid occupancy‑cut integration.
 fn integrate_fermi_cut_3d_t0(
     all_pts: &[VertexKernel],
@@ -563,13 +592,42 @@ pub(crate) fn integrate_fermi_cut_3d(
     );
     assert_eq!(k_mesh.len(), 3);
 
-    if thermal_width == 0.0 {
-        return integrate_fermi_cut_3d_t0(all_pts, k_mesh, mu, eta);
-    }
-
-    thermal_convolution(mu, thermal_width, |shifted_mu| {
-        integrate_fermi_cut_3d_t0(all_pts, k_mesh, shifted_mu, eta)
+    occupancy_cuts(mu, thermal_width, |points| {
+        integrate_fermi_cut_3d_t0(all_pts, k_mesh, points, eta)
     })
+}
+
+/// Share only bit-identical cuts, including repeated mu and shifts below
+/// one ulp. Restore the sorted columns before applying any thermal weights.
+fn occupancy_cuts(
+    mu: &Array1<f64>,
+    thermal_width: f64,
+    integrate: impl FnOnce(&Array1<f64>) -> Array1<f64>,
+) -> Array1<f64> {
+    let evaluate = |points: &Array1<f64>| {
+        let sorted = points.as_slice().unwrap();
+        if !sorted.windows(2).any(|w| w[0].to_bits() == w[1].to_bits()) {
+            return integrate(points);
+        }
+        let mut distinct = sorted.to_vec();
+        distinct.dedup_by_key(|x| x.to_bits());
+        let distinct = Array1::from_vec(distinct);
+        let values = integrate(&distinct);
+        let mut expanded = distinct.into_raw_vec_and_offset().0;
+        expanded.clear();
+        for (group, value) in sorted
+            .chunk_by(|a, b| a.to_bits() == b.to_bits())
+            .zip(values)
+        {
+            expanded.extend(std::iter::repeat_n(value, group.len()));
+        }
+        Array1::from_vec(expanded)
+    };
+    if thermal_width == 0.0 {
+        evaluate(mu)
+    } else {
+        thermal_convolution(mu, thermal_width, evaluate)
+    }
 }
 
 // Evaluate only the chemical potentials used by the thermal quadrature. The
@@ -599,4 +657,32 @@ pub(super) fn thermal_convolution(
         result[index] += weight * value;
     }
     result
+}
+
+#[test]
+fn thermal_cuts_share_rounded_positions_not_weights() {
+    let cut = |x: f64| if x > 1.0 { -2.7 } else { 0.3 + x };
+    for (mu, width, count) in [
+        // Only nodes near zero remain distinct, plus two adjacent cuts.
+        (
+            array![0., 1., 1., 1.0_f64.next_up()],
+            1e-20,
+            FERMI_X_STEPS + 2,
+        ),
+        // Adjacent windows share all but one position with different weights.
+        (array![0., 0.125], 0.25, FERMI_X_STEPS + 1),
+    ] {
+        let values = occupancy_cuts(&mu, width, |points| {
+            assert_eq!(points.len(), count);
+            points.mapv(cut)
+        });
+        let expected = thermal_convolution(&mu, width, |points| points.mapv(cut));
+        assert_eq!(values.mapv(f64::to_bits), expected.mapv(f64::to_bits));
+    }
+    let mu = array![-0., -0., 0., 0., 1., 1., 1.0_f64.next_up()];
+    let values = occupancy_cuts(&mu, 0., |points| {
+        assert_eq!(points.len(), 4);
+        points.clone()
+    });
+    assert_eq!(values.mapv(f64::to_bits), mu.mapv(f64::to_bits));
 }
