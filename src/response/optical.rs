@@ -76,6 +76,7 @@ use super::config::{
     occupation_for, validate_broadening, validate_direction_values,
 };
 use super::kernel::{OpticalQuadratureBuffers, optical_spectrum, quadrature_optical_simplex};
+use super::primitives::{band_velocities, checked_velocity_product_into};
 use super::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d};
 use super::types::{SIMPLEX_GAP_TOL, VertexKernel};
 use super::{Response, global_band_track, permute_vertex};
@@ -201,8 +202,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let mut conductivity = Array2::<Complex<f64>>::zeros((direction_pairs.len(), samples));
         let mut unsafe_simplex_count = 0usize;
         let full_tensor = direction_pairs.len() > 1;
-        let mut vertices = Vec::new();
-        let mut bands = Vec::new();
+        let track = params.integration == Integration::Simplex;
+        let nk = k_points.nrows();
+        let mut vertices: Vec<VertexKernel>;
         let mut velocities = Vec::new();
         if full_tensor {
             #[cfg(test)]
@@ -216,54 +218,54 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     #[cfg(test)]
                     super::config::counters::count_eigen_decomposition();
                     let (band, evec) = eigh_full(&ham, UPLO::Lower)?;
-                    let bra = evec.mapv(|z| z.conj());
-                    let ket = evec.t();
-                    let nsta = self.nsta();
-                    let mut velocity = Array3::zeros((DIM, nsta, nsta));
-                    let mut scratch = Array2::<Complex<f64>>::zeros((nsta, nsta));
-                    for (mut out, v) in velocity.outer_iter_mut().zip(projected.outer_iter()) {
-                        ndarray::linalg::general_mat_mul(
-                            Complex::new(1.0, 0.0),
-                            &v,
-                            &ket,
-                            Complex::new(0.0, 0.0),
-                            &mut scratch,
-                        );
-                        ndarray::linalg::general_mat_mul(
-                            Complex::new(1.0, 0.0),
-                            &bra,
-                            &scratch,
-                            Complex::new(0.0, 0.0),
-                            &mut out,
-                        );
-                    }
-                    Ok((band, (evec, velocity)))
+                    let velocity = band_velocities(projected, ham, &evec, None);
+                    Ok((band, evec, velocity))
                 })
                 .collect();
-            let vectors_and_velocities: Vec<_>;
-            (bands, vectors_and_velocities) = data
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .unzip();
-            let mut eigenvectors: Vec<_>;
-            (eigenvectors, velocities) = vectors_and_velocities
-                .into_iter()
-                .unzip::<_, _, Vec<_>, Vec<_>>();
+            let mut bands = Vec::with_capacity(nk);
+            let mut eigenvectors = Vec::with_capacity(nk);
+            velocities.reserve(nk);
+            for row in data {
+                let (band, evec, velocity) = row?;
+                bands.push(band);
+                eigenvectors.push(evec);
+                velocities.push(velocity);
+            }
             #[cfg(test)]
             drop(prepare_guard);
             #[cfg(test)]
             let track_guard = crate::response::config::profile::track();
-            if params.integration == Integration::Simplex {
-                global_band_track(&mut eigenvectors, &params.kmesh, |index, permutation| {
-                    bands[index] = bands[index].select(Axis(0), permutation);
-                    velocities[index] = velocities[index]
-                        .select(Axis(1), permutation)
-                        .select(Axis(2), permutation);
+            if track && nk > 1 {
+                let mut scratch = Array2::zeros((self.nsta(), self.nsta()));
+                global_band_track(&mut eigenvectors, &params.kmesh, |index, p| {
+                    if p.iter().copied().eq(0..p.len()) {
+                        return;
+                    }
+                    bands[index] = bands[index].select(Axis(0), p);
+                    for mut v in velocities[index].outer_iter_mut() {
+                        scratch.assign(&v);
+                        for (i, mut row) in v.outer_iter_mut().enumerate() {
+                            let src = scratch.row(p[i]);
+                            for (dst, &j) in row.iter_mut().zip(p) {
+                                *dst = src[j];
+                            }
+                        }
+                    }
                 });
             }
             #[cfg(test)]
             drop(track_guard);
+            // Tracking is finished: the ket buffers are the right shape for
+            // K_ab. Every component below overwrites them before integration.
+            vertices = bands
+                .into_iter()
+                .zip(eigenvectors)
+                .map(|(band, k_ab)| VertexKernel {
+                    band,
+                    k_ab,
+                    nonlinear: None,
+                })
+                .collect();
         } else {
             #[cfg(test)]
             let prepare_guard = crate::response::config::profile::prepare();
@@ -275,27 +277,29 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 .outer_iter()
                 .into_par_iter()
                 .map(|k| {
-                    self.compute_velocity_kernel(
-                        &k.to_owned(),
+                    let (vertex, evec) = self.compute_velocity_kernel(
+                        &k,
                         &direction_a,
                         &direction_b,
                         None,
                         Gauge::Atom,
                         None,
-                    )
+                    )?;
+                    Ok((vertex, track.then_some(evec)))
                 })
                 .collect();
-            let mut eigenvectors: Vec<_>;
-            (vertices, eigenvectors) = data
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .unzip::<_, _, Vec<_>, Vec<_>>();
+            vertices = Vec::with_capacity(nk);
+            let mut eigenvectors = Vec::with_capacity(if track { nk } else { 0 });
+            for row in data {
+                let (vertex, evec) = row?;
+                vertices.push(vertex);
+                eigenvectors.extend(evec);
+            }
             #[cfg(test)]
             drop(prepare_guard);
             #[cfg(test)]
             let track_guard = crate::response::config::profile::track();
-            if params.integration == Integration::Simplex {
+            if track {
                 global_band_track(&mut eigenvectors, &params.kmesh, |index, permutation| {
                     vertices[index] = permute_vertex(&vertices[index], permutation);
                 });
@@ -309,27 +313,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         for component in 0..direction_pairs.len() {
             if full_tensor {
                 let (a, b) = (component / DIM, component % DIM);
-                // Build the shared band payload once; later tensor components
-                // only replace the velocity kernel and keep the same vertices.
-                if component == 0 {
-                    vertices.clear();
-                    for (band, velocity) in bands.iter().zip(&velocities) {
-                        vertices.push(VertexKernel {
-                            band: band.clone(),
-                            k_ab: super::primitives::checked_velocity_product(
-                                velocity.index_axis(Axis(0), a),
-                                velocity.index_axis(Axis(0), b),
-                            )?,
-                            nonlinear: None,
-                        });
-                    }
-                } else {
-                    for (vertex, velocity) in vertices.iter_mut().zip(&velocities) {
-                        vertex.k_ab = super::primitives::checked_velocity_product(
-                            velocity.index_axis(Axis(0), a),
-                            velocity.index_axis(Axis(0), b),
-                        )?;
-                    }
+                for (vertex, velocity) in vertices.iter_mut().zip(&velocities) {
+                    checked_velocity_product_into(
+                        velocity.index_axis(Axis(0), a),
+                        velocity.index_axis(Axis(0), b),
+                        &mut vertex.k_ab,
+                    )?;
                 }
             }
 
@@ -1015,6 +1004,35 @@ mod tests {
                 .unwrap();
         }
         assert_tensor_components(&spinful);
+    }
+
+    #[test]
+    fn simplex_tensor_tracks_a_three_band_cycle_like_the_component() {
+        // H_AA = -2 cos(qx), H_AB = sin(qy). On this mesh H is diagonal,
+        // but v_y connects A and B. ABC becomes BCA at qx=π: the gather
+        // must take [2, 0, 1], not its inverse, on both velocity axes.
+        let mut model =
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((3, 2)), None).unwrap();
+        model.set_onsite(&array![0., -1., 1.], None).unwrap();
+        model.set_hop(-1., 0, 0, &array![1, 0], None).unwrap();
+        for y in [-1, 1] {
+            model
+                .set_hop(Complex::new(0., -0.5 * y as f64), 0, 1, &array![0, y], None)
+                .unwrap();
+        }
+        let params = Parameters {
+            conditions: Conditions::fixed(300., 0., 1.3),
+            kmesh: [2, 1],
+            integration: Integration::Simplex,
+        };
+        let single = model
+            .response(&params)
+            .optical([[0., 1.]; 2], 0.19)
+            .unwrap();
+        let tensor = model.response(&params).optical_tensor(0.19).unwrap();
+        let yy = single.conductivity[[0, 0]];
+        assert!(yy.norm() > 1e-6);
+        assert!((tensor.conductivity[[3, 0]] - yy).norm() < 1e-12);
     }
 
     #[test]

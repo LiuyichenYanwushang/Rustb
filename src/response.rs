@@ -232,6 +232,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 
 // Internal numerical machinery shared with crate-level tests and
 // `quantum_geometry`; it is deliberately not part of the public API.
+pub(crate) use primitives::band_velocities;
 pub(crate) use tracking::{collect_tracked_vertices, global_band_track, permute_vertex};
 #[cfg(test)]
 pub(crate) use types::VertexKernel;
