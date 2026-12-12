@@ -11,7 +11,7 @@
 //! | `berry_quadrature` | $\Delta_{nm}^2 + \eta^2$ | $\Omega_n$ at all points of a clipped simplex |
 //! | `eval_berry_complex_at_lam_buf` | $\Delta_{nm}^2 + \eta^2$ | $(g_n, \Omega_n)$ (single band) |
 //! | `eval_intrinsic_G_at_lam` | $\Delta_{nm}^3$ | $G^{ij}_n$ (single band, no $\eta$) |
-//! | `eval_optical_kernel` | $\Delta_{nm}(\Delta_{nm}+\omega+i\eta)$ | $\sum_{nm} -i(f_n-f_m)K_{nm}/{\rm denom}$ |
+//! | `optical_spectrum` | $\Delta_{nm}(\Delta_{nm}+\omega+i\eta)$ | $\sum_{nm} -i(f_n-f_m)K_{nm}/{\rm denom}$ |
 //!
 //! The single‑band functions interpolate only the $n$‑th row
 //! of $K$ and avoid allocating the full $nsta\times nsta$ matrix.
@@ -311,7 +311,8 @@ pub(crate) fn intrinsic_g3<const NV: usize>(
 /// This is the interband Kubo conductivity with `e²/hbar` omitted. Exactly
 /// degenerate pairs and intraband Drude terms are excluded. Unbroadened poles
 /// propagate nonfinite values, which the public entry point reports as an error.
-pub(crate) fn eval_optical_kernel(
+#[cfg(test)]
+fn eval_optical_kernel(
     band_q: &[f64],
     k_ab_q: &Array2<Complex<f64>>,
     omega: f64,
@@ -352,105 +353,74 @@ pub(crate) fn eval_optical_kernel(
     total
 }
 
-/// Test-only scalar reference for the pre-computed-occupation kernel.
-///
-/// `occupations[n]` must equal `fermi(band_q[n], mu, thermal_width)`.
-/// Production quadrature uses the multi-frequency form; this wrapper keeps the
-/// per-frequency reference used to pin exact equivalence in tests.
-#[cfg(test)]
-fn eval_optical_kernel_with_occupations(
+/// Evaluate all samples at one mesh or quadrature point. Only one axis can
+/// vary: either frequencies or (chemical potential, thermal width) pairs.
+/// Reuse occupations for every transition; keep each sample's n,m order.
+pub(super) fn optical_spectrum(
     band_q: &[f64],
-    occupations: &[f64],
-    k_ab_q: &Array2<Complex<f64>>,
-    omega: f64,
-    eta: f64,
-    mu: f64,
-    thermal_width: f64,
-    nsta: usize,
-) -> Complex<f64> {
-    debug_assert!(occupations.len() >= nsta);
-    let mut total = Complex::new(0.0, 0.0);
-    let w_plus_ieta = Complex::new(omega, eta);
-    for n in 0..nsta {
-        let fn_val = occupations[n];
-        for m in 0..nsta {
-            if m == n {
-                continue;
-            }
-            let d = band_q[n] - band_q[m];
-            if d == 0.0 || k_ab_q[[n, m]] == Complex::new(0.0, 0.0) {
-                continue;
-            }
-            let fm_val = occupations[m];
-            // The midpoint derivative avoids cancellation in the divided
-            // difference at finite T; its error is O((d/thermal_width)^2).
-            let df_over_d = if thermal_width > 0.0 && d.abs() < 1e-5 * thermal_width {
-                -fermi_deriv(band_q[n].midpoint(band_q[m]), mu, thermal_width)
-            } else {
-                (fn_val - fm_val) / d
-            };
-            if df_over_d == 0.0 {
-                continue;
-            }
-            total += Complex::new(0.0, -df_over_d) * k_ab_q[[n, m]] / (d + w_plus_ieta);
-        }
-    }
-    total
-}
-
-/// Optical kernel for all frequencies at one quadrature point.
-///
-/// All n,m-dependent quantities (occupation difference, gap, kernel and
-/// divided derivative) are computed once and reused across `frequencies`;
-/// each output spectrum still accumulates n,m contributions in the same
-/// order as repeated scalar calls.
-pub(crate) fn eval_optical_kernel_occupations_many(
-    band_q: &[f64],
-    occupations: &[f64],
     k_ab_q: &Array2<Complex<f64>>,
     frequencies: &[f64],
     eta: f64,
-    mu: f64,
-    thermal_width: f64,
-    nsta: usize,
-    totals: &mut [Complex<f64>],
+    states: &[(f64, f64)],
+    occupations: &mut [f64],
+    spectrum: &mut [Complex<f64>],
 ) {
-    debug_assert_eq!(band_q.len(), nsta);
-    debug_assert_eq!(k_ab_q.nrows(), nsta);
-    debug_assert_eq!(k_ab_q.ncols(), nsta);
-    debug_assert!(occupations.len() >= nsta);
-    debug_assert_eq!(totals.len(), frequencies.len());
-    for total in totals.iter_mut() {
-        *total = Complex::new(0.0, 0.0);
+    debug_assert_eq!(k_ab_q.dim(), (band_q.len(), band_q.len()));
+    let count = states.len();
+    debug_assert_eq!(occupations.len(), band_q.len() * count);
+    debug_assert!(count == 1 || frequencies.len() == 1);
+    debug_assert_eq!(spectrum.len(), count * frequencies.len());
+    spectrum.fill(Complex::default());
+    for (&energy, row) in band_q.iter().zip(occupations.chunks_exact_mut(count)) {
+        for (value, &(mu, width)) in row.iter_mut().zip(states) {
+            *value = fermi(energy, mu, width);
+        }
     }
-    for (n, (&energy_n, &occupation_n)) in band_q.iter().zip(occupations).enumerate() {
+    // Equal occupations suppress a transition only outside every sample's
+    // midpoint window. Comparing rows also works for unordered scans.
+    let midpoint_limit = 1e-5 * states.iter().map(|&(_, w)| w).fold(0.0, f64::max);
+    let bands = band_q.iter().zip(occupations.chunks_exact(count));
+    for (n, (&en, fn_values)) in bands.clone().enumerate() {
         let kernel_row = k_ab_q.row(n);
-        for (m, ((&energy_m, &occupation_m), &kernel_nm)) in band_q
-            .iter()
-            .zip(occupations)
-            .zip(kernel_row.iter())
-            .enumerate()
-        {
-            if m == n {
+        for (m, ((&em, fm_values), &kernel_nm)) in bands.clone().zip(kernel_row).enumerate() {
+            let d = en - em;
+            if m == n || d == 0.0 || kernel_nm == Complex::default() {
                 continue;
             }
-            let d = energy_n - energy_m;
-            if d == 0.0 || kernel_nm == Complex::new(0.0, 0.0) {
-                continue;
-            }
-            // The midpoint derivative avoids cancellation in the divided
-            // difference at finite T; its error is O((d/thermal_width)^2).
-            let df_over_d = if thermal_width > 0.0 && d.abs() < 1e-5 * thermal_width {
-                -fermi_deriv(energy_n.midpoint(energy_m), mu, thermal_width)
-            } else {
-                (occupation_n - occupation_m) / d
+            // Use the midpoint derivative before testing for a zero occupation
+            // difference: nearly degenerate levels can round to the same f.
+            let slope = |a: f64, b: f64, (mu, width): (f64, f64)| {
+                if width > 0.0 && d.abs() < 1e-5 * width {
+                    -fermi_deriv(en.midpoint(em), mu, width)
+                } else {
+                    (a - b) / d
+                }
             };
-            if df_over_d == 0.0 {
-                continue;
-            }
-            let factor = Complex::new(0.0, -df_over_d) * kernel_nm;
-            for (total, &omega) in totals.iter_mut().zip(frequencies) {
-                *total += factor / (d + Complex::new(omega, eta));
+            if count == 1 {
+                let df = slope(fn_values[0], fm_values[0], states[0]);
+                if df == 0.0 {
+                    continue;
+                }
+                let factor = Complex::new(0.0, -df) * kernel_nm;
+                for (total, &omega) in spectrum.iter_mut().zip(frequencies) {
+                    *total += factor / (d + Complex::new(omega, eta));
+                }
+            } else {
+                if d.abs() >= midpoint_limit && fn_values == fm_values {
+                    continue;
+                }
+                let denom = d + Complex::new(frequencies[0], eta);
+                for (((total, &state), &a), &b) in spectrum
+                    .iter_mut()
+                    .zip(states)
+                    .zip(fn_values)
+                    .zip(fm_values)
+                {
+                    let df = slope(a, b, state);
+                    if df != 0.0 {
+                        *total += Complex::new(0.0, -df) * kernel_nm / denom;
+                    }
+                }
             }
         }
     }
@@ -543,22 +513,21 @@ pub(crate) struct OpticalQuadratureBuffers {
 }
 
 impl OpticalQuadratureBuffers {
-    pub(crate) fn new(nsta: usize, frequencies: usize) -> Self {
+    pub(crate) fn new(nsta: usize, states: usize, frequencies: usize) -> Self {
         Self {
             band_q: vec![0.0; nsta],
             k_ab_q: Array2::zeros((nsta, nsta)),
-            occupations: vec![0.0; nsta],
-            spectrum: vec![Complex::new(0.0, 0.0); frequencies],
+            occupations: vec![0.0; nsta * states],
+            spectrum: vec![Complex::new(0.0, 0.0); states * frequencies],
         }
     }
 }
 
 pub(crate) fn quadrature_optical_simplex<const NV: usize>(
     sim: &TrackedSimplex<'_, NV>,
-    frequencies: &Array1<f64>,
+    frequencies: &[f64],
     eta: f64,
-    mu: f64,
-    thermal_width: f64,
+    states: &[(f64, f64)],
     total: &mut Array1<Complex<f64>>,
     buffers: &mut OpticalQuadratureBuffers,
 ) {
@@ -572,23 +541,17 @@ pub(crate) fn quadrature_optical_simplex<const NV: usize>(
         occupations,
         spectrum,
     } = buffers;
-    let frequency_slice = frequencies.as_slice().unwrap();
     let mut accumulate = |lam: &[f64], weight: f64| {
-        bary_interp_band_refs_into(&bands, lam, nsta, band_q.as_mut_slice());
+        bary_interp_band_refs_into(&bands, lam, nsta, band_q);
         bary_interp_matrix_refs_into(&kmats, lam, k_ab_q);
-        for (occupation, &energy) in occupations.iter_mut().zip(band_q.iter()) {
-            *occupation = fermi(energy, mu, thermal_width);
-        }
-        eval_optical_kernel_occupations_many(
-            band_q.as_slice(),
-            occupations.as_slice(),
+        optical_spectrum(
+            band_q,
             k_ab_q,
-            frequency_slice,
+            frequencies,
             eta,
-            mu,
-            thermal_width,
-            nsta,
-            spectrum.as_mut_slice(),
+            states,
+            occupations,
+            spectrum,
         );
         for (out, value) in total.iter_mut().zip(spectrum.iter()) {
             *out += weight * sim.volume * *value;
@@ -725,25 +688,26 @@ mod tests {
                 Complex::new(0.0, 0.0)
             ]
         ];
-        let (eta, mu, thermal_width) = (0.03, 0.62, 0.08);
-        let occupations: Vec<_> = band_q
-            .iter()
-            .map(|&energy| fermi(energy, mu, thermal_width))
-            .collect();
+        let states = [(0.62, 0.08), (0.71, 0.0), (4., 0.0), (0.62, 0.08)];
+        let eta = 0.03;
+        let mut scratch = [f64::NAN; 12];
+        let mut totals = [Complex::new(f64::NAN, f64::NAN); 4];
         for omega in [0.11, 0.73, 1.91] {
-            assert_eq!(
-                eval_optical_kernel_with_occupations(
-                    &band_q,
-                    &occupations,
-                    &k_ab_q,
-                    omega,
-                    eta,
-                    mu,
-                    thermal_width,
-                    3,
-                ),
-                eval_optical_kernel(&band_q, &k_ab_q, omega, eta, mu, thermal_width, 3),
+            optical_spectrum(
+                &band_q,
+                &k_ab_q,
+                &[omega],
+                eta,
+                &states,
+                &mut scratch,
+                &mut totals,
             );
+            for (&actual, (mu, width)) in totals.iter().zip(states) {
+                assert_eq!(
+                    actual,
+                    eval_optical_kernel(&band_q, &k_ab_q, omega, eta, mu, width, 3)
+                );
+            }
         }
     }
 
@@ -768,36 +732,21 @@ mod tests {
             ]
         ];
         let (eta, mu, thermal_width) = (0.03, 0.62, 0.08);
-        let occupations: Vec<_> = band_q
-            .iter()
-            .map(|&energy| fermi(energy, mu, thermal_width))
-            .collect();
         let frequencies = [0.11, 0.73, 1.91];
         let mut totals = vec![Complex::new(0.0, 0.0); frequencies.len()];
-        eval_optical_kernel_occupations_many(
+        optical_spectrum(
             &band_q,
-            &occupations,
             &k_ab_q,
             &frequencies,
             eta,
-            mu,
-            thermal_width,
-            3,
+            &[(mu, thermal_width)],
+            &mut [f64::NAN; 3],
             &mut totals,
         );
         for (index, &omega) in frequencies.iter().enumerate() {
             assert_eq!(
                 totals[index],
-                eval_optical_kernel_with_occupations(
-                    &band_q,
-                    &occupations,
-                    &k_ab_q,
-                    omega,
-                    eta,
-                    mu,
-                    thermal_width,
-                    3,
-                ),
+                eval_optical_kernel(&band_q, &k_ab_q, omega, eta, mu, thermal_width, 3),
             );
         }
     }

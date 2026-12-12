@@ -374,4 +374,21 @@ fn main() {
         "eigenpairs_18sta_9x9",
         model.eigenpairs(on(&mesh).parallel())
     );
+
+    for (name, integration) in [
+        ("optical_tensor_simplex_mu16", Integration::Simplex),
+        ("optical_tensor_direct_mu16", Integration::Direct),
+    ] {
+        let params = Parameters {
+            conditions: Conditions {
+                t_kelvin: Sampling::Fixed(150.0),
+                mu_ev: Sampling::Values(Array1::linspace(2.5, 4.5, 16)),
+                omega_ev: Sampling::Fixed(7.5),
+            },
+            kmesh,
+            integration,
+        };
+        model.response(&params).optical_tensor(eta).unwrap();
+        report!(name, model.response(&params).optical_tensor(eta));
+    }
 }
