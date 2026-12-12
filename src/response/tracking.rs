@@ -24,53 +24,79 @@ const CUBE_TETS_ALT: [[usize; 4]; 5] = [
 ];
 const TET_VOL_FACTOR: [f64; 5] = [1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 3.0];
 
-pub(crate) fn build_overlap_matrix(
-    evec_ref: &Array2<Complex<f64>>,
-    evec_other: &Array2<Complex<f64>>,
-) -> Array2<f64> {
-    let nsta = evec_ref.nrows();
-    let norb = evec_ref.ncols();
-    let mut ov = Array2::<f64>::zeros((nsta, nsta));
-    for n in 0..nsta {
-        for m in 0..nsta {
-            let mut s = Complex::new(0.0, 0.0);
-            for orb in 0..norb {
-                s += evec_ref[[n, orb]].conj() * evec_other[[m, orb]];
-            }
-            ov[[n, m]] = s.norm_sqr();
+// Pack four neighbouring bands together, with separate real and imaginary
+// lanes. Vectorize across bands, never across orbitals: even a rounding
+// change in the dot product can decide a near-tied permutation.
+const LANES: usize = 4;
+
+fn pack_bands(other: &Array2<Complex<f64>>, packed: &mut [Complex<[f64; LANES]>]) {
+    for (i, ket) in other.outer_iter().enumerate() {
+        let start = i / LANES * other.ncols();
+        for (dst, &value) in packed[start..].iter_mut().zip(ket) {
+            dst.re[i % LANES] = value.re;
+            dst.im[i % LANES] = value.im;
         }
     }
-    ov
 }
 
-pub(crate) fn greedy_assign(overlap: &Array2<f64>) -> Vec<usize> {
-    let n = overlap.nrows();
-    let mut assigned = vec![false; n];
-    let mut perm = vec![0usize; n];
-    let mut rows: Vec<(usize, f64)> = (0..n)
-        .map(|i| {
-            let best = (0..n).map(|j| overlap[[i, j]]).fold(-1.0, f64::max);
-            (i, best)
-        })
-        .collect();
-    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    for (i, _) in rows {
+fn add_overlaps(
+    reference: &Array2<Complex<f64>>,
+    packed: &[Complex<[f64; LANES]>],
+    overlap: &mut Array2<f64>,
+) {
+    let kets = packed.chunks_exact(reference.ncols().max(1));
+    for (bra, mut row) in reference.outer_iter().zip(overlap.outer_iter_mut()) {
+        for (dst, block) in row
+            .as_slice_mut()
+            .unwrap()
+            .chunks_mut(LANES)
+            .zip(kets.clone())
+        {
+            let mut sums = Complex::<[f64; LANES]>::default();
+            for (&a, ket) in bra.iter().zip(block) {
+                for lane in 0..LANES {
+                    let product = a.conj() * Complex::new(ket.re[lane], ket.im[lane]);
+                    sums.re[lane] += product.re;
+                    sums.im[lane] += product.im;
+                }
+            }
+            for (lane, value) in dst.iter_mut().enumerate() {
+                *value += Complex::new(sums.re[lane], sums.im[lane]).norm_sqr();
+            }
+        }
+    }
+}
+
+fn greedy_assign(
+    overlap: &Array2<f64>,
+    assigned: &mut [bool],
+    rows: &mut [(usize, f64)],
+    perm: &mut [usize],
+) {
+    assigned.fill(false);
+    for (i, (rank, row)) in rows.iter_mut().zip(overlap.outer_iter()).enumerate() {
+        *rank = (i, row.iter().copied().fold(-1.0, f64::max));
+    }
+    // The previous stable descending sort visited tied rows in index order.
+    rows.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    for &(i, _) in rows.iter() {
         let mut best_j = 0;
         let mut best_val = -1.0;
-        for j in 0..n {
-            if !assigned[j] && overlap[[i, j]] > best_val {
-                best_val = overlap[[i, j]];
+        for (j, (&used, &value)) in assigned.iter().zip(overlap.row(i)).enumerate() {
+            if !used && value > best_val {
+                best_val = value;
                 best_j = j;
             }
         }
         assigned[best_j] = true;
         perm[i] = best_j;
     }
-    perm
 }
 
 pub(crate) fn permute_vertex(v: &VertexKernel, p: &[usize]) -> VertexKernel {
-    let matrix = |m: &Array2<Complex<f64>>| m.select(Axis(0), p).select(Axis(1), p);
+    let matrix = |m: &Array2<Complex<f64>>| {
+        Array2::from_shape_fn((p.len(), p.len()), |(i, j)| m[[p[i], p[j]]])
+    };
     VertexKernel {
         band: v.band.select(Axis(0), p),
         k_ab: matrix(&v.k_ab),
@@ -112,101 +138,72 @@ pub(crate) fn global_band_track(
     }
     #[cfg(test)]
     super::config::counters::count_band_tracking();
-    let _dim = k_mesh.len();
+    let (bands, orbitals) = eigenvectors[0].dim();
+    let mut packed = vec![Complex::<[f64; LANES]>::default(); bands.div_ceil(LANES) * orbitals];
+    let mut overlap = Array2::zeros((bands, bands));
+    let mut assigned = vec![false; bands];
+    let mut rows = vec![(0, 0.0); bands];
+    let mut permutation = vec![0; bands];
     let mut visited = vec![false; nk];
     let mut queue = std::collections::VecDeque::new();
     visited[0] = true;
     queue.push_back(0usize);
 
     while let Some(current) = queue.pop_front() {
-        let neighbours = neighbour_indices(current, k_mesh);
-        for &nb in &neighbours {
+        for nb in neighbour_indices(current, k_mesh) {
             if visited[nb] {
                 continue;
             }
-            let mut ov_sum: Option<Array2<f64>> = None;
+            // Reuse this snapshot for all visited neighbours, then to
+            // permute the rows in place without clobbering later sources.
+            pack_bands(&eigenvectors[nb], &mut packed);
+            overlap.fill(0.0);
             let mut n_contrib = 0usize;
-            for &vn in &neighbour_indices(nb, k_mesh) {
-                if !visited[vn] {
-                    continue;
+            for vn in neighbour_indices(nb, k_mesh) {
+                if visited[vn] {
+                    add_overlaps(&eigenvectors[vn], &packed, &mut overlap);
+                    n_contrib += 1;
                 }
-                let ov = build_overlap_matrix(&eigenvectors[vn], &eigenvectors[nb]);
-                if let Some(ref mut s) = ov_sum {
-                    *s += &ov;
-                } else {
-                    ov_sum = Some(ov);
+            }
+            // The visited parent is always one of these neighbours.
+            debug_assert!(n_contrib > 0);
+            overlap /= n_contrib as f64;
+            greedy_assign(&overlap, &mut assigned, &mut rows, &mut permutation);
+            for (i, &j) in permutation.iter().enumerate() {
+                if i != j {
+                    let start = j / LANES * orbitals;
+                    for (value, src) in eigenvectors[nb].row_mut(i).iter_mut().zip(&packed[start..])
+                    {
+                        *value = Complex::new(src.re[j % LANES], src.im[j % LANES]);
+                    }
                 }
-                n_contrib += 1;
             }
-            if let Some(ov) = ov_sum {
-                let ov_avg = ov / n_contrib as f64;
-                let p = greedy_assign(&ov_avg);
-                eigenvectors[nb] = eigenvectors[nb].select(Axis(0), &p);
-                permute_data(nb, &p);
-            }
+            permute_data(nb, &permutation);
             visited[nb] = true;
             queue.push_back(nb);
         }
     }
 }
 
-fn neighbour_indices(i: usize, k_mesh: &[usize]) -> Vec<usize> {
-    // Intentionally non-periodic: `global_band_track` builds one connected
-    // spanning tree through the interior of the mesh. The simplex builders
-    // later wrap around cell boundaries, but direct wrap-around eigenvector
-    // overlap in the BFS was found to reduce tracking robustness in the
-    // energy-cut Hall tests.
-    let dim = k_mesh.len();
-    let mut out = Vec::new();
-    if dim == 1 {
-        let nx = k_mesh[0];
-        let ix = i as isize;
-        for dx in [-1isize, 1] {
-            let jx = ix + dx;
-            if jx >= 0 && jx < nx as isize {
-                out.push(jx as usize);
-            }
+fn neighbour_indices(i: usize, k_mesh: &[usize]) -> impl Iterator<Item = usize> {
+    // Nonperiodic BFS: only the subsequent simplex construction wraps the mesh.
+    // Preserve visit order (+x, -x, +y, -y, +z, -z; -x then +x in 1D).
+    let mut neighbours = [None; 6];
+    let mut stride = 1;
+    for (axis, &size) in k_mesh.iter().enumerate().rev() {
+        let coord = (i / stride) % size;
+        if coord + 1 < size {
+            neighbours[2 * axis] = Some(i + stride);
         }
-    } else if dim == 2 {
-        let (nx, ny) = (k_mesh[0], k_mesh[1]);
-        let ix = i / ny;
-        let iy = i % ny;
-        for &(dx, dy) in &[(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
-            let jx = ix as isize + dx;
-            let jy = iy as isize + dy;
-            if jx >= 0 && jx < nx as isize && jy >= 0 && jy < ny as isize {
-                out.push((jx as usize) * ny + (jy as usize));
-            }
+        if coord > 0 {
+            neighbours[2 * axis + 1] = Some(i - stride);
         }
-    } else {
-        let (nx, ny, nz) = (k_mesh[0], k_mesh[1], k_mesh[2]);
-        let ix = i / (ny * nz);
-        let rem = i % (ny * nz);
-        let iy = rem / nz;
-        let iz = rem % nz;
-        for &(dx, dy, dz) in &[
-            (1isize, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ] {
-            let jx = ix as isize + dx;
-            let jy = iy as isize + dy;
-            let jz = iz as isize + dz;
-            if jx >= 0
-                && jx < nx as isize
-                && jy >= 0
-                && jy < ny as isize
-                && jz >= 0
-                && jz < nz as isize
-            {
-                out.push((jx as usize) * ny * nz + (jy as usize) * nz + (jz as usize));
-            }
-        }
+        stride *= size;
     }
-    out
+    if k_mesh.len() == 1 {
+        neighbours.swap(0, 1);
+    }
+    neighbours.into_iter().flatten()
 }
 
 // ── Simplex builders (zero-clone, borrow from `all_pts`) ────────────────
@@ -441,10 +438,12 @@ mod tests {
         original: &VertexKernel,
         permutation: &[usize; 3],
     ) {
-        // Independent index lookups, not the production permutation helper.
+        // Compare against independent gathers, not the production helper.
         let diagonal = |values: &Array1<f64>| Array1::from_shape_fn(3, |n| values[permutation[n]]);
         let matrix = |values: &Array2<Complex<f64>>| {
-            Array2::from_shape_fn((3, 3), |(n, m)| values[[permutation[n], permutation[m]]])
+            values
+                .select(Axis(0), permutation)
+                .select(Axis(1), permutation)
         };
         assert_eq!(actual.band, diagonal(&original.band));
         assert_eq!(actual.k_ab, matrix(&original.k_ab));
@@ -459,6 +458,50 @@ mod tests {
             (None, None) => {}
             _ => panic!("nonlinear payload presence changed"),
         }
+    }
+
+    #[test]
+    fn packed_overlaps_preserve_scalar_order_for_strided_complex_rows() {
+        for n in [1, 2, 4, 5, 6, 17, 18] {
+            let a = Array2::from_shape_fn((n, n), |(i, j)| {
+                let t = (i * n + j) as f64 / 13.;
+                Complex::new(t.sin(), t.cos())
+            });
+            let b = a.clone().reversed_axes().slice_move(s![..;-1, ..]);
+            let mut packed = vec![Complex::default(); n.div_ceil(LANES) * n];
+            let mut actual = Array2::zeros((n, n));
+            let mut expected = Array2::<f64>::zeros((n, n));
+            for (reference, other) in [(&a, &b), (&b, &a), (&a, &a)] {
+                pack_bands(other, &mut packed);
+                add_overlaps(reference, &packed, &mut actual);
+                for ((i, j), value) in expected.indexed_iter_mut() {
+                    let mut sum = Complex::<f64>::default();
+                    for k in 0..n {
+                        sum += reference[[i, k]].conj() * other[[j, k]];
+                    }
+                    *value += sum.norm_sqr();
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn tracking_keeps_neighbour_and_greedy_tie_order() {
+        assert!(neighbour_indices(1, &[3]).eq([0, 2]));
+        assert!(neighbour_indices(5, &[3, 4]).eq([9, 1, 6, 4]));
+        assert!(neighbour_indices(13, &[3; 3]).eq([22, 4, 16, 10, 14, 12]));
+        assert!(neighbour_indices(0, &[1, 2, 3]).eq([3, 1]));
+        let mut rows = [(0, 0.); 32];
+        let mut assigned = [true; 32];
+        let mut perm = [usize::MAX; 32];
+        // All rows compete for the leftmost free column. Odd rows win, with
+        // equal scores broken by row index, even after reusing the workspace.
+        let weights = Array2::from_shape_fn((32, 32), |(i, _)| if i % 2 == 1 { 0.5 } else { 0.25 });
+        greedy_assign(&weights, &mut assigned, &mut rows, &mut perm);
+        assert_eq!(perm, std::array::from_fn(|i| i / 2 + (1 - i % 2) * 16));
+        greedy_assign(&Array2::ones((32, 32)), &mut assigned, &mut rows, &mut perm);
+        assert_eq!(perm, std::array::from_fn(|i| i));
     }
 
     #[test]
