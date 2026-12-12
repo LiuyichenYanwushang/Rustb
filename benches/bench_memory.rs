@@ -391,4 +391,15 @@ fn main() {
         model.response(&params).optical_tensor(eta).unwrap();
         report!(name, model.response(&params).optical_tensor(eta));
     }
+
+    model
+        .response(&intrinsic)
+        .extrinsic_hall(directions3, eta, None, FieldSymmetry::Ordered)
+        .unwrap();
+    report!(
+        "extrinsic_energy_cut_2d_mu16",
+        model
+            .response(&intrinsic)
+            .extrinsic_hall(directions3, eta, None, FieldSymmetry::Ordered)
+    );
 }

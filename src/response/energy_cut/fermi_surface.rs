@@ -5,8 +5,7 @@ use num_complex::Complex;
 use rayon::prelude::*;
 
 use super::{
-    ENERGY_CUT_EPS, ThermalQuadrature, fixed_coords_to_array2, tet_vol_from_pts,
-    thermal_quadrature, triangle_area,
+    ENERGY_CUT_EPS, ThermalQuadrature, tet_vol_from_pts, thermal_quadrature, triangle_area,
 };
 use crate::response::kernel::{
     IntrinsicTerm, eval_berry_complex_at_lam_buf, intrinsic_g3, prepare_intrinsic_row,
@@ -20,17 +19,12 @@ use crate::response::types::{SIMPLEX_GAP_TOL, TrackedSimplex, VertexKernel};
 /// Squared length and endpoint barycentrics of the cut segment. An edge
 /// through a vertex can report that vertex twice, but a line has at most
 /// two distinct endpoints on a nondegenerate triangle.
-fn line_segment(coords: &Array2<f64>, energy_v: [f64; 3], energy: f64) -> (f64, [[f64; 3]; 2]) {
+fn line_segment(xy: &[[f64; 3]; 3], energy_v: [f64; 3], energy: f64) -> (f64, [[f64; 3]; 2]) {
     let mut first = None::<([f64; 2], [f64; 3])>;
     let mut segment = (0.0, [[0.0; 3]; 2]);
     if !energy.is_finite() || energy_v.iter().any(|e| !e.is_finite()) {
         return (f64::NAN, [[f64::NAN; 3]; 2]);
     }
-    let xy = [
-        [coords[[0, 0]], coords[[0, 1]]],
-        [coords[[1, 0]], coords[[1, 1]]],
-        [coords[[2, 0]], coords[[2, 1]]],
-    ];
     for (i, j) in [(0, 1), (1, 2), (2, 0)] {
         let (ei, ej) = (energy_v[i], energy_v[j]);
         // Test the original bracket before division. Clamping a near miss
@@ -73,7 +67,7 @@ fn line_segment(coords: &Array2<f64>, energy_v: [f64; 3], energy: f64) -> (f64, 
 
 #[test]
 fn line_cut_near_a_vertex_rejects_spurious_edges() {
-    let coords = ndarray::array![[0., 0.], [0.5, 0.], [0., 0.5]];
+    let coords = [[0., 0., 0.], [0.5, 0., 0.], [0., 0.5, 0.]];
     for (middle, mu) in [(1., 1. - 4e-12), (1e-11, 2e-12)] {
         let (length2, [a, b]) = line_segment(&coords, [0., middle, 10.], mu);
         // The second edge clamps to vertex 1. The true endpoints are on
@@ -98,7 +92,7 @@ fn line_cut_near_a_vertex_rejects_spurious_edges() {
 /// Uses 2‑point Gauss‑Legendre quadrature along the line segment, with
 /// barycentric interpolation of $K^{ab}_{nm}$, $E_m$, and $v^c_n$.
 pub(super) fn kquad_line_cut_dipole(
-    coords: &Array2<f64>,
+    coords: &[[f64; 3]; 3],
     energy_v: [f64; 3],
     bands: &[&[f64]],
     kmats: &[&Array2<Complex<f64>>],
@@ -116,9 +110,7 @@ pub(super) fn kquad_line_cut_dipole(
     }
 
     // |∇E|
-    let (x0, y0) = (coords[[0, 0]], coords[[0, 1]]);
-    let (x1, y1) = (coords[[1, 0]], coords[[1, 1]]);
-    let (x2, y2) = (coords[[2, 0]], coords[[2, 1]]);
+    let [[x0, y0, _], [x1, y1, _], [x2, y2, _]] = *coords;
     let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if !det.is_finite() {
         return f64::NAN;
@@ -180,20 +172,75 @@ pub(super) fn kquad_line_cut_dipole(
     }
 }
 
-/// The same ordered midpoint rule applies to line and surface cuts.
-fn thermal_cut(
+/// Line and surface cuts vanish outside the closed vertex energy range.
+/// Keep endpoints (an entire edge may lie there) and the original node order.
+fn thermal_cut<const NV: usize>(
     thermal: Option<&ThermalQuadrature>,
     mu: f64,
+    energies: [f64; NV],
     mut cut: impl FnMut(f64) -> f64,
 ) -> f64 {
     let Some(thermal) = thermal else {
         return cut(mu);
     };
+    let mut nodes = thermal.nodes.as_slice();
+    let first = mu + nodes[0].0;
+    let last = mu + nodes[nodes.len() - 1].0;
+    // Positive beta gives sorted shifts, possibly repeated after rounding.
+    // Compare the actual shifted energies, not shift vs. a rounded (E - mu).
+    // Nonfinite cuts must still reach the geometry checks.
+    if first.is_finite() && last.is_finite() && energies.iter().all(|x| x.is_finite()) {
+        let lo = energies.into_iter().fold(f64::INFINITY, f64::min);
+        let hi = energies.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        if last < lo || first > hi {
+            return 0.0;
+        }
+        if first < lo {
+            nodes = &nodes[nodes.partition_point(|&(shift, _)| mu + shift < lo)..];
+        }
+        if last > hi {
+            nodes = &nodes[..nodes.partition_point(|&(shift, _)| mu + shift <= hi)];
+        }
+    }
     let mut sum = 0.0;
-    for &(shift, weight) in &thermal.nodes {
+    for &(shift, weight) in nodes {
         sum += weight * cut(mu + shift);
     }
     sum
+}
+
+#[test]
+fn thermal_cut_keeps_rounded_endpoints_and_propagates_overflow() {
+    // A large offset rounds several distinct shifts to the same endpoint.
+    // Comparing shift with lo - mu or hi - mu would drop some of them.
+    let mu = (1_u64 << 53) as f64;
+    let rule = thermal_quadrature(0.25).unwrap();
+    let hi = mu.next_up();
+    let mut visits = Vec::new();
+    let got = thermal_cut(Some(&rule), mu, [hi, mu, hi], |e| {
+        visits.push(e);
+        e - mu + 1.
+    });
+    let mut expected = 0.;
+    let mut active = Vec::new();
+    for (shift, weight) in rule.nodes {
+        let e = mu + shift;
+        if (mu..=hi).contains(&e) {
+            active.push(e);
+            expected += weight * (e - mu + 1.);
+        }
+    }
+    assert!(active.len() > 2 && active.len() < rule.nodes.len());
+    assert_eq!(visits, active);
+    assert_eq!(got.to_bits(), expected.to_bits());
+    // The bracket lies between consecutive nodes.
+    assert_eq!(
+        thermal_cut(Some(&rule), 0., [0.; 4], |_| unreachable!()),
+        0.
+    );
+    assert!(thermal_cut(Some(&rule), 42., [0., 1., f64::NAN], |_| f64::NAN).is_nan());
+    let wide = thermal_quadrature(f64::MAX).unwrap();
+    assert!(thermal_cut(Some(&wide), 0., [0.; 4], |e| e * 0.).is_nan());
 }
 
 /// K‑quadrature dipole accumulator (zero-clone, borrows simplex vertices).
@@ -203,10 +250,10 @@ pub(super) fn accumulate_triangle_dipole_kquad(
     mu: &Array1<f64>,
     thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
+    e_buf: &mut [f64],
+    k_buf: &mut [Complex<f64>],
 ) {
-    let coords = fixed_coords_to_array2(&sim.coords);
-
-    let area = triangle_area(&coords);
+    let area = triangle_area(&sim.coords);
     if area < ENERGY_CUT_EPS {
         return;
     }
@@ -220,22 +267,25 @@ pub(super) fn accumulate_triangle_dipole_kquad(
     let bands = sim.vertices.map(|v| v.band.as_slice().unwrap());
     let kmats = sim.vertices.map(|v| &v.k_ab);
     let vdiags = nonlinear.map(|n| n.vdiag.as_slice().unwrap());
-    let mut e_buf = vec![0.0f64; nsta];
-    let mut k_buf = vec![Complex::new(0.0, 0.0); nsta];
     for n in 0..nsta {
-        let e_v = [
-            sim.vertices[0].band[n],
-            sim.vertices[1].band[n],
-            sim.vertices[2].band[n],
-        ];
+        let e_v = sim.vertices.map(|v| v.band[n]);
         let vdiag_v = [vdiags[0][n], vdiags[1][n], vdiags[2][n]];
 
         for im in 0..mu.len() {
             acc[im] += volume_scale
-                * thermal_cut(thermal, mu[im], |energy| {
+                * thermal_cut(thermal, mu[im], e_v, |energy| {
                     kquad_line_cut_dipole(
-                        &coords, e_v, &bands, &kmats, vdiag_v, energy, eta, n, nsta, &mut e_buf,
-                        &mut k_buf,
+                        &sim.coords,
+                        e_v,
+                        &bands,
+                        &kmats,
+                        vdiag_v,
+                        energy,
+                        eta,
+                        n,
+                        nsta,
+                        e_buf,
+                        k_buf,
                     )
                 });
         }
@@ -272,11 +322,19 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
     let inv_nx = 1.0 / nx as f64;
     let inv_ny = 1.0 / ny as f64;
     let n_mu = mu.len();
+    let nsta = all_pts.first().map_or(0, |v| v.band.len());
     let (acc, unsafe_count) = (0..nx * ny)
         .into_par_iter()
         .fold(
-            || (Array1::<f64>::zeros(n_mu), 0usize),
-            |(mut local_acc, mut local_us), idx| {
+            || {
+                (
+                    Array1::<f64>::zeros(n_mu),
+                    0usize,
+                    vec![0.; nsta],
+                    vec![Complex::default(); nsta],
+                )
+            },
+            |(mut local_acc, mut local_us, mut e_buf, mut k_buf), idx| {
                 let iy = idx % ny;
                 let ix = idx / ny;
                 let sims = build_triangles_2d_diagavg(ix, iy, nx, ny, inv_nx, inv_ny, all_pts);
@@ -290,11 +348,14 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
                         mu,
                         thermal.as_ref(),
                         &mut local_acc,
+                        &mut e_buf,
+                        &mut k_buf,
                     );
                 }
-                (local_acc, local_us)
+                (local_acc, local_us, e_buf, k_buf)
             },
         )
+        .map(|(acc, count, _, _)| (acc, count))
         .reduce(
             || (Array1::zeros(n_mu), 0),
             |(mut a1, u1), (a2, u2)| {
@@ -312,7 +373,7 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
 /// $Q^{ab;c}_n = 2 v^c_n G^{ab}_n - \frac12(v^a_n G^{bc}_n + v^b_n G^{ac}_n)$
 /// along the $E_n=\mu$ line.
 fn kquad_line_cut_intrinsic(
-    coords: &Array2<f64>,
+    coords: &[[f64; 3]; 3],
     energy_v: [f64; 3],
     row: &[[IntrinsicTerm; 3]],
     vdiag_c: [f64; 3],
@@ -372,10 +433,9 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
     mu: &Array1<f64>,
     thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
+    row: &mut Vec<[IntrinsicTerm; 3]>,
 ) {
-    let coords = fixed_coords_to_array2(&sim.coords);
-
-    let area = triangle_area(&coords);
+    let area = triangle_area(&sim.coords);
     if area < ENERGY_CUT_EPS {
         return;
     }
@@ -385,7 +445,6 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
     let nonlinear = sim
         .vertices
         .map(|v| v.nonlinear.as_ref().expect("nonlinear primitives required"));
-    let mut row = Vec::new();
 
     for n in 0..nsta {
         let e_v = sim.vertices.map(|v| v.band[n]);
@@ -396,10 +455,7 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
         let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
 
         // Precompute |∇E| once per band.
-        let c = &coords;
-        let (x0, y0) = (c[[0, 0]], c[[0, 1]]);
-        let (x1, y1) = (c[[1, 0]], c[[1, 1]]);
-        let (x2, y2) = (c[[2, 0]], c[[2, 1]]);
+        let [[x0, y0, _], [x1, y1, _], [x2, y2, _]] = sim.coords;
         let det_grad = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
         if det_grad.abs() < ENERGY_CUT_EPS {
             continue;
@@ -425,12 +481,20 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
         if start >= end {
             continue;
         }
-        prepare_intrinsic_row(sim.vertices, n, &mut row);
+        prepare_intrinsic_row(sim.vertices, n, row);
         for im in start..end {
             acc[im] += volume_scale
-                * thermal_cut(thermal, mu[im], |energy| {
+                * thermal_cut(thermal, mu[im], e_v, |energy| {
                     kquad_line_cut_intrinsic(
-                        &coords, e_v, &row, vc_v, va_v, vb_v, energy, n, grad_norm,
+                        &sim.coords,
+                        e_v,
+                        row,
+                        vc_v,
+                        va_v,
+                        vb_v,
+                        energy,
+                        n,
+                        grad_norm,
                     )
                 });
         }
@@ -459,17 +523,24 @@ pub(crate) fn integrate_intrinsic_cut_2d(
     let acc = (0..nx * ny)
         .into_par_iter()
         .fold(
-            || Array1::<f64>::zeros(n_mu),
-            |mut local_acc, idx| {
+            || (Array1::<f64>::zeros(n_mu), Vec::new()),
+            |(mut local_acc, mut row), idx| {
                 let iy = idx % ny;
                 let ix = idx / ny;
                 let sims = build_triangles_2d_diagavg(ix, iy, nx, ny, inv_nx, inv_ny, all_pts);
                 for sim in &sims {
-                    accumulate_triangle_intrinsic_kquad(sim, mu, thermal.as_ref(), &mut local_acc);
+                    accumulate_triangle_intrinsic_kquad(
+                        sim,
+                        mu,
+                        thermal.as_ref(),
+                        &mut local_acc,
+                        &mut row,
+                    );
                 }
-                local_acc
+                (local_acc, row)
             },
         )
+        .map(|(acc, _)| acc)
         .reduce(
             || Array1::zeros(n_mu),
             |mut a, b| {
@@ -485,19 +556,10 @@ pub(crate) fn integrate_intrinsic_cut_2d(
 
 /// Gradient $\nabla E$ (3D) computed from tetrahedron vertex coordinates
 /// and energies.  Returns `(gx, gy, gz, |∇E|)`.
-pub(super) fn energy_gradient_3d(coords: &Array2<f64>, de: [f64; 3]) -> (f64, f64, f64, f64) {
-    let x0 = coords[[0, 0]];
-    let y0 = coords[[0, 1]];
-    let z0 = coords[[0, 2]];
-    let dx1 = coords[[1, 0]] - x0;
-    let dy1 = coords[[1, 1]] - y0;
-    let dz1 = coords[[1, 2]] - z0;
-    let dx2 = coords[[2, 0]] - x0;
-    let dy2 = coords[[2, 1]] - y0;
-    let dz2 = coords[[2, 2]] - z0;
-    let dx3 = coords[[3, 0]] - x0;
-    let dy3 = coords[[3, 1]] - y0;
-    let dz3 = coords[[3, 2]] - z0;
+pub(super) fn energy_gradient_3d(coords: &[[f64; 3]; 4], de: [f64; 3]) -> (f64, f64, f64, f64) {
+    let [x0, y0, z0] = coords[0];
+    let [[dx1, dy1, dz1], [dx2, dy2, dz2], [dx3, dy3, dz3]] =
+        [coords[1], coords[2], coords[3]].map(|[x, y, z]| [x - x0, y - y0, z - z0]);
     // J = [dr1, dr2, dr3] as columns; solve J^T · grad = de
     // Cramer's rule for 3×3
     let det = dx1 * (dy2 * dz3 - dz2 * dy3) - dy1 * (dx2 * dz3 - dz2 * dx3)
@@ -530,16 +592,15 @@ pub(super) fn energy_gradient_3d(coords: &Array2<f64>, de: [f64; 3]) -> (f64, f6
 
 /// Find the intersection polygon of the $E=\mu$ plane with a tetrahedron.
 /// Returns vertices as barycentric coordinates in the original tet.
-pub(super) fn tet_plane_intersection(energy_v: [f64; 4], mu: f64) -> ([[f64; 4]; 4], usize) {
-    let eps = 1e-12;
+pub(super) fn tet_plane_intersection(
+    energy_v: [f64; 4],
+    [a, b, c, d]: [usize; 4],
+    mu: f64,
+) -> ([[f64; 4]; 4], usize) {
+    let eps = ENERGY_CUT_EPS;
     if !mu.is_finite() || energy_v.iter().any(|e| !e.is_finite()) {
         return ([[f64::NAN; 4]; 4], 3);
     }
-
-    // Sort by energy
-    let mut idx: [usize; 4] = [0, 1, 2, 3];
-    idx.sort_by(|&i, &j| energy_v[i].partial_cmp(&energy_v[j]).unwrap());
-    let (a, b, c, d) = (idx[0], idx[1], idx[2], idx[3]);
 
     if mu <= energy_v[a] + eps || mu >= energy_v[d] - eps {
         return ([[0.0f64; 4]; 4], 0);
@@ -579,25 +640,17 @@ pub(super) fn tet_plane_intersection(energy_v: [f64; 4], mu: f64) -> ([[f64; 4];
 
 /// Area of a polygon in 3D defined by barycentric vertices.
 /// Triangulates by fan from vertex 0.
-fn polygon_area_3d(coords: &Array2<f64>, verts: &[[f64; 4]]) -> f64 {
+fn polygon_area_3d(coords: &[[f64; 3]; 4], verts: &[[f64; 4]]) -> f64 {
     if verts.len() < 3 {
         return 0.0;
     }
     let to_xyz = |lam: &[f64; 4]| -> [f64; 3] {
-        [
-            lam[0] * coords[[0, 0]]
-                + lam[1] * coords[[1, 0]]
-                + lam[2] * coords[[2, 0]]
-                + lam[3] * coords[[3, 0]],
-            lam[0] * coords[[0, 1]]
-                + lam[1] * coords[[1, 1]]
-                + lam[2] * coords[[2, 1]]
-                + lam[3] * coords[[3, 1]],
-            lam[0] * coords[[0, 2]]
-                + lam[1] * coords[[1, 2]]
-                + lam[2] * coords[[2, 2]]
-                + lam[3] * coords[[3, 2]],
-        ]
+        std::array::from_fn(|d| {
+            lam[0] * coords[0][d]
+                + lam[1] * coords[1][d]
+                + lam[2] * coords[2][d]
+                + lam[3] * coords[3][d]
+        })
     };
     let v0 = to_xyz(&verts[0]);
     let mut area = 0.0;
@@ -637,8 +690,9 @@ fn combine_bary_3d(alpha: &[f64; 3], lam: &[[f64; 4]]) -> [f64; 4] {
 /// K‑quadrature surface integral for intrinsic NLH over the $E=\mu$ plane
 /// intersection with one tetrahedron.
 pub(super) fn kquad_surface_cut_intrinsic(
-    coords: &Array2<f64>,
+    coords: &[[f64; 3]; 4],
     energy_v: [f64; 4],
+    order: [usize; 4],
     row: &[[IntrinsicTerm; 4]],
     vdiag_c: [f64; 4],
     vdiag_a: [f64; 4],
@@ -647,7 +701,7 @@ pub(super) fn kquad_surface_cut_intrinsic(
     n: usize,
     grad_norm: f64,
 ) -> f64 {
-    let (verts, n_verts) = tet_plane_intersection(energy_v, mu);
+    let (verts, n_verts) = tet_plane_intersection(energy_v, order, mu);
     if verts.iter().flatten().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
@@ -714,25 +768,19 @@ pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
     mu: &Array1<f64>,
     thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
+    row: &mut Vec<[IntrinsicTerm; 4]>,
 ) {
-    let coords = fixed_coords_to_array2(&sim.coords);
-
-    let _vol = tet_vol_from_pts(
-        [sim.coords[0][0], sim.coords[0][1], sim.coords[0][2]],
-        [sim.coords[1][0], sim.coords[1][1], sim.coords[1][2]],
-        [sim.coords[2][0], sim.coords[2][1], sim.coords[2][2]],
-        [sim.coords[3][0], sim.coords[3][1], sim.coords[3][2]],
-    );
-    if _vol < ENERGY_CUT_EPS {
+    let [a, b, c, d] = sim.coords;
+    let volume = tet_vol_from_pts(a, b, c, d);
+    if volume < ENERGY_CUT_EPS {
         return;
     }
-    let volume_scale = sim.volume / _vol;
+    let volume_scale = sim.volume / volume;
     let nsta = sim.vertices[0].band.len();
 
     let nonlinear = sim
         .vertices
         .map(|v| v.nonlinear.as_ref().expect("nonlinear primitives required"));
-    let mut row = Vec::new();
 
     for n in 0..nsta {
         let e_v = sim.vertices.map(|v| v.band[n]);
@@ -744,7 +792,7 @@ pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
 
         // Precompute |∇E| once per band (same for all μ).
         let de = [e_v[1] - e_v[0], e_v[2] - e_v[0], e_v[3] - e_v[0]];
-        let (_, _, _, grad_norm) = energy_gradient_3d(&coords, de);
+        let (_, _, _, grad_norm) = energy_gradient_3d(&sim.coords, de);
         if grad_norm < ENERGY_CUT_EPS {
             continue;
         }
@@ -756,12 +804,27 @@ pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
         if start >= end {
             continue;
         }
-        prepare_intrinsic_row(sim.vertices, n, &mut row);
+        // Every plane for this band has the same stable vertex order. Keep
+        // equal energies (including signed zeros) in their original order.
+        let mut order = [0, 1, 2, 3];
+        if e_v.iter().all(|e| e.is_finite()) {
+            order.sort_by(|&i, &j| e_v[i].partial_cmp(&e_v[j]).unwrap());
+        }
+        prepare_intrinsic_row(sim.vertices, n, row);
         for im in start..end {
             acc[im] += volume_scale
-                * thermal_cut(thermal, mu[im], |energy| {
+                * thermal_cut(thermal, mu[im], e_v, |energy| {
                     kquad_surface_cut_intrinsic(
-                        &coords, e_v, &row, vc_v, va_v, vb_v, energy, n, grad_norm,
+                        &sim.coords,
+                        e_v,
+                        order,
+                        row,
+                        vc_v,
+                        va_v,
+                        vb_v,
+                        energy,
+                        n,
+                        grad_norm,
                     )
                 });
         }
@@ -791,8 +854,8 @@ pub(crate) fn integrate_intrinsic_cut_3d(
     let acc = (0..nx * ny * nz)
         .into_par_iter()
         .fold(
-            || Array1::<f64>::zeros(n_mu),
-            |mut local_acc, idx| {
+            || (Array1::<f64>::zeros(n_mu), Vec::new()),
+            |(mut local_acc, mut row), idx| {
                 let iz = idx % nz;
                 let iy = (idx / nz) % ny;
                 let ix = idx / (ny * nz);
@@ -805,11 +868,13 @@ pub(crate) fn integrate_intrinsic_cut_3d(
                         mu,
                         thermal.as_ref(),
                         &mut local_acc,
+                        &mut row,
                     );
                 }
-                local_acc
+                (local_acc, row)
             },
         )
+        .map(|(acc, _)| acc)
         .reduce(
             || Array1::zeros(n_mu),
             |mut a, b| {

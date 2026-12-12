@@ -739,6 +739,7 @@ fn bench_response_paths(c: &mut Criterion) {
     let eta = 0.05;
     let xy = [[1.0, 0.0], [0.0, 1.0]];
     let xxy = [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let xy_diag = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
 
     for (label, mu_ev) in [
         ("fixed_mu", Sampling::Fixed(3.0)),
@@ -913,7 +914,7 @@ fn bench_response_paths(c: &mut Criterion) {
                     spinful
                         .response(black_box(&params))
                         .extrinsic_hall(
-                            [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                            xy_diag,
                             eta,
                             Some(SpinDirection::Z),
                             FieldSymmetry::Symmetrized,
@@ -959,39 +960,51 @@ fn bench_response_paths(c: &mut Criterion) {
         b.iter(|| {
             medium
                 .response(black_box(&intrinsic_cut))
-                .intrinsic_hall([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+                .intrinsic_hall(xy_diag)
                 .unwrap()
         })
     });
-
-    let intrinsic_3d_model = build_intrinsic_3d();
-    let intrinsic_3d = Parameters {
-        conditions: Conditions {
-            t_kelvin: Sampling::Fixed(0.0),
-            mu_ev: Sampling::Values(Array1::linspace(0.6, 3.0, 16)),
-            omega_ev: Sampling::Fixed(0.0),
-        },
-        kmesh: [8, 8, 8],
-        integration: Integration::EnergyCut,
-    };
-    group.bench_function("hall_energy_cut_3d_2/mu16", |b| {
-        b.iter(|| {
-            intrinsic_3d_model
-                .response(black_box(&intrinsic_3d))
-                .hall([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], eta, None)
-                .unwrap()
-        })
-    });
-    group.bench_function("intrinsic_cut_3d_2/mu16", |b| {
+    group.bench_function("extrinsic_cut_2d_18/mu16", |b| {
         b.iter(|| {
             black_box(
-                intrinsic_3d_model
-                    .response(black_box(&intrinsic_3d))
-                    .intrinsic_hall([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+                medium
+                    .response(black_box(&intrinsic_cut))
+                    .extrinsic_hall(xy_diag, eta, None, FieldSymmetry::Ordered)
                     .unwrap(),
             )
         })
     });
+
+    let intrinsic_3d_model = build_intrinsic_3d();
+    for (label, t_kelvin, kmesh) in [("mu16", 0.0, [8, 8, 8]), ("thermal_mu16", 450.0, [3, 4, 3])] {
+        let intrinsic_3d = Parameters {
+            conditions: Conditions {
+                t_kelvin: Sampling::Fixed(t_kelvin),
+                mu_ev: Sampling::Values(Array1::linspace(0.6, 3.0, 16)),
+                omega_ev: Sampling::Fixed(0.0),
+            },
+            kmesh,
+            integration: Integration::EnergyCut,
+        };
+        group.bench_function(format!("hall_energy_cut_3d_2/{label}"), |b| {
+            b.iter(|| {
+                intrinsic_3d_model
+                    .response(black_box(&intrinsic_3d))
+                    .hall([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], eta, None)
+                    .unwrap()
+            })
+        });
+        group.bench_function(format!("intrinsic_cut_3d_2/{label}"), |b| {
+            b.iter(|| {
+                black_box(
+                    intrinsic_3d_model
+                        .response(black_box(&intrinsic_3d))
+                        .intrinsic_hall([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+                        .unwrap(),
+                )
+            })
+        });
+    }
     group.finish();
 }
 
