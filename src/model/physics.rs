@@ -160,6 +160,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
         }
         let nproj = directions.nrows();
         check_array_size::<f64>(&[nproj, DIM])?;
+        if nproj == 0 {
+            // Return H directly; an empty velocity slice would retain its GEMM buffer.
+            let h = self.eval_hamiltonian(model, gauge)?;
+            let (nk, n, _) = h.dim();
+            return Ok((Array4::zeros((nk, 0, n, n)), h));
+        }
         model.validate_bloch_input(self.points, nproj)?;
         if directions.iter().any(|x| !x.is_finite()) {
             return Err(TbError::Other(
@@ -198,15 +204,18 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
     }
 }
 
+/// Gauge a freshly assembled Bloch or projected position block in place.
 pub(crate) fn apply_atom_gauge(
     mut matrix: ArrayViewMut2<'_, Complex<f64>>,
-    phases: &Array1<Complex<f64>>,
+    phases: &[Complex<f64>],
 ) {
-    for (i, mut row) in matrix.outer_iter_mut().enumerate() {
-        let left = phases[i].conj();
-        Zip::from(&mut row)
-            .and(phases)
-            .for_each(|value, &right| *value *= left * right);
+    assert_eq!(matrix.dim(), (phases.len(), phases.len()));
+    for (mut row, phase) in matrix.outer_iter_mut().zip(phases) {
+        let left = phase.conj();
+        let row = row.as_slice_mut().expect("contiguous Bloch row");
+        for (value, &right) in row.iter_mut().zip(phases) {
+            *value *= left * right;
+        }
     }
 }
 
@@ -325,14 +334,15 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         points: &ArrayBase<S, Ix2>,
         gauge: Gauge,
     ) -> Array3<Complex<f64>> {
-        let phases = self.bloch_phases(points);
         let nsta = self.nsta();
-        let mut hams = fourier_sum(&phases.view(), &self.ham)
+        let mut hams = fourier_sum(&self.bloch_phases(points).view(), &self.ham)
             .into_shape_with_order((points.nrows(), nsta, nsta))
             .unwrap();
-        if matches!(gauge, Gauge::Atom) {
+        if matches!(gauge, Gauge::Atom) && points.nrows() != 0 {
+            let mut orbital_phases = vec![Complex::default(); nsta];
             for (k, ham) in points.outer_iter().zip(hams.outer_iter_mut()) {
-                apply_atom_gauge(ham, &self.orbital_phases(&k));
+                self.fill_orbital_phases(&k, &mut orbital_phases);
+                apply_atom_gauge(ham, &orbital_phases);
             }
         }
         hams
@@ -365,16 +375,18 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         })
     }
 
-    pub(crate) fn orbital_phases<S: Data<Elem = f64>>(
+    pub(crate) fn fill_orbital_phases<S: Data<Elem = f64>>(
         &self,
         k: &ArrayBase<S, Ix1>,
-    ) -> Array1<Complex<f64>> {
-        Array1::from_shape_fn(self.nsta(), |state| {
+        phases: &mut [Complex<f64>],
+    ) {
+        assert_eq!(phases.len(), self.nsta());
+        for (state, phase) in phases.iter_mut().enumerate() {
             let dot = (0..DIM)
                 .map(|axis| self.orb[[state, axis]] * k[axis])
                 .sum::<f64>();
-            Complex::new(0.0, 2.0 * PI * dot).exp()
-        })
+            *phase = Complex::new(0.0, 2.0 * PI * dot).exp();
+        }
     }
 
     /// Computes the density of states $\rho(E)$ using Gaussian smearing.
