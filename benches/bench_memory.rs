@@ -300,6 +300,9 @@ fn main() {
         integration: Integration::EnergyCut,
     };
 
+    let mesh = KMesh::new(kmesh).unwrap();
+    model.energies(on(&mesh).parallel()).unwrap();
+    model.eigenpairs(on(&mesh).parallel()).unwrap();
     model
         .response(&hall_direct)
         .hall(directions, eta, None)
@@ -365,5 +368,10 @@ fn main() {
     report!(
         "intrinsic_energy_cut_2d_mu16",
         model.response(&intrinsic).intrinsic_hall(directions3)
+    );
+    report!("energies_18sta_9x9", model.energies(on(&mesh).parallel()));
+    report!(
+        "eigenpairs_18sta_9x9",
+        model.eigenpairs(on(&mesh).parallel())
     );
 }

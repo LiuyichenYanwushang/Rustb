@@ -54,7 +54,7 @@ extern crate netlib_src as _src;
 
 use crate::error::{Result, TbError};
 use lapack::{zheev, zheevr, zheevx};
-use ndarray::{Array1, Array2, ArrayBase, Data, Ix2, ShapeBuilder};
+use ndarray::{Array1, Array2, ArrayBase, ArrayViewMut2, Data, Ix2};
 use ndarray_linalg::{EighInto, UPLO};
 use num_complex::Complex;
 
@@ -81,13 +81,29 @@ pub(crate) fn eigh_full<S: Data<Elem = Complex<f64>>>(
     uplo: UPLO,
 ) -> Result<(Array1<f64>, Array2<Complex<f64>>)> {
     let (n, data) = prepare_matrix(x, uplo)?;
-    if n == 0 {
-        return Ok((Array1::zeros(0), Array2::zeros((0, 0))));
+    let mut rows = Array2::from_shape_vec((n as usize, n as usize), data)?;
+    let energies = eigh_packed_rows(rows.view_mut(), uplo)?;
+    Ok((energies, rows))
+}
+
+/// The C-order ket output starts with a validated Hᵀ. Its transpose is a
+/// Fortran view of H that LAPACK overwrites with eigenvectors in columns.
+pub(crate) fn eigh_packed_rows(
+    rows: ArrayViewMut2<'_, Complex<f64>>,
+    uplo: UPLO,
+) -> Result<Array1<f64>> {
+    let n = lapack_dimension(rows.nrows())?;
+    if rows.nrows() != rows.ncols() || !rows.is_standard_layout() {
+        return Err(TbError::Other(
+            "expected square row-major ket storage".into(),
+        ));
     }
-    let column_major = Array2::from_shape_vec((n as usize, n as usize).f(), data)?;
-    let (energies, columns) = column_major.eigh_into(uplo)?;
-    check_finite_eigensolution(energies.iter(), columns.iter())?;
-    Ok((energies, columns.reversed_axes()))
+    if n == 0 {
+        return Ok(Array1::zeros(0));
+    }
+    let (energies, columns) = rows.reversed_axes().eigh_into(uplo)?;
+    check_finite_eigensolution(energies.iter(), columns.t().iter())?;
+    Ok(energies)
 }
 
 /// Compute selected eigenvalues and eigenvectors of a complex Hermitian matrix
@@ -507,43 +523,87 @@ where
     S: Data<Elem = Complex<f64>>,
 {
     let (n, mut a) = prepare_matrix(x, uplo)?;
-    if n == 0 {
-        return Ok(Array1::zeros(0));
-    }
     let mut w = vec![0.0; n as usize];
-    let _m = 0;
-    let mut info = 0;
-    // Workspace query
-    let mut work = vec![Complex::new(0.0, 0.0); 1 as usize];
-    let mut rwork = vec![0.0; (3 * n - 2) as usize];
-    let job1 = b'N'; // eigenvalues only
-    let job2 = match uplo {
-        UPLO::Upper => b'U',
-        UPLO::Lower => b'L',
-    };
+    EigvalshWorkspace::new(uplo).solve_packed(&mut a, &mut w)?;
+    Ok(Array1::from_vec(w))
+}
 
-    unsafe {
-        zheev(
-            job1, job2, n, &mut a, n, &mut w, &mut work, -1, &mut rwork, &mut info,
-        );
-    }
-    check_info("workspace query", info)?;
-    let lwork = work[0].re as i32;
-    work = vec![Complex::new(0.0, 0.0); lwork as usize];
+/// One ZHEEV workspace per serial k-point range. The optimal size depends on
+/// the matrix order and the selected triangle, not on the matrix entries.
+pub(crate) struct EigvalshWorkspace {
+    uplo: u8,
+    work: Vec<Complex<f64>>,
+    rwork: Vec<f64>,
+}
 
-    unsafe {
-        zheev(
-            job1, job2, n, &mut a, n, &mut w, &mut work, lwork, &mut rwork, &mut info,
-        );
+impl EigvalshWorkspace {
+    pub(crate) fn new(uplo: UPLO) -> Self {
+        Self {
+            uplo: match uplo {
+                UPLO::Upper => b'U',
+                UPLO::Lower => b'L',
+            },
+            work: Vec::new(),
+            rwork: Vec::new(),
+        }
     }
-    if info == 0 {
-        check_finite_eigensolution(w.iter(), std::iter::empty())?;
-        Ok(Array1::<f64>::from_vec(w))
-    } else {
-        Err(TbError::Lapack {
-            routine: "zheev",
-            info,
-        })
+
+    /// Overwrite a validated, column-major matrix, returning energies in `w`.
+    pub(crate) fn solve_packed(&mut self, a: &mut [Complex<f64>], w: &mut [f64]) -> Result<()> {
+        let n = lapack_dimension(w.len())?;
+        if w.len().checked_mul(w.len()) != Some(a.len()) {
+            return Err(TbError::Other("wrong packed Hamiltonian length".into()));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut info = 0;
+        let rlen = (3 * n - 2) as usize;
+        if self.rwork.len() != rlen || self.work.is_empty() {
+            self.work.clear();
+            self.rwork.resize(rlen, 0.0);
+            let mut query = [Complex::new(0.0, 0.0)];
+            // SAFETY: n > 0, lda = n, A and W have n² and n elements;
+            // RWORK has 3n-2 and a query writes only WORK(1).
+            unsafe {
+                zheev(
+                    b'N',
+                    self.uplo,
+                    n,
+                    a,
+                    n,
+                    w,
+                    &mut query,
+                    -1,
+                    &mut self.rwork,
+                    &mut info,
+                );
+            }
+            check_info("workspace query", info)?;
+            if !((2 * n - 1) as f64..=i32::MAX as f64).contains(&query[0].re) {
+                return Err(TbError::Other("invalid ZHEEV workspace length".into()));
+            }
+            self.work.resize(query[0].re as usize, Complex::default());
+        }
+        let lwork = self.work.len() as i32;
+        // SAFETY: as above, and WORK was sized for this n and UPLO with
+        // 2n-1 <= lwork <= i32::MAX. Both scratch arrays are exclusive.
+        unsafe {
+            zheev(
+                b'N',
+                self.uplo,
+                n,
+                a,
+                n,
+                w,
+                &mut self.work,
+                lwork,
+                &mut self.rwork,
+                &mut info,
+            );
+        }
+        check_info("zheev", info)?;
+        check_finite_eigensolution(w.iter(), std::iter::empty())
     }
 }
 
@@ -640,6 +700,36 @@ mod tests {
         }
         assert!(lapack_dimension(i32::MAX as usize).is_err());
         assert!(lapack_dimension(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn packed_solvers_check_storage_and_reuse_after_resizing() {
+        let c = Complex::new;
+        let mut solver = EigvalshWorkspace::new(UPLO::Upper);
+        assert!(
+            solver
+                .solve_packed(&mut [c(0., 0.); 3], &mut [0.; 2])
+                .is_err()
+        );
+        assert!(solver.solve_packed(&mut [c(0., 0.)], &mut []).is_err());
+        for (step, n) in [1, 3, 3, 0, 2, 1].into_iter().enumerate() {
+            let h = Array2::from_shape_fn((n, n), |(i, j)| {
+                let shift = if i == j { step } else { 0 };
+                c((i + j + 1 + shift) as f64, i as f64 - j as f64)
+            });
+            let mut actual = vec![0.; n];
+            let mut packed: Vec<_> = h.t().iter().copied().collect();
+            solver.solve_packed(&mut packed, &mut actual).unwrap();
+            let expected = eigvalsh_v(&h, UPLO::Upper).unwrap();
+            assert_eq!(expected.len(), n);
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-12);
+            }
+        }
+        let mut rectangular = Array2::zeros((2, 3));
+        assert!(eigh_packed_rows(rectangular.view_mut(), UPLO::Lower).is_err());
+        let mut column_major = Array2::zeros((2, 2).f());
+        assert!(eigh_packed_rows(column_major.view_mut(), UPLO::Lower).is_err());
     }
 
     #[test]

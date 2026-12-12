@@ -362,6 +362,15 @@ fn bench_solve_band_parallel(c: &mut Criterion) {
         b.iter(|| model.energies(on(black_box(&kvec)).parallel()).unwrap())
     });
 
+    let medium = build_medium();
+    let mesh = KMesh::new([9, 9]).unwrap();
+    group.bench_function("medium_18sta_9x9_energies", |b| {
+        b.iter(|| medium.energies(on(black_box(&mesh)).parallel()).unwrap())
+    });
+    group.bench_function("medium_18sta_9x9_eigenpairs", |b| {
+        b.iter(|| medium.eigenpairs(on(black_box(&mesh)).parallel()).unwrap())
+    });
+
     let dense = build_dense();
     let points = Array2::from_shape_fn((128, 1), |(i, _)| i as f64 / 128.0);
     group.bench_function("dense_128sta_257R_128k_batched", |b| {
