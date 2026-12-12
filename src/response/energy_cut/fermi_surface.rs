@@ -8,7 +8,7 @@ use super::{
     ENERGY_CUT_EPS, ThermalQuadrature, tet_vol_from_pts, thermal_quadrature, triangle_area,
 };
 use crate::response::kernel::{
-    IntrinsicTerm, eval_berry_complex_at_lam_buf, intrinsic_g3, prepare_intrinsic_row,
+    IntrinsicRow, eval_berry_complex_at_lam_buf, intrinsic_g3, prepare_intrinsic_row,
 };
 use crate::response::quadrature::{TRI_QUAD_PTS_3, TRI_QUAD_WTS_3};
 use crate::response::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d_diagavg};
@@ -375,7 +375,7 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
 fn kquad_line_cut_intrinsic(
     coords: &[[f64; 3]; 3],
     energy_v: [f64; 3],
-    row: &[[IntrinsicTerm; 3]],
+    row: &IntrinsicRow<3>,
     vdiag_c: [f64; 3],
     vdiag_a: [f64; 3],
     vdiag_b: [f64; 3],
@@ -433,7 +433,7 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
     mu: &Array1<f64>,
     thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
-    row: &mut Vec<[IntrinsicTerm; 3]>,
+    row: &mut IntrinsicRow<3>,
 ) {
     let area = triangle_area(&sim.coords);
     if area < ENERGY_CUT_EPS {
@@ -523,7 +523,7 @@ pub(crate) fn integrate_intrinsic_cut_2d(
     let acc = (0..nx * ny)
         .into_par_iter()
         .fold(
-            || (Array1::<f64>::zeros(n_mu), Vec::new()),
+            || (Array1::<f64>::zeros(n_mu), IntrinsicRow::default()),
             |(mut local_acc, mut row), idx| {
                 let iy = idx % ny;
                 let ix = idx / ny;
@@ -693,7 +693,7 @@ pub(super) fn kquad_surface_cut_intrinsic(
     coords: &[[f64; 3]; 4],
     energy_v: [f64; 4],
     order: [usize; 4],
-    row: &[[IntrinsicTerm; 4]],
+    row: &IntrinsicRow<4>,
     vdiag_c: [f64; 4],
     vdiag_a: [f64; 4],
     vdiag_b: [f64; 4],
@@ -768,7 +768,7 @@ pub(super) fn accumulate_tetrahedron_intrinsic_kquad(
     mu: &Array1<f64>,
     thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
-    row: &mut Vec<[IntrinsicTerm; 4]>,
+    row: &mut IntrinsicRow<4>,
 ) {
     let [a, b, c, d] = sim.coords;
     let volume = tet_vol_from_pts(a, b, c, d);
@@ -854,7 +854,7 @@ pub(crate) fn integrate_intrinsic_cut_3d(
     let acc = (0..nx * ny * nz)
         .into_par_iter()
         .fold(
-            || (Array1::<f64>::zeros(n_mu), Vec::new()),
+            || (Array1::<f64>::zeros(n_mu), IntrinsicRow::default()),
             |(mut local_acc, mut row), idx| {
                 let iz = idx % nz;
                 let iy = (idx / nz) % ny;
