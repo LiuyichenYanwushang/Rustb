@@ -28,8 +28,8 @@
 //!
 //! | Method | Path | Formula |
 //! |--------|------|---------|
-//! | `extrinsic_nonlinear_hall` | direct sum or energy cut | $\chi^{\rm ext}$ |
-//! | `intrinsic_nonlinear_hall` | direct sum or energy cut | $\sigma\_{\rm int}$ |
+//! | [`Response::extrinsic_hall`] | direct sum or energy cut | $\chi^{\rm ext}$ |
+//! | [`Response::intrinsic_hall`] | direct sum or energy cut | $\sigma\_{\rm int}$ |
 //!
 //! # Examples
 //!
@@ -40,11 +40,11 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
-//! model.set_onsite(&arr1(&[0.15, -0.15]), None);
+//! model.set_onsite(&arr1(&[0.15, -0.15]), None)?;
 //!
 //! // Current first: (current, field_1, field_2).
 //! let directions = [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
@@ -54,20 +54,19 @@
 //!     integration: Integration::Direct,
 //! };
 //!
+//! let response = model.response(&params);
 //! // The intrinsic response is charge-only and takes no broadening.
-//! let intrinsic = model.intrinsic_nonlinear_hall(&params, directions)?;
+//! let intrinsic = response.intrinsic_hall(directions)?;
 //! assert_eq!(intrinsic.conductivity.len(), 1);
 //!
 //! // The extrinsic response states broadening, spin current and field order.
-//! let ordered = model.extrinsic_nonlinear_hall(
-//!     &params,
+//! let ordered = response.extrinsic_hall(
 //!     directions,
 //!     1e-3,
 //!     None,
 //!     FieldSymmetry::Ordered,
 //! )?;
-//! let symmetrized = model.extrinsic_nonlinear_hall(
-//!     &params,
+//! let symmetrized = response.extrinsic_hall(
 //!     directions,
 //!     1e-3,
 //!     None,
@@ -95,9 +94,10 @@ use crate::error::{Result, TbError};
 use crate::math::anti_comm;
 use crate::thermodynamics::fermi_derivative_from_width;
 
+use super::Response;
 use super::config::{
-    FieldSymmetry, Integration, IntegrationDiagnostics, Parameters, ResponseAxis, direction_matrix,
-    mesh_array, occupation_for, validate_broadening, validate_direction_values, validate_sorted,
+    FieldSymmetry, Integration, IntegrationDiagnostics, ResponseAxis, direction_matrix, mesh_array,
+    occupation_for, validate_broadening, validate_direction_values, validate_sorted,
 };
 use super::energy_cut::integrate_dipole_energy_cut_2d;
 use super::kernel::intrinsic_inverse_gap;
@@ -146,75 +146,6 @@ impl NonlinearHallResult {
             .first()
             .copied()
             .filter(|_| self.axis.is_fixed())
-    }
-}
-
-impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
-    /// Evaluate the Berry-curvature-dipole nonlinear Hall response.
-    ///
-    /// `directions` rows are `(current, field_1, field_2)`. In the internal
-    /// kernel this maps to `Ω^{current, field_1} v^{field_2}`: `current` and
-    /// `field_1` are the two Berry-curvature indices and `field_2` is the
-    /// Fermi-surface velocity index. `eta_ev` broadens the Berry-curvature
-    /// denominator, `spin: None` selects the charge current and a spin direction
-    /// selects the corresponding spin current, and `field_symmetry` fixes the
-    /// ordering convention of the two field indices:
-    /// [`FieldSymmetry::Symmetrized`] averages the two field permutations,
-    /// [`FieldSymmetry::Ordered`] returns the raw ordered kernel.
-    ///
-    /// This is a DC response, so `params.conditions.omega_ev` must be
-    /// `Sampling::Fixed(0.0)`. Eigenstates, velocity kernels and band tracking
-    /// are prepared once and reused by every sample of the sampled axis.
-    ///
-    /// Direct integration samples `-df/dE` on k-points, so every sample must
-    /// have a positive thermal energy `k_B T` with a finite Fermi-window peak
-    /// `0.25 / (k_B T)`. Zero widths or overflowing peaks reject the whole call
-    /// before any k-mesh work; subnormal widths with finite peaks are accepted.
-    /// Energy-cut integration supports the exact zero-temperature limit.
-    pub fn extrinsic_nonlinear_hall(
-        &self,
-        params: &Parameters<DIM>,
-        directions: [[f64; DIM]; 3],
-        eta_ev: f64,
-        spin: Option<SpinDirection>,
-        field_symmetry: FieldSymmetry,
-    ) -> Result<NonlinearHallResult> {
-        self.extrinsic_nonlinear_hall_impl(
-            params,
-            directions,
-            eta_ev,
-            spin,
-            field_symmetry,
-            |direction| Ok(self.build_spin_matrix(direction)),
-        )
-    }
-}
-
-impl<const DIM: usize, R: RMatrixData> Model<false, DIM, R> {
-    /// Evaluate the Berry-curvature-dipole nonlinear Hall response.
-    ///
-    /// Identical to the spinful entry point except that a requested spin
-    /// current returns [`TbError::SpinNotAllowed`]: a model without spin has no
-    /// spin current. See
-    /// [`Model::<true, DIM, R>::extrinsic_nonlinear_hall`] for the remaining
-    /// argument contract, including the `(current, field_1, field_2)` row order
-    /// of `directions` and the two `field_symmetry` conventions.
-    pub fn extrinsic_nonlinear_hall(
-        &self,
-        params: &Parameters<DIM>,
-        directions: [[f64; DIM]; 3],
-        eta_ev: f64,
-        spin: Option<SpinDirection>,
-        field_symmetry: FieldSymmetry,
-    ) -> Result<NonlinearHallResult> {
-        self.extrinsic_nonlinear_hall_impl(
-            params,
-            directions,
-            eta_ev,
-            spin,
-            field_symmetry,
-            |direction| Err(TbError::SpinNotAllowed(direction)),
-        )
     }
 }
 
@@ -391,20 +322,42 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 .map_err(|e| TbError::Shape(e))?;
         Ok((omega, band))
     }
+}
 
-    /// Shared validation and integration for the concrete spinful/spinless entry points.
-    fn extrinsic_nonlinear_hall_impl(
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM, R> {
+    /// Evaluate the Berry-curvature-dipole nonlinear Hall response.
+    ///
+    /// `directions` rows are `(current, field_1, field_2)`. In the internal
+    /// kernel this maps to `Ω^{current, field_1} v^{field_2}`: `current` and
+    /// `field_1` are the two Berry-curvature indices and `field_2` is the
+    /// Fermi-surface velocity index. `eta_ev` broadens the Berry-curvature
+    /// denominator, `spin: None` selects the charge current and a spin direction
+    /// selects the corresponding spin current, and `field_symmetry` fixes the
+    /// ordering convention of the two field indices:
+    /// [`FieldSymmetry::Symmetrized`] averages the two field permutations,
+    /// [`FieldSymmetry::Ordered`] returns the raw ordered kernel. Requesting a
+    /// spin current on a spinless model returns [`TbError::SpinNotAllowed`].
+    ///
+    /// This is a DC response, so `params.conditions.omega_ev` must be
+    /// `Sampling::Fixed(0.0)`. Eigenstates, velocity kernels and band tracking
+    /// are prepared once and reused by every sample of the sampled axis.
+    ///
+    /// Direct integration samples `-df/dE` on k-points, so every sample must
+    /// have a positive thermal energy `k_B T` with a finite Fermi-window peak
+    /// `0.25 / (k_B T)`. Zero widths or overflowing peaks reject the whole call
+    /// before any k-mesh work; subnormal widths with finite peaks are accepted.
+    /// Energy-cut integration supports the exact zero-temperature limit.
+    pub fn extrinsic_hall(
         &self,
-        params: &Parameters<DIM>,
         directions: [[f64; DIM]; 3],
         eta_ev: f64,
         spin: Option<SpinDirection>,
         field_symmetry: FieldSymmetry,
-        build_spin: impl FnOnce(SpinDirection) -> Result<Array2<Complex<f64>>>,
     ) -> Result<NonlinearHallResult> {
+        let (model, params) = (self.model, self.params);
         let resolved = params.validate_grid_response()?;
         resolved.require_dc()?;
-        self.validate()?;
+        model.validate()?;
         validate_direction_values(&directions)?;
         validate_broadening(eta_ev)?;
         let eta = eta_ev;
@@ -421,7 +374,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         if params.integration == Integration::Simplex {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "integration",
-                message: "extrinsic_nonlinear_hall supports Integration::Direct or EnergyCut, not Simplex".into(),
+                message: "extrinsic_hall supports Integration::Direct or EnergyCut, not Simplex"
+                    .into(),
             });
         }
         if params.integration == Integration::EnergyCut {
@@ -441,13 +395,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let widths: Vec<f64> = (0..samples)
             .map(|index| occupation_for(resolved.point(index).0).energy_width())
             .collect::<Result<Vec<_>>>()?;
-        let spin_matrix = spin.map(build_spin).transpose()?;
+        let spin_matrix = spin.map(|direction| model.build_spin_matrix(direction));
         let direction = direction_matrix(&directions);
         let current = direction.row(0).to_owned();
         let field_1 = direction.row(1).to_owned();
         let field_2 = direction.row(2).to_owned();
         let k_mesh = mesh_array(&params.kmesh);
-        let determinant = self.lat.det()?;
+        let determinant = model.lat.det()?;
         if !determinant.is_normal() {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "lat",
@@ -459,7 +413,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let k_points = crate::kpoints::gen_kmesh::<f64>(&k_mesh)?;
         let symmetrized = field_symmetry == FieldSymmetry::Symmetrized && field_1 != field_2;
         let compute = |k: ArrayView1<'_, f64>| {
-            let data = self.compute_velocity_kernel(
+            let data = model.compute_velocity_kernel(
                 &k.to_owned(),
                 &current,
                 &field_1,
@@ -491,8 +445,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                         let kernel: &Array2<Complex<f64>> = kernel;
                         // Preserve the direct extrinsic denominator, including
                         // finite gaps below the simplex Berry-kernel cutoff.
-                        let berry = Array1::from_shape_fn(self.nsta(), |n| {
-                            -2.0 * (0..self.nsta())
+                        let berry = Array1::from_shape_fn(model.nsta(), |n| {
+                            -2.0 * (0..model.nsta())
                                 .filter(|&m| m != n)
                                 .map(|m| {
                                     let gap = vertex.band[n] - vertex.band[m];
@@ -586,7 +540,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         };
         NonlinearHallResult::checked(resolved.axis, conductivity, Some(diagnostics))
     }
+}
 
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Computes the Berry connection dipole at a single k-point.
     ///
     /// This computes the charge intrinsic NLH kernel `-Q^{ab;c}` with the
@@ -619,7 +575,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// field indices `(a, b, c)` of the intrinsic NLH kernel.
     ///
     /// Callers must pass directions in `(dir_a, dir_b, dir_c)` order.
-    /// [`Model::intrinsic_nonlinear_hall`] maps its current-first input
+    /// [`Response::intrinsic_hall`] maps its current-first input
     /// `(current=c, field_1=a, field_2=b)` to this internal order.
     pub(crate) fn berry_connection_dipole_onek(
         &self,
@@ -764,7 +720,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let band = from_vecs(band_arrays)?;
         Ok((omega, band))
     }
+}
 
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM, R> {
     /// Evaluate current-first intrinsic nonlinear Hall conductivity.
     ///
     /// `directions` rows are `(current, field_1, field_2)`. The response is
@@ -784,19 +742,17 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// zero-temperature Fermi surface exactly within the simplex interpolation
     /// and also accepts finite thermal widths. Eigenstates, velocity kernels and
     /// band tracking are prepared once and reused by every sample.
-    pub fn intrinsic_nonlinear_hall(
-        &self,
-        params: &Parameters<DIM>,
-        directions: [[f64; DIM]; 3],
-    ) -> Result<NonlinearHallResult> {
+    pub fn intrinsic_hall(&self, directions: [[f64; DIM]; 3]) -> Result<NonlinearHallResult> {
+        let (model, params) = (self.model, self.params);
         let resolved = params.validate_grid_response()?;
         resolved.require_dc()?;
-        self.validate()?;
+        model.validate()?;
         validate_direction_values(&directions)?;
         if params.integration == Integration::Simplex {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "integration",
-                message: "intrinsic_nonlinear_hall supports Integration::Direct or EnergyCut, not Simplex".into(),
+                message: "intrinsic_hall supports Integration::Direct or EnergyCut, not Simplex"
+                    .into(),
             });
         }
         if params.integration == Integration::EnergyCut {
@@ -817,7 +773,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             .map(|index| occupation_for(resolved.point(index).0).energy_width())
             .collect::<Result<Vec<_>>>()?;
         let k_mesh = mesh_array(&params.kmesh);
-        let determinant = self.lat.det()?;
+        let determinant = model.lat.det()?;
         if !determinant.is_normal() {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "lat",
@@ -835,7 +791,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let conductivity = match params.integration {
             Integration::Direct => {
                 let (kernel, energies) =
-                    self.berry_connection_dipole(&k_points, &field_1, &field_2, &current)?;
+                    model.berry_connection_dipole(&k_points, &field_1, &field_2, &current)?;
                 let values: Vec<f64> = (0..samples)
                     .into_par_iter()
                     .map(|index| {
@@ -858,7 +814,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 let vertices: Vec<Result<_>> = (0..k_points.nrows())
                     .into_par_iter()
                     .map(|index| {
-                        let data = self.compute_velocity_kernel(
+                        let data = model.compute_velocity_kernel(
                             &k_points.row(index).to_owned(),
                             &field_1,
                             &field_2,
@@ -925,18 +881,20 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::response::config::Conditions;
+    use crate::response::config::{Conditions, Parameters};
 
     fn tilted_qwz() -> Model<false, 2> {
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![1.0, -1.0], None);
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![1.0, -1.0], None).unwrap();
         for r in [array![1, 0], array![0, 1]] {
-            model.add_hop(0.5, 0, 0, &r, None);
-            model.add_hop(-0.5, 1, 1, &r, None);
+            model.add_hop(0.5, 0, 0, &r, None).unwrap();
+            model.add_hop(-0.5, 1, 1, &r, None).unwrap();
         }
         for state in 0..2 {
-            model.add_hop(Complex::new(0.0, -0.15), state, state, &array![1, 0], None);
+            model
+                .add_hop(Complex::new(0.0, -0.15), state, state, &array![1, 0], None)
+                .unwrap();
         }
         for (r, amplitude) in [
             (array![1, 0], Complex::new(0.0, -0.5)),
@@ -944,7 +902,7 @@ mod tests {
             (array![0, 1], Complex::new(-0.5, 0.0)),
             (array![0, -1], Complex::new(0.5, 0.0)),
         ] {
-            model.add_hop(amplitude, 0, 1, &r, None);
+            model.add_hop(amplitude, 0, 1, &r, None).unwrap();
         }
         model
     }
@@ -982,10 +940,12 @@ mod tests {
                     .iter()
                     .all(|v| v.re.is_finite() && v.im.is_finite())
             );
-            let intrinsic = model.intrinsic_nonlinear_hall(&params, [x, y, y]);
+            let intrinsic = model.response(&params).intrinsic_hall([x, y, y]);
             for symmetry in [FieldSymmetry::Ordered, FieldSymmetry::Symmetrized] {
                 let extrinsic =
-                    model.extrinsic_nonlinear_hall(&params, [x, y, x], 0.0, None, symmetry);
+                    model
+                        .response(&params)
+                        .extrinsic_hall([x, y, x], 0.0, None, symmetry);
                 eprintln!(
                     "{integration:?}, T={temperature}, scale={scale}: extrinsic={extrinsic:?}, intrinsic={intrinsic:?}"
                 );
@@ -1019,8 +979,7 @@ mod tests {
             model.lat *= lattice_scale;
             model.validate().unwrap(); // Finite inverse does not certify volume.
             assert!(matches!(
-                model.extrinsic_nonlinear_hall(
-                    &params,
+                model.response(&params).extrinsic_hall(
                     [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
                     0.0,
                     None,
@@ -1032,7 +991,9 @@ mod tests {
                 })
             ));
             assert!(matches!(
-                model.intrinsic_nonlinear_hall(&params, [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]),
+                model
+                    .response(&params)
+                    .intrinsic_hall([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]]),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "lat",
                     ..
@@ -1045,8 +1006,8 @@ mod tests {
         let s = 1e104_f64;
         let eta = 1e154_f64;
         let value = model
-            .extrinsic_nonlinear_hall(
-                &params,
+            .response(&params)
+            .extrinsic_hall(
                 [[s, 0.0], [0.0, s], [s, 0.0]],
                 eta,
                 None,
@@ -1064,8 +1025,7 @@ mod tests {
             let mut p = params.clone();
             p.integration = integration;
             assert!(matches!(
-                model.extrinsic_nonlinear_hall(
-                    &p,
+                model.response(&p).extrinsic_hall(
                     [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
                     1e155,
                     None,
@@ -1082,7 +1042,8 @@ mod tests {
             let x = [1e-52, 0.0];
             let y = [0.0, 1e-52];
             assert!(matches!(
-                huge.extrinsic_nonlinear_hall(&p, [x, y, x], 0.0, None, FieldSymmetry::Ordered),
+                huge.response(&p)
+                    .extrinsic_hall([x, y, x], 0.0, None, FieldSymmetry::Ordered),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "nonlinear_hall",
                     ..
@@ -1094,7 +1055,7 @@ mod tests {
             let x = [1e-206, 0.0];
             let y = [0.0, 1e-206];
             assert!(matches!(
-                huge.intrinsic_nonlinear_hall(&p, [x, y, y]),
+                huge.response(&p).intrinsic_hall([x, y, y]),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "nonlinear_hall",
                     ..
@@ -1116,7 +1077,8 @@ mod tests {
         };
         assert!(
             model
-                .extrinsic_nonlinear_hall(&params, [x, y, x], 0.0, None, FieldSymmetry::Ordered)
+                .response(&params)
+                .extrinsic_hall([x, y, x], 0.0, None, FieldSymmetry::Ordered)
                 .unwrap()
                 .single()
                 .unwrap()
@@ -1124,7 +1086,8 @@ mod tests {
         );
         assert!(
             model
-                .intrinsic_nonlinear_hall(&params, [x, y, y])
+                .response(&params)
+                .intrinsic_hall([x, y, y])
                 .unwrap()
                 .single()
                 .unwrap()
@@ -1132,8 +1095,10 @@ mod tests {
         );
         params.conditions.t_kelvin = super::super::config::Sampling::Values(array![300.0, 30.0]);
         for result in [
-            model.extrinsic_nonlinear_hall(&params, [x, y, x], 0.0, None, FieldSymmetry::Ordered),
-            model.intrinsic_nonlinear_hall(&params, [x, y, y]),
+            model
+                .response(&params)
+                .extrinsic_hall([x, y, x], 0.0, None, FieldSymmetry::Ordered),
+            model.response(&params).intrinsic_hall([x, y, y]),
         ] {
             assert!(
                 matches!(result, Err(TbError::InvalidResponseParameter { parameter: "nonlinear_hall", message }) if message.contains("sample 1"))
@@ -1145,7 +1110,7 @@ mod tests {
     fn intrinsic_three_dimensional_cut_preserves_finite_scaling_and_rejects_overflow() {
         let source = tilted_qwz();
         let mut model =
-            Model::<false, 3>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
+            Model::<false, 3>::new(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
         model.ham = source.ham;
         model.hamR = Array2::from_shape_fn((source.hamR.nrows(), 3), |(row, col)| {
             if col < 2 { source.hamR[[row, col]] } else { 0 }
@@ -1157,19 +1122,21 @@ mod tests {
         };
         let directions = |s| [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, s, 0.0]];
         let base = model
-            .intrinsic_nonlinear_hall(&params, directions(1.0))
+            .response(&params)
+            .intrinsic_hall(directions(1.0))
             .unwrap()
             .single()
             .unwrap();
         assert!(base.is_finite() && base != 0.0);
         let large = model
-            .intrinsic_nonlinear_hall(&params, directions(1e100))
+            .response(&params)
+            .intrinsic_hall(directions(1e100))
             .unwrap()
             .single()
             .unwrap();
         assert!((large / (base * 1e300) - 1.0).abs() < 1e-10);
         assert!(matches!(
-            model.intrinsic_nonlinear_hall(&params, directions(1e104)),
+            model.response(&params).intrinsic_hall(directions(1e104)),
             Err(TbError::InvalidResponseParameter {
                 parameter: "nonlinear_hall",
                 ..
@@ -1197,7 +1164,8 @@ mod tests {
                 (FieldSymmetry::Symmetrized, 0.5),
             ] {
                 let value = model
-                    .extrinsic_nonlinear_hall(&params, [x, y, x], 0.0, None, symmetry)
+                    .response(&params)
+                    .extrinsic_hall([x, y, x], 0.0, None, symmetry)
                     .unwrap()
                     .single()
                     .unwrap();
@@ -1208,7 +1176,8 @@ mod tests {
                 );
             }
             let value = model
-                .intrinsic_nonlinear_hall(&params, [x, y, y])
+                .response(&params)
+                .intrinsic_hall([x, y, y])
                 .unwrap()
                 .single()
                 .unwrap();

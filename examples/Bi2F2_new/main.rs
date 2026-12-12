@@ -7,7 +7,7 @@ use num_complex::Complex;
 use std::f64::consts::PI;
 use std::fs::create_dir_all;
 use std::time::Instant;
-fn main() {
+fn main() -> Result<()> {
     let li: Complex<f64> = 1.0 * Complex::i();
     let norb: usize = 2;
     let a0 = 1.0;
@@ -19,7 +19,7 @@ fn main() {
         [0.0, 0.5, 0.0],
         [0.0, 0.5, 0.0],
     ]);
-    let mut model = Model::<true>::tb_model(lat, orb, None).unwrap();
+    let mut model = Model::<true>::new(lat, orb, None)?;
     let R0: Array2<isize> = arr2(&[[0, 0, 0], [1, 0, 0], [0, -1, 0], [1, -1, 0]]);
     //------开始添加hopping----------------
     let lm = 1.0 + 0.0 * li;
@@ -30,67 +30,67 @@ fn main() {
     let r2 = 0.3 + 0.0 * li;
 
     //SOC 项
-    model.set_hop(li * lm, 0, 1, &R0.row(0).to_owned(), SpinDirection::Z);
-    model.set_hop(li * lm, 2, 3, &R0.row(0).to_owned(), SpinDirection::Z);
+    model.set_hop(li * lm, 0, 1, &R0.row(0).to_owned(), SpinDirection::Z)?;
+    model.set_hop(li * lm, 2, 3, &R0.row(0).to_owned(), SpinDirection::Z)?;
     //hopping 项
-    model.add_hop(t2, 0, 2, &R0.row(0), None);
-    model.add_hop(t2, 0, 2, &R0.row(3), None);
-    model.add_hop(t2, 1, 3, &R0.row(1), None);
-    model.add_hop(t2, 1, 3, &R0.row(2), None);
+    model.add_hop(t2, 0, 2, &R0.row(0), None)?;
+    model.add_hop(t2, 0, 2, &R0.row(3), None)?;
+    model.add_hop(t2, 1, 3, &R0.row(1), None)?;
+    model.add_hop(t2, 1, 3, &R0.row(2), None)?;
 
-    model.add_hop(t1, 1, 3, &R0.row(0), None);
-    model.add_hop(t1, 1, 3, &R0.row(3), None);
-    model.add_hop(t1, 0, 2, &R0.row(1), None);
-    model.add_hop(t1, 0, 2, &R0.row(2), None);
+    model.add_hop(t1, 1, 3, &R0.row(0), None)?;
+    model.add_hop(t1, 1, 3, &R0.row(3), None)?;
+    model.add_hop(t1, 0, 2, &R0.row(1), None)?;
+    model.add_hop(t1, 0, 2, &R0.row(2), None)?;
     //还有一个hopping 项  \tau_y \sigma_y  (s_x\sin kx/2\cos ky/2+s_y\cos kx/2\sin ky/2)
-    model.add_hop(li * t3, 0, 3, &R0.row(1), SpinDirection::X);
-    model.add_hop(-li * t3, 1, 2, &R0.row(1), SpinDirection::X);
-    model.add_hop(-li * t3, 0, 3, &R0.row(2), SpinDirection::X);
-    model.add_hop(li * t3, 1, 2, &R0.row(2), SpinDirection::X);
-    model.add_hop(-li * t3, 0, 3, &R0.row(0), SpinDirection::X);
-    model.add_hop(li * t3, 1, 2, &R0.row(0), SpinDirection::X);
-    model.add_hop(li * t3, 0, 3, &R0.row(3), SpinDirection::X);
-    model.add_hop(-li * t3, 1, 2, &R0.row(3), SpinDirection::X);
+    model.add_hop(li * t3, 0, 3, &R0.row(1), SpinDirection::X)?;
+    model.add_hop(-li * t3, 1, 2, &R0.row(1), SpinDirection::X)?;
+    model.add_hop(-li * t3, 0, 3, &R0.row(2), SpinDirection::X)?;
+    model.add_hop(li * t3, 1, 2, &R0.row(2), SpinDirection::X)?;
+    model.add_hop(-li * t3, 0, 3, &R0.row(0), SpinDirection::X)?;
+    model.add_hop(li * t3, 1, 2, &R0.row(0), SpinDirection::X)?;
+    model.add_hop(li * t3, 0, 3, &R0.row(3), SpinDirection::X)?;
+    model.add_hop(-li * t3, 1, 2, &R0.row(3), SpinDirection::X)?;
 
-    model.add_hop(li * t3, 0, 3, &R0.row(1), SpinDirection::Y);
-    model.add_hop(-li * t3, 1, 2, &R0.row(1), SpinDirection::Y);
-    model.add_hop(-li * t3, 0, 3, &R0.row(2), SpinDirection::Y);
-    model.add_hop(li * t3, 1, 2, &R0.row(2), SpinDirection::Y);
-    model.add_hop(li * t3, 0, 3, &R0.row(0), SpinDirection::Y);
-    model.add_hop(-li * t3, 1, 2, &R0.row(0), SpinDirection::Y);
-    model.add_hop(-li * t3, 0, 3, &R0.row(3), SpinDirection::Y);
-    model.add_hop(li * t3, 1, 2, &R0.row(3), SpinDirection::Y);
+    model.add_hop(li * t3, 0, 3, &R0.row(1), SpinDirection::Y)?;
+    model.add_hop(-li * t3, 1, 2, &R0.row(1), SpinDirection::Y)?;
+    model.add_hop(-li * t3, 0, 3, &R0.row(2), SpinDirection::Y)?;
+    model.add_hop(li * t3, 1, 2, &R0.row(2), SpinDirection::Y)?;
+    model.add_hop(li * t3, 0, 3, &R0.row(0), SpinDirection::Y)?;
+    model.add_hop(-li * t3, 1, 2, &R0.row(0), SpinDirection::Y)?;
+    model.add_hop(-li * t3, 0, 3, &R0.row(3), SpinDirection::Y)?;
+    model.add_hop(li * t3, 1, 2, &R0.row(3), SpinDirection::Y)?;
     /*
-    model.set_hop(li*(1.0-1.0*li)*t3,0,3,&R0.row(0),SpinDirection::Y);
-    model.set_hop(-li*(1.0-1.0*li)*t3,1,2,&R0.row(0),SpinDirection::Y);
-    model.set_hop(-li*(1.0-1.0*li)*t3,0,3,&R0.row(3),SpinDirection::Y);
-    model.set_hop(li*(1.0-1.0*li)*t3,1,2,&R0.row(3),SpinDirection::Y);
-    model.set_hop(li*(1.0+1.0*li)*t3,0,3,&R0.row(1),SpinDirection::Y);
-    model.set_hop(-li*(1.0+1.0*li)*t3,1,2,&R0.row(1),SpinDirection::Y);
-    model.set_hop(-li*(1.0+1.0*li)*t3,0,3,&R0.row(2),SpinDirection::Y);
-    model.set_hop(li*(1.0+1.0*li)*t3,1,2,&R0.row(2),SpinDirection::Y);
+    model.set_hop(li*(1.0-1.0*li)*t3,0,3,&R0.row(0),SpinDirection::Y)?;
+    model.set_hop(-li*(1.0-1.0*li)*t3,1,2,&R0.row(0),SpinDirection::Y)?;
+    model.set_hop(-li*(1.0-1.0*li)*t3,0,3,&R0.row(3),SpinDirection::Y)?;
+    model.set_hop(li*(1.0-1.0*li)*t3,1,2,&R0.row(3),SpinDirection::Y)?;
+    model.set_hop(li*(1.0+1.0*li)*t3,0,3,&R0.row(1),SpinDirection::Y)?;
+    model.set_hop(-li*(1.0+1.0*li)*t3,1,2,&R0.row(1),SpinDirection::Y)?;
+    model.set_hop(-li*(1.0+1.0*li)*t3,0,3,&R0.row(2),SpinDirection::Y)?;
+    model.set_hop(li*(1.0+1.0*li)*t3,1,2,&R0.row(2),SpinDirection::Y)?;
     */
 
     //Rashba 项
     // r1 \tau_z\sigma_z(sin kx\tau_z s_x-sin ky s_y)+r2\tau_z(sin kx sy-sin ky sx)
     let R0: Array2<isize> = arr2(&[[1, 0, 0], [0, -1, 0], [1, -1, 0]]);
-    model.add_hop(-r1 * li, 0, 0, &R0.row(0).to_owned(), SpinDirection::X);
-    model.add_hop(r1 * li, 1, 1, &R0.row(0).to_owned(), SpinDirection::X);
-    model.add_hop(r1 * li, 2, 2, &R0.row(0).to_owned(), SpinDirection::X);
-    model.add_hop(-r1 * li, 3, 3, &R0.row(0).to_owned(), SpinDirection::X);
-    model.add_hop(-r1 * li, 0, 0, &R0.row(1).to_owned(), SpinDirection::Y);
-    model.add_hop(r1 * li, 1, 1, &R0.row(1).to_owned(), SpinDirection::Y);
-    model.add_hop(r1 * li, 2, 2, &R0.row(1).to_owned(), SpinDirection::Y);
-    model.add_hop(-r1 * li, 3, 3, &R0.row(1).to_owned(), SpinDirection::Y);
+    model.add_hop(-r1 * li, 0, 0, &R0.row(0).to_owned(), SpinDirection::X)?;
+    model.add_hop(r1 * li, 1, 1, &R0.row(0).to_owned(), SpinDirection::X)?;
+    model.add_hop(r1 * li, 2, 2, &R0.row(0).to_owned(), SpinDirection::X)?;
+    model.add_hop(-r1 * li, 3, 3, &R0.row(0).to_owned(), SpinDirection::X)?;
+    model.add_hop(-r1 * li, 0, 0, &R0.row(1).to_owned(), SpinDirection::Y)?;
+    model.add_hop(r1 * li, 1, 1, &R0.row(1).to_owned(), SpinDirection::Y)?;
+    model.add_hop(r1 * li, 2, 2, &R0.row(1).to_owned(), SpinDirection::Y)?;
+    model.add_hop(-r1 * li, 3, 3, &R0.row(1).to_owned(), SpinDirection::Y)?;
 
-    model.add_hop(r2 * li, 0, 0, &R0.row(0).to_owned(), SpinDirection::Y);
-    model.add_hop(r2 * li, 1, 1, &R0.row(0).to_owned(), SpinDirection::Y);
-    model.add_hop(-r2 * li, 2, 2, &R0.row(0).to_owned(), SpinDirection::Y);
-    model.add_hop(-r2 * li, 3, 3, &R0.row(0).to_owned(), SpinDirection::Y);
-    model.add_hop(r2 * li, 0, 0, &R0.row(1).to_owned(), SpinDirection::X);
-    model.add_hop(r2 * li, 1, 1, &R0.row(1).to_owned(), SpinDirection::X);
-    model.add_hop(-r2 * li, 2, 2, &R0.row(1).to_owned(), SpinDirection::X);
-    model.add_hop(-r2 * li, 3, 3, &R0.row(1).to_owned(), SpinDirection::X);
+    model.add_hop(r2 * li, 0, 0, &R0.row(0).to_owned(), SpinDirection::Y)?;
+    model.add_hop(r2 * li, 1, 1, &R0.row(0).to_owned(), SpinDirection::Y)?;
+    model.add_hop(-r2 * li, 2, 2, &R0.row(0).to_owned(), SpinDirection::Y)?;
+    model.add_hop(-r2 * li, 3, 3, &R0.row(0).to_owned(), SpinDirection::Y)?;
+    model.add_hop(r2 * li, 0, 0, &R0.row(1).to_owned(), SpinDirection::X)?;
+    model.add_hop(r2 * li, 1, 1, &R0.row(1).to_owned(), SpinDirection::X)?;
+    model.add_hop(-r2 * li, 2, 2, &R0.row(1).to_owned(), SpinDirection::X)?;
+    model.add_hop(-r2 * li, 3, 3, &R0.row(1).to_owned(), SpinDirection::X)?;
     let mut model_bar_xy = model.clone();
 
     //开始计算体能带
@@ -102,9 +102,14 @@ fn main() {
     ];
     let label = vec!["G", "X", "M", "G"];
     let nk = 1001;
-    model
-        .show_band(&path, &label, nk, "target/example-output/Bi2F2_new/band")
-        .unwrap();
+    let path = model.kpath(&path, nk)?;
+    let bands = model.energies(on(&path).parallel())?;
+    plot::bands(
+        &path,
+        &bands,
+        &label,
+        "target/example-output/Bi2F2_new/band",
+    )?;
 
     //-----算一下wilson loop 的结果-----------------------
     let n = 1001;
@@ -123,33 +128,39 @@ fn main() {
 
     /*
     let nk:usize=501;
-    let green=SurfGreen::from_Model(&model,0,1e-3,None);
+    let green=SurfGreen::from_model(&model,0,1e-3,None)?;
     let E_min=-0.5;
     let E_max=0.5;
     let E_n=nk.clone();
     let path=[[-0.5,-0.5],[0.0,0.0],[0.5,0.5]];
     let path=arr2(&path);
     let label=vec!["X","{/symbol G}","X"];
-    green.show_surf_state("target/example-output/Bi2F2_new/surf",&path,&label,nk,E_min,E_max,E_n).unwrap();
+    let path = green.kpath(&path, nk)?;
+    let energy = EnergyGrid::new(E_min, E_max, E_n)?;
+    green.show_surf_state("target/example-output/Bi2F2_new/surf", &path, &label, &energy)?;
 
-    let super_model=model.cut_piece(50,0);
+    let super_model=model.cut_piece(50,0)?;
     let path=[[0.0,-0.5,0.0],[0.0,0.0,0.0],[0.0,0.5,0.0]];
     let path=arr2(&path);
     let label=vec!["M","G","M"];
-    super_model.show_band(&path,&label,nk,"target/example-output/Bi2F2_new/super_band");
+    let path = super_model.kpath(&path, nk)?;
+    let bands = super_model.energies(on(&path).parallel())?;
+    plot::bands(&path, &bands, &label, "target/example-output/Bi2F2_new/super_band")?;
 
     let J=-0.05;
     let m = 0.05;
-    let model_xy=add_altermagnetism_0(model.clone(),J,m,&[1.0,1.0,0.0]);
-    calculate_parity(&model_xy);
+    let model_xy=add_altermagnetism_0(model.clone(),J,m,&[1.0,1.0,0.0])?;
+    calculate_parity(&model_xy)?;
     let path=array![[0.0,0.0,0.0],[0.5,0.0,0.0],[0.5,0.5,0.0],[0.0,0.0,0.0]];
     let label=vec!["G","X","M","G"];
     let path=array![[0.0,0.0,0.0],[0.5,0.0,0.0],[0.5,0.5,0.0],[0.0,0.5,0.0],[0.0,0.0,0.0],[0.5,0.5,0.0]];
     let label=vec!["G","X","M","Y","G","M"];
     let nk=1001;
-    model_xy.show_band(&path,&label,nk,"target/example-output/Bi2F2_new/xy/band");
+    let path = model_xy.kpath(&path, nk)?;
+    let bands = model_xy.energies(on(&path).parallel())?;
+    plot::bands(&path, &bands, &label, "target/example-output/Bi2F2_new/xy/band")?;
 
-    show_alter(&model_xy,"target/example-output/Bi2F2_new/xy/alter");
+    show_alter(&model_xy,"target/example-output/Bi2F2_new/xy/alter")?;
 
     let n=1001;
     let dir_1=arr1(&[1.0,0.0,0.0]);
@@ -158,30 +169,34 @@ fn main() {
     show_wilson_loop(&model_xy,&dir_1,&dir_2,&occ,n,n,"target/example-output/Bi2F2_new/xy/wcc.pdf");
 
     let nk:usize=501;
-    let green=SurfGreen::from_Model(&model_xy,0,1e-3,None);
+    let green=SurfGreen::from_model(&model_xy,0,1e-3,None)?;
     let E_min=-0.5;
     let E_max=0.5;
     let E_n=nk.clone();
     let path=[[-0.5,-0.0],[0.0,0.0],[0.5,0.0]];
     let path=arr2(&path);
     let label=vec!["X","G","X"];
-    green.show_surf_state("target/example-output/Bi2F2_new/xy/surf",&path,&label,nk,E_min,E_max,E_n).unwrap();
+    let path = green.kpath(&path, nk)?;
+    let energy = EnergyGrid::new(E_min, E_max, E_n)?;
+    green.show_surf_state("target/example-output/Bi2F2_new/xy/surf", &path, &label, &energy)?;
 
     let num=42;
     let name="target/example-output/Bi2F2_new/xy";
-    //cut(&model_xy,num,1,name);
-    //cut(&model_xy,num,2,name);
+    //cut(&model_xy,num,1,name)?;
+    //cut(&model_xy,num,2,name)?;
 
 
-    let model_xy=add_altermagnetism_0(model.clone(),J,m,&[1.0,-1.0,0.0]);
+    let model_xy=add_altermagnetism_0(model.clone(),J,m,&[1.0,-1.0,0.0])?;
     let path=array![[0.0,0.0,0.0],[0.5,0.0,0.0],[0.5,0.5,0.0],[0.0,0.0,0.0]];
     let label=vec!["G","X","M","G"];
     let path=array![[0.0,0.0,0.0],[0.5,0.0,0.0],[0.5,0.5,0.0],[0.0,0.5,0.0],[0.0,0.0,0.0],[0.5,0.5,0.0]];
     let label=vec!["G","X","M","Y","G","M"];
     let nk=1001;
-    model_xy.show_band(&path,&label,nk,"target/example-output/Bi2F2_new/bar_xy/band");
+    let path = model_xy.kpath(&path, nk)?;
+    let bands = model_xy.energies(on(&path).parallel())?;
+    plot::bands(&path, &bands, &label, "target/example-output/Bi2F2_new/bar_xy/band")?;
 
-    show_alter(&model_xy,"target/example-output/Bi2F2_new/bar_xy/alter");
+    show_alter(&model_xy,"target/example-output/Bi2F2_new/bar_xy/alter")?;
 
     let n=1001;
     let dir_1=arr1(&[1.0,0.0,0.0]);
@@ -190,31 +205,35 @@ fn main() {
     show_wilson_loop(&model_xy,&dir_1,&dir_2,&occ,n,n,"target/example-output/Bi2F2_new/bar_xy/wcc.pdf");
 
     let nk:usize=501;
-    let green=SurfGreen::from_Model(&model_xy,0,1e-3,None);
+    let green=SurfGreen::from_model(&model_xy,0,1e-3,None)?;
     let E_min=-0.5;
     let E_max=0.5;
     let E_n=nk.clone();
     let path=[[-0.5,-0.0],[0.0,0.0],[0.5,0.0]];
     let path=arr2(&path);
     let label=vec!["X","G","X"];
-    green.show_surf_state("target/example-output/Bi2F2_new/bar_xy/surf",&path,&label,nk,E_min,E_max,E_n).unwrap();
+    let path = green.kpath(&path, nk)?;
+    let energy = EnergyGrid::new(E_min, E_max, E_n)?;
+    green.show_surf_state("target/example-output/Bi2F2_new/bar_xy/surf", &path, &label, &energy)?;
 
     let num=42;
     let name="target/example-output/Bi2F2_new/bar_xy";
-    //cut(&model_xy,num,1,name);
-    //cut(&model_xy,num,2,name);
+    //cut(&model_xy,num,1,name)?;
+    //cut(&model_xy,num,2,name)?;
 
 
     let J=0.8;
-    let model_z=add_altermagnetism_0(model.clone(),J,m,&[0.0,0.0,1.0]);
+    let model_z=add_altermagnetism_0(model.clone(),J,m,&[0.0,0.0,1.0])?;
     let path=array![[0.0,0.0,0.0],[0.5,0.0,0.0],[0.5,0.5,0.0],[0.0,0.0,0.0]];
     let label=vec!["G","X","M","G"];
     let path=array![[0.0,0.0,0.0],[0.5,0.0,0.0],[0.5,0.5,0.0],[0.0,0.5,0.0],[0.0,0.0,0.0],[0.5,0.5,0.0]];
     let label=vec!["G","X","M","Y","G","M"];
     let nk=1001;
-    model_z.show_band(&path,&label,nk,"target/example-output/Bi2F2_new/z_new/band");
+    let path = model_z.kpath(&path, nk)?;
+    let bands = model_z.energies(on(&path).parallel())?;
+    plot::bands(&path, &bands, &label, "target/example-output/Bi2F2_new/z_new/band")?;
 
-    show_alter(&model_z,"target/example-output/Bi2F2_new/z_new/alter");
+    show_alter(&model_z,"target/example-output/Bi2F2_new/z_new/alter")?;
 
     let n=1001;
     let dir_1=arr1(&[1.0,0.0,0.0]);
@@ -223,20 +242,23 @@ fn main() {
     show_wilson_loop(&model_z,&dir_1,&dir_2,&occ,n,n,"target/example-output/Bi2F2_new/z_new/wcc.pdf");
 
     let nk:usize=501;
-    let green=SurfGreen::from_Model(&model_z,0,1e-3,None);
+    let green=SurfGreen::from_model(&model_z,0,1e-3,None)?;
     let E_min=-0.5;
     let E_max=0.5;
     let E_n=nk.clone();
     let path=[[-0.5,-0.0],[0.0,0.0],[0.5,0.0]];
     let path=arr2(&path);
     let label=vec!["X","G","X"];
-    green.show_surf_state("target/example-output/Bi2F2_new/z_new/surf",&path,&label,nk,E_min,E_max,E_n).unwrap();
+    let path = green.kpath(&path, nk)?;
+    let energy = EnergyGrid::new(E_min, E_max, E_n)?;
+    green.show_surf_state("target/example-output/Bi2F2_new/z_new/surf", &path, &label, &energy)?;
 
     let num=30;
     let name="target/example-output/Bi2F2_new/z_new";
-    //cut(&model_z,num,1,name);
-    //cut(&model_z,num,2,name);
+    //cut(&model_z,num,1,name)?;
+    //cut(&model_z,num,2,name)?;
     */
+    Ok(())
 }
 
 fn write_txt(data: Array2<f64>, output: &str) -> std::io::Result<()> {
@@ -284,29 +306,29 @@ fn add_altermagnetism_0(
     J: f64,
     m: f64,
     direction: &[f64; 3],
-) -> Model<true> {
+) -> Result<Model<true>> {
     let m = Complex::new(m, 0.0);
     let J = Complex::new(J, 0.0);
-    model.add_hop(m, 0, 0, &array![0, 0, 0], None);
-    model.add_hop(-m, 1, 1, &array![0, 0, 0], None);
-    model.add_hop(-m, 2, 2, &array![0, 0, 0], None);
-    model.add_hop(m, 3, 3, &array![0, 0, 0], None);
+    model.add_hop(m, 0, 0, &array![0, 0, 0], None)?;
+    model.add_hop(-m, 1, 1, &array![0, 0, 0], None)?;
+    model.add_hop(-m, 2, 2, &array![0, 0, 0], None)?;
+    model.add_hop(m, 3, 3, &array![0, 0, 0], None)?;
 
-    model.add_hop(J * direction[0], 0, 0, &array![0, 0, 0], SpinDirection::X);
-    model.add_hop(J * direction[0], 1, 1, &array![0, 0, 0], SpinDirection::X);
-    model.add_hop(-J * direction[0], 2, 2, &array![0, 0, 0], SpinDirection::X);
-    model.add_hop(-J * direction[0], 3, 3, &array![0, 0, 0], SpinDirection::X);
+    model.add_hop(J * direction[0], 0, 0, &array![0, 0, 0], SpinDirection::X)?;
+    model.add_hop(J * direction[0], 1, 1, &array![0, 0, 0], SpinDirection::X)?;
+    model.add_hop(-J * direction[0], 2, 2, &array![0, 0, 0], SpinDirection::X)?;
+    model.add_hop(-J * direction[0], 3, 3, &array![0, 0, 0], SpinDirection::X)?;
 
-    model.add_hop(J * direction[1], 0, 0, &array![0, 0, 0], SpinDirection::Y);
-    model.add_hop(J * direction[1], 1, 1, &array![0, 0, 0], SpinDirection::Y);
-    model.add_hop(-J * direction[1], 2, 2, &array![0, 0, 0], SpinDirection::Y);
-    model.add_hop(-J * direction[1], 3, 3, &array![0, 0, 0], SpinDirection::Y);
+    model.add_hop(J * direction[1], 0, 0, &array![0, 0, 0], SpinDirection::Y)?;
+    model.add_hop(J * direction[1], 1, 1, &array![0, 0, 0], SpinDirection::Y)?;
+    model.add_hop(-J * direction[1], 2, 2, &array![0, 0, 0], SpinDirection::Y)?;
+    model.add_hop(-J * direction[1], 3, 3, &array![0, 0, 0], SpinDirection::Y)?;
 
-    model.add_hop(J * direction[2], 0, 0, &array![0, 0, 0], SpinDirection::Z);
-    model.add_hop(J * direction[2], 1, 1, &array![0, 0, 0], SpinDirection::Z);
-    model.add_hop(-J * direction[2], 2, 2, &array![0, 0, 0], SpinDirection::Z);
-    model.add_hop(-J * direction[2], 3, 3, &array![0, 0, 0], SpinDirection::Z);
-    return model;
+    model.add_hop(J * direction[2], 0, 0, &array![0, 0, 0], SpinDirection::Z)?;
+    model.add_hop(J * direction[2], 1, 1, &array![0, 0, 0], SpinDirection::Z)?;
+    model.add_hop(-J * direction[2], 2, 2, &array![0, 0, 0], SpinDirection::Z)?;
+    model.add_hop(-J * direction[2], 3, 3, &array![0, 0, 0], SpinDirection::Z)?;
+    Ok(model)
 }
 
 fn show_wilson_loop(
@@ -380,10 +402,10 @@ fn show_wilson_loop(
     fg.show().expect("example output failed");
 }
 
-fn calculate_M(model: &Model<true>) {
+fn calculate_M(model: &Model<true>) -> Result<()> {
     //开始计算三个方向的占据态的磁矩
-    let kvec = gen_kmesh(&array![101, 101, 1]).unwrap();
-    let (band, evec) = model.solve_all_parallel(&kvec).unwrap();
+    let kvec = KMesh::new([101, 101, 1])?;
+    let evec = model.eigenpairs(on(&kvec).parallel())?.vectors;
     let I0 = Array1::<Complex<f64>>::ones(model.norb());
     let I0 = Array2::from_diag(&I0);
     let sx = array![[0.0, 1.0], [1.0, 0.0]];
@@ -465,6 +487,7 @@ fn calculate_M(model: &Model<true>) {
         band_sz.sum() / (nk as f64) / 4.0,
         band_s0.sum() / (nk as f64) / 4.0
     );
+    Ok(())
 }
 fn calculate_C(model: &Model<true>, n: usize) -> f64 {
     let dir_1 = arr1(&[1.0, 0.0, 0.0]);
@@ -480,16 +503,16 @@ fn calculate_C(model: &Model<true>, n: usize) -> f64 {
     C
 }
 
-fn cut(model: &Model<true>, num: usize, cut_type: usize, name: &str) {
+fn cut(model: &Model<true>, num: usize, cut_type: usize, name: &str) -> Result<()> {
     //普通的切法
     let new_model = match cut_type {
         0 => {
-            let model_1 = model.cut_piece(num, 0).unwrap();
-            let new_model = model_1.cut_piece(num, 1).unwrap();
+            let model_1 = model.cut_piece(num, 0)?;
+            let new_model = model_1.cut_piece(num, 1)?;
             new_model
         }
         1 => {
-            let mut new_model = model.cut_dot(num, 4, Some(vec![0, 1])).unwrap();
+            let mut new_model = model.cut_dot(num, 4, Some(vec![0, 1]))?;
             let mut del_atom = Vec::new();
             let num0 = num as f64;
             for (i, a) in new_model.atom_position().outer_iter().enumerate() {
@@ -499,11 +522,11 @@ fn cut(model: &Model<true>, num: usize, cut_type: usize, name: &str) {
                     del_atom.push(i)
                 }
             }
-            new_model.remove_atom(&del_atom).unwrap();
+            new_model.remove_atom(&del_atom)?;
             new_model
         }
         2 => {
-            let mut new_model = model.cut_dot(num, 4, Some(vec![0, 1])).unwrap();
+            let mut new_model = model.cut_dot(num, 4, Some(vec![0, 1]))?;
             new_model
         }
         _ => todo!(),
@@ -511,12 +534,15 @@ fn cut(model: &Model<true>, num: usize, cut_type: usize, name: &str) {
     let mut s = 0;
     let start = Instant::now();
     let (band, evec) = new_model
-        .solve_range_onek(&arr1(&[0.0, 0.0, 0.0]), (-0.4, 0.4), 1e-8)
-        .unwrap();
+        .eigenpairs(at(&arr1(&[0.0, 0.0, 0.0])).window(-0.4, 0.4, 1e-8))?
+        .into_parts();
     let end = Instant::now(); // 结束计时
     let duration = end.duration_since(start); // 计算执行时间
     let nresult = evec.shape();
-    println!("solve_band_all took {} seconds", duration.as_secs_f64()); // 输出执行时间
+    println!(
+        "windowed eigenpairs took {} seconds",
+        duration.as_secs_f64()
+    ); // 输出执行时间
     println!("{:?}", nresult);
     let show_evec = evec.to_owned().map(|x| x.norm_sqr());
     let mut size = Array2::<f64>::zeros((new_model.nsta(), new_model.natom()));
@@ -569,20 +595,21 @@ fn cut(model: &Model<true>, num: usize, cut_type: usize, name: &str) {
     let mut structure_name = String::new();
     structure_name.push_str(&dir_name);
     structure_name.push_str("/structure.txt");
-    write_txt(show_str, &structure_name).expect("example output failed");
+    write_txt(show_str, &structure_name)?;
+    Ok(())
 }
 
-fn show_alter(model: &Model<true>, name: &str) {
+fn show_alter(model: &Model<true>, name: &str) -> Result<()> {
     let nk = 1001;
     let path = array![[-0.5, 0.25, 0.0], [0.5, 0.25, 0.0]];
     //let path=array![[0.5,0.0,0.0],[0.0,0.5,0.0]];
-    let (kvec, kdist, knode) = model.k_path(&path, nk).unwrap();
-    let (eval, evec): (Array2<f64>, Array3<Complex<f64>>) =
-        model.solve_all_parallel(&kvec).unwrap();
+    let path = model.kpath(&path, nk)?;
+    let knode = &path.nodes;
+    let (eval, evec) = model.eigenpairs(on(&path).parallel())?.into_parts();
     let label = vec!["X1", "X2"];
     let evec: Array3<f64> = evec.map(|x| x.norm_sqr());
     let mut fg = Figure::new();
-    let x: Vec<f64> = kdist.to_vec();
+    let x: Vec<f64> = path.distance.to_vec();
     let axes = fg.axes2d();
     for i in 0..model.nsta() {
         let y: Vec<f64> = eval.slice(s![.., i]).to_owned().to_vec();
@@ -604,16 +631,18 @@ fn show_alter(model: &Model<true>, name: &str) {
     pdf_name.push_str("/plot.pdf");
     fg.set_terminal("pdfcairo", &pdf_name);
     fg.show().expect("example output failed");
+    Ok(())
 }
 
-fn calculate_parity(model: &Model<true>) {
+fn calculate_parity(model: &Model<true>) -> Result<()> {
     //这个函数是用来计算 C2 本征值的
     let C2 = Array2::from_diag(&array![1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
     let C2 = C2.mapv(|x| Complex::new(0.0, x));
     //先计算 gamma 点
     let G = array![0.0, 0.0, 0.0];
-    let (eval, evec) = model.solve_onek(&G).unwrap();
+    let evec = model.eigenpairs(at(&G))?.vectors;
     let s1 = evec.slice(s![0..2, ..]).t().to_owned();
     let s1_conj = &evec.slice(s![0..2, ..]).map(|x| x.conj());
     println!("{}", &s1_conj.dot(&C2.dot(&s1)));
+    Ok(())
 }

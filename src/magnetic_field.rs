@@ -1,9 +1,6 @@
 //! Uniform magnetic field for a tight-binding model.
 //!
-//! This module exposes only one public interface:
-//! [`MagneticField::add_magnetic_field`].
-//!
-//! Everything else is kept internal on purpose.
+//! [`Model::add_magnetic_field`] returns a magnetic supercell as a new model.
 //!
 //! # Mathematical convention
 //!
@@ -123,8 +120,8 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
 //!
 //! // In 2D the field is out of plane and the direction argument must be 2.
 //! // The model is enlarged into a 4 x 4 magnetic supercell threaded by one
@@ -133,7 +130,7 @@
 //! assert_eq!(magnetic.norb(), 16 * model.norb());
 //!
 //! // The result is an ordinary model: solve it with the usual solvers.
-//! let bands = magnetic.solve_band_onek(&arr1(&[0.0, 0.0]))?;
+//! let bands = magnetic.energies(at(&arr1(&[0.0, 0.0])))?;
 //! assert_eq!(bands.len(), magnetic.nsta());
 //! # Ok(())
 //! # }
@@ -150,8 +147,7 @@ use std::f64::consts::TAU;
 const FLUX_QUANTUM_T_M2: f64 = 4.135_667_696e-15_f64;
 const MU_B_EV_PER_T: f64 = 5.788_381_8060e-5_f64;
 
-/// Public interface for adding a uniform magnetic field to a tight-binding model.
-pub trait MagneticField {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Add a uniform magnetic field to the model.
     ///
     /// The interface is intentionally minimal:
@@ -168,18 +164,7 @@ pub trait MagneticField {
     /// $$
     /// \frac{\Phi_{\mathrm{primitive}}}{\Phi_0}=\frac{N_\phi}{mn}.
     /// $$
-    fn add_magnetic_field(
-        &self,
-        mag_dir: usize,
-        expand: [usize; 2],
-        phi_total: isize,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> MagneticField for Model<SPIN, DIM, R> {
-    fn add_magnetic_field(
+    pub fn add_magnetic_field(
         &self,
         mag_dir: usize,
         expand: [usize; 2],
@@ -426,20 +411,24 @@ mod tests {
     fn unequal_spin_centres_get_their_own_magnetic_link_phases() {
         fn check<R: RMatrixData>() {
             let centres = array![[0.11, 0.19], [0.41, 0.31], [0.23, 0.53], [0.67, 0.79]];
-            let mut model = Model::<true, 2, R>::tb_model_with_state_centres(
+            let mut model = Model::<true, 2, R>::from_state_centres(
                 array![[1.3, 0.4], [-0.2, 1.7]],
                 centres.clone(),
                 None,
             )
             .unwrap();
-            model.add_hop(Complex::new(0.7, 0.2), 0, 1, &array![0, 0], None);
-            model.add_hop(
-                Complex::new(-0.3, 0.4),
-                0,
-                1,
-                &array![1, -1],
-                crate::SpinDirection::X,
-            );
+            model
+                .add_hop(Complex::new(0.7, 0.2), 0, 1, &array![0, 0], None)
+                .unwrap();
+            model
+                .add_hop(
+                    Complex::new(-0.3, 0.4),
+                    0,
+                    1,
+                    &array![1, -1],
+                    crate::SpinDirection::X,
+                )
+                .unwrap();
             if R::HAS_RMATRIX {
                 let positive = find_R(&model.hamR, &array![1, -1]).unwrap();
                 let negative = find_R(&model.hamR, &array![-1, 1]).unwrap();

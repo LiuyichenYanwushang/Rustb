@@ -1,5 +1,6 @@
 //! Performance benchmarks for Rustb hot-path functions.
 //!
+//! Keep the historical Criterion IDs for baseline comparisons.
 //! Run with: cargo bench --features intel-mkl-system
 //! Filter:    cargo bench --features intel-mkl-system -- gen_ham
 //! Batched bands: RAYON_NUM_THREADS=8 MKL_NUM_THREADS=1 cargo bench
@@ -20,11 +21,12 @@ mod floquet_fixture;
 fn build_small() -> Model<false, 2> {
     let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
     let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-    let mut m = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    m.set_onsite(&arr1(&[-0.7, 0.7]), None);
+    let mut m = Model::<false, 2>::new(lat, orb, None).unwrap();
+    m.set_onsite(&arr1(&[-0.7, 0.7]), None).unwrap();
     let r0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.add_hop(Complex::new(-1.0, 0.0), 0, 1, &r.to_owned(), None);
+        m.add_hop(Complex::new(-1.0, 0.0), 0, 1, &r.to_owned(), None)
+            .unwrap();
     }
     m
 }
@@ -37,19 +39,19 @@ fn build_medium() -> Model<false, 2> {
     let delta = 0.7;
     let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
     let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-    let mut m = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    m.set_onsite(&arr1(&[-delta, delta]), None);
+    let mut m = Model::<false, 2>::new(lat, orb, None).unwrap();
+    m.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
     let r0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.add_hop(t, 0, 1, &r.to_owned(), None);
+        m.add_hop(t, 0, 1, &r.to_owned(), None).unwrap();
     }
     let r0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.add_hop(t2 * li, 0, 0, &r.to_owned(), None);
+        m.add_hop(t2 * li, 0, 0, &r.to_owned(), None).unwrap();
     }
     let r0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.add_hop(t2 * li, 1, 1, &r.to_owned(), None);
+        m.add_hop(t2 * li, 1, 1, &r.to_owned(), None).unwrap();
     }
     #[allow(non_snake_case)]
     let U = array![[3.0, 0.0], [0.0, 3.0]];
@@ -63,19 +65,21 @@ fn build_small_spinful() -> Model<true, 2> {
     let soc = 0.06 * t;
     let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
     let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-    let mut m = Model::<true, 2>::tb_model(lat, orb, None).unwrap();
-    m.set_onsite(&arr1(&[0.0, 0.0]), None);
+    let mut m = Model::<true, 2>::new(lat, orb, None).unwrap();
+    m.set_onsite(&arr1(&[0.0, 0.0]), None).unwrap();
     let r0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.set_hop(t, 0, 1, &r.to_owned(), None);
+        m.set_hop(t, 0, 1, &r.to_owned(), None).unwrap();
     }
     let r0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.set_hop(soc * li, 0, 0, &r.to_owned(), SpinDirection::Z);
+        m.set_hop(soc * li, 0, 0, &r.to_owned(), SpinDirection::Z)
+            .unwrap();
     }
     let r0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.set_hop(soc * li, 1, 1, &r.to_owned(), SpinDirection::Z);
+        m.set_hop(soc * li, 1, 1, &r.to_owned(), SpinDirection::Z)
+            .unwrap();
     }
     m
 }
@@ -84,11 +88,12 @@ fn build_small_spinful() -> Model<true, 2> {
 fn build_large(n: usize) -> Model<false, 2> {
     let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
     let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-    let mut m = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    m.set_onsite(&arr1(&[-0.7, 0.7]), None);
+    let mut m = Model::<false, 2>::new(lat, orb, None).unwrap();
+    m.set_onsite(&arr1(&[-0.7, 0.7]), None).unwrap();
     let r0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
     for r in r0.axis_iter(Axis(0)) {
-        m.add_hop(Complex::new(-1.0, 0.0), 0, 1, &r.to_owned(), None);
+        m.add_hop(Complex::new(-1.0, 0.0), 0, 1, &r.to_owned(), None)
+            .unwrap();
     }
     let sc = arr2(&[[n as f64, 0.0], [0.0, n as f64]]);
     m.make_supercell(&sc).unwrap()
@@ -100,79 +105,95 @@ fn build_intrinsic_3d() -> Model<false, 3> {
     let lambda = 1.0;
     let lat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let orb = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-    let mut model = Model::<false, 3>::tb_model(lat, orb, None).unwrap();
-    model.add_onsite(&array![m, -m], None);
+    let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
+    model.add_onsite(&array![m, -m], None).unwrap();
 
     // R = (1,0,0): 0.1 σ₀ − i/2 σ_x + 0.5 σ_z
     let i2 = Complex::new(0.0, -0.5);
-    model.add_hop(0.1, 0, 0, &array![1, 0, 0], None);
-    model.add_hop(0.1, 1, 1, &array![1, 0, 0], None);
-    model.add_hop(i2, 0, 1, &array![1, 0, 0], None);
-    model.add_hop(i2, 1, 0, &array![1, 0, 0], None);
-    model.add_hop(0.5, 0, 0, &array![1, 0, 0], None);
-    model.add_hop(-0.5, 1, 1, &array![1, 0, 0], None);
+    model.add_hop(0.1, 0, 0, &array![1, 0, 0], None).unwrap();
+    model.add_hop(0.1, 1, 1, &array![1, 0, 0], None).unwrap();
+    model.add_hop(i2, 0, 1, &array![1, 0, 0], None).unwrap();
+    model.add_hop(i2, 1, 0, &array![1, 0, 0], None).unwrap();
+    model.add_hop(0.5, 0, 0, &array![1, 0, 0], None).unwrap();
+    model.add_hop(-0.5, 1, 1, &array![1, 0, 0], None).unwrap();
 
     // R = (0,1,0): 0.04 σ₀ − 0.15i σ_x − 0.5i σ_y + 0.325 σ_z
-    model.add_hop(0.04, 0, 0, &array![0, 1, 0], None);
-    model.add_hop(0.04, 1, 1, &array![0, 1, 0], None);
-    model.add_hop(Complex::new(0.0, -0.15), 0, 1, &array![0, 1, 0], None);
-    model.add_hop(Complex::new(0.0, -0.15), 1, 0, &array![0, 1, 0], None);
+    model.add_hop(0.04, 0, 0, &array![0, 1, 0], None).unwrap();
+    model.add_hop(0.04, 1, 1, &array![0, 1, 0], None).unwrap();
+    model
+        .add_hop(Complex::new(0.0, -0.15), 0, 1, &array![0, 1, 0], None)
+        .unwrap();
+    model
+        .add_hop(Complex::new(0.0, -0.15), 1, 0, &array![0, 1, 0], None)
+        .unwrap();
     // −0.5i σ_y → H[0,1]=−0.5, H[1,0]=0.5
-    model.add_hop(-0.5, 0, 1, &array![0, 1, 0], None);
-    model.add_hop(0.5, 1, 0, &array![0, 1, 0], None);
-    model.add_hop(0.325, 0, 0, &array![0, 1, 0], None);
-    model.add_hop(-0.325, 1, 1, &array![0, 1, 0], None);
+    model.add_hop(-0.5, 0, 1, &array![0, 1, 0], None).unwrap();
+    model.add_hop(0.5, 1, 0, &array![0, 1, 0], None).unwrap();
+    model.add_hop(0.325, 0, 0, &array![0, 1, 0], None).unwrap();
+    model.add_hop(-0.325, 1, 1, &array![0, 1, 0], None).unwrap();
 
     // R = (0,0,1): 0.03 σ₀ + (0.05λ − 0.10i)σ_x − 0.125i σ_y + 0.225 σ_z
-    model.add_hop(0.03, 0, 0, &array![0, 0, 1], None);
-    model.add_hop(0.03, 1, 1, &array![0, 0, 1], None);
-    model.add_hop(
-        Complex::new(0.05 * lambda, -0.10),
-        0,
-        1,
-        &array![0, 0, 1],
-        None,
-    );
-    model.add_hop(
-        Complex::new(0.05 * lambda, -0.10),
-        1,
-        0,
-        &array![0, 0, 1],
-        None,
-    );
+    model.add_hop(0.03, 0, 0, &array![0, 0, 1], None).unwrap();
+    model.add_hop(0.03, 1, 1, &array![0, 0, 1], None).unwrap();
+    model
+        .add_hop(
+            Complex::new(0.05 * lambda, -0.10),
+            0,
+            1,
+            &array![0, 0, 1],
+            None,
+        )
+        .unwrap();
+    model
+        .add_hop(
+            Complex::new(0.05 * lambda, -0.10),
+            1,
+            0,
+            &array![0, 0, 1],
+            None,
+        )
+        .unwrap();
     // σ_y: −0.125i [[0,−i],[i,0]] → H[0,1]=−0.125, H[1,0]=0.125
-    model.add_hop(-0.125, 0, 1, &array![0, 0, 1], None);
-    model.add_hop(0.125, 1, 0, &array![0, 0, 1], None);
-    model.add_hop(0.225, 0, 0, &array![0, 0, 1], None);
-    model.add_hop(-0.225, 1, 1, &array![0, 0, 1], None);
+    model.add_hop(-0.125, 0, 1, &array![0, 0, 1], None).unwrap();
+    model.add_hop(0.125, 1, 0, &array![0, 0, 1], None).unwrap();
+    model.add_hop(0.225, 0, 0, &array![0, 0, 1], None).unwrap();
+    model.add_hop(-0.225, 1, 1, &array![0, 0, 1], None).unwrap();
 
     // R = (1,1,0): 0.125λ σ_x
-    model.add_hop(0.125 * lambda, 0, 1, &array![1, 1, 0], None);
-    model.add_hop(0.125 * lambda, 1, 0, &array![1, 1, 0], None);
+    model
+        .add_hop(0.125 * lambda, 0, 1, &array![1, 1, 0], None)
+        .unwrap();
+    model
+        .add_hop(0.125 * lambda, 1, 0, &array![1, 1, 0], None)
+        .unwrap();
 
     // R = (1,0,−1): (0.10λ − 0.075i) σ_y
     // σ_y gives: H[0,1] = −i·hop, H[1,0] = i·hop
     // −i·hop = −i(0.10λ−0.075i) = −0.10iλ + 0.075i² = −0.075−0.10iλ
     // i·hop = i(0.10λ−0.075i) = 0.10iλ − 0.075i² = 0.075+0.10iλ
-    model.add_hop(
-        Complex::new(-0.075, -0.10 * lambda),
-        0,
-        1,
-        &array![1, 0, -1],
-        None,
-    );
-    model.add_hop(
-        Complex::new(0.075, 0.10 * lambda),
-        1,
-        0,
-        &array![1, 0, -1],
-        None,
-    );
+    model
+        .add_hop(
+            Complex::new(-0.075, -0.10 * lambda),
+            0,
+            1,
+            &array![1, 0, -1],
+            None,
+        )
+        .unwrap();
+    model
+        .add_hop(
+            Complex::new(0.075, 0.10 * lambda),
+            1,
+            0,
+            &array![1, 0, -1],
+            None,
+        )
+        .unwrap();
 
     // R = (1,1,1): −0.125iλ σ_z
     let hz = Complex::new(0.0, -0.125 * lambda);
-    model.add_hop(hz, 0, 0, &array![1, 1, 1], None);
-    model.add_hop(-hz, 1, 1, &array![1, 1, 1], None);
+    model.add_hop(hz, 0, 0, &array![1, 1, 1], None).unwrap();
+    model.add_hop(-hz, 1, 1, &array![1, 1, 1], None).unwrap();
 
     model
 }
@@ -193,8 +214,7 @@ fn build_large5() -> Model<false, 2> {
 
 /// A 64 MiB hopping array exposes repeated reads without external input files.
 fn build_dense() -> Model<false, 1> {
-    let mut model =
-        Model::<false, 1>::tb_model(array![[1.0]], Array2::zeros((128, 1)), None).unwrap();
+    let mut model = Model::<false, 1>::new(array![[1.0]], Array2::zeros((128, 1)), None).unwrap();
     model.hamR = Array2::from_shape_fn((257, 1), |(ir, _)| ir as isize - 128);
     model.ham = Array3::from_shape_fn((257, 128, 128), |(ir, i, j)| {
         let r = ir as f64 - 128.0;
@@ -223,16 +243,16 @@ fn build_haldane_2d() -> Model<false, 2> {
     let delta = 0.7;
     let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
     let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-    let mut m = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    m.set_onsite(&arr1(&[-delta, delta]), None);
+    let mut m = Model::<false, 2>::new(lat, orb, None).unwrap();
+    m.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
     for &(i, j) in &[(0, 0), (-1, 0), (0, -1)] {
-        m.add_hop(t, 0, 1, &arr1(&[i, j]), None);
+        m.add_hop(t, 0, 1, &arr1(&[i, j]), None).unwrap();
     }
     for &(i, j) in &[(1, 0), (-1, 1), (0, -1)] {
-        m.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None);
+        m.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None).unwrap();
     }
     for &(i, j) in &[(-1, 0), (1, -1), (0, 1)] {
-        m.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None);
+        m.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None).unwrap();
     }
     m
 }
@@ -248,12 +268,12 @@ fn bench_gen_ham(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("Lattice", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_ham(black_box(kv), Gauge::Lattice)),
+            |b, (m, kv)| b.iter(|| m.hamiltonian(at(black_box(kv)), Gauge::Lattice).unwrap()),
         );
         group.bench_with_input(
             BenchmarkId::new("Atom", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_ham(black_box(kv), Gauge::Atom)),
+            |b, (m, kv)| b.iter(|| m.hamiltonian(at(black_box(kv)), Gauge::Atom).unwrap()),
         );
     }
     // Spinful separately
@@ -263,12 +283,12 @@ fn bench_gen_ham(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("Lattice", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_ham(black_box(kv), Gauge::Lattice)),
+            |b, (m, kv)| b.iter(|| m.hamiltonian(at(black_box(kv)), Gauge::Lattice).unwrap()),
         );
         group.bench_with_input(
             BenchmarkId::new("Atom", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_ham(black_box(kv), Gauge::Atom)),
+            |b, (m, kv)| b.iter(|| m.hamiltonian(at(black_box(kv)), Gauge::Atom).unwrap()),
         );
     }
     group.finish();
@@ -283,12 +303,12 @@ fn bench_gen_v(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("Atom_gauge", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_v(black_box(kv), Gauge::Atom)),
+            |b, (m, kv)| b.iter(|| m.velocity(at(black_box(kv)), Gauge::Atom).unwrap()),
         );
         group.bench_with_input(
             BenchmarkId::new("Lattice_gauge", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_v(black_box(kv), Gauge::Lattice)),
+            |b, (m, kv)| b.iter(|| m.velocity(at(black_box(kv)), Gauge::Lattice).unwrap()),
         );
     }
     // Spinful separately
@@ -298,12 +318,12 @@ fn bench_gen_v(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("Atom_gauge", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_v(black_box(kv), Gauge::Atom)),
+            |b, (m, kv)| b.iter(|| m.velocity(at(black_box(kv)), Gauge::Atom).unwrap()),
         );
         group.bench_with_input(
             BenchmarkId::new("Lattice_gauge", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.gen_v(black_box(kv), Gauge::Lattice)),
+            |b, (m, kv)| b.iter(|| m.velocity(at(black_box(kv)), Gauge::Lattice).unwrap()),
         );
     }
     group.finish();
@@ -318,7 +338,7 @@ fn bench_solve_onek(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("eigh", name),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.solve_onek(black_box(kv)).unwrap()),
+            |b, (m, kv)| b.iter(|| m.eigenpairs(at(black_box(kv))).unwrap()),
         );
     }
     // Spinful separately
@@ -327,7 +347,7 @@ fn bench_solve_onek(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("eigh", "spinful(4sta)"),
             &(&m, &kvec),
-            |b, (m, kv)| b.iter(|| m.solve_onek(black_box(kv)).unwrap()),
+            |b, (m, kv)| b.iter(|| m.eigenpairs(at(black_box(kv))).unwrap()),
         );
     }
     group.finish();
@@ -337,23 +357,22 @@ fn bench_solve_band_parallel(c: &mut Criterion) {
     let mut group = c.benchmark_group("solve_band_all_parallel");
     let model = build_small();
     let nk = 51;
-    let kmesh = arr1(&[nk, nk]);
-    let kvec = gen_kmesh(&kmesh).unwrap();
+    let kvec = KMesh::new([nk, nk]).unwrap();
     group.bench_function("small_101x101", |b| {
-        b.iter(|| model.solve_band_all_parallel(black_box(&kvec)).unwrap())
+        b.iter(|| model.energies(on(black_box(&kvec)).parallel()).unwrap())
     });
 
     let dense = build_dense();
     let points = Array2::from_shape_fn((128, 1), |(i, _)| i as f64 / 128.0);
     group.bench_function("dense_128sta_257R_128k_batched", |b| {
-        b.iter(|| dense.solve_band_all_parallel(black_box(&points)).unwrap())
+        b.iter(|| dense.energies(on(black_box(&points)).parallel()).unwrap())
     });
     group.bench_function("dense_128sta_257R_128k_pointwise", |b| {
         b.iter(|| {
             let mut bands = Array2::zeros((points.nrows(), dense.nsta()));
             Zip::from(black_box(&points).outer_iter())
                 .and(bands.outer_iter_mut())
-                .par_for_each(|k, mut row| row.assign(&dense.solve_band_onek(&k).unwrap()));
+                .par_for_each(|k, mut row| row.assign(&dense.energies(at(&k)).unwrap()));
             bands
         })
     });
@@ -365,31 +384,35 @@ fn bench_batch_construction(c: &mut Criterion) {
     let model = build_dense();
     let points = Array2::from_shape_fn((16, 1), |(i, _)| i as f64 / 16.0);
     group.bench_function("ham_batch_16k", |b| {
-        b.iter(|| model.gen_ham_batch(black_box(&points), Gauge::Atom))
+        b.iter(|| {
+            model
+                .hamiltonian(on(black_box(&points)), Gauge::Atom)
+                .unwrap()
+        })
     });
     group.bench_function("ham_pointwise_16k", |b| {
         b.iter(|| {
             black_box(&points)
                 .outer_iter()
-                .map(|k| model.gen_ham(&k, Gauge::Atom))
+                .map(|k| model.hamiltonian(at(&k), Gauge::Atom).unwrap())
                 .collect::<Vec<_>>()
         })
     });
     group.bench_function("velocity_batch_16k", |b| {
-        b.iter(|| model.gen_v_batch(black_box(&points), Gauge::Atom))
+        b.iter(|| model.velocity(on(black_box(&points)), Gauge::Atom).unwrap())
     });
     group.bench_function("velocity_pointwise_16k", |b| {
         b.iter(|| {
             black_box(&points)
                 .outer_iter()
-                .map(|k| model.gen_v(&k, Gauge::Atom))
+                .map(|k| model.velocity(at(&k), Gauge::Atom).unwrap())
                 .collect::<Vec<_>>()
         })
     });
     group.finish();
 }
 
-/// The entry point the Brillouin-zone response solvers call: direction-projected
+/// The public counterpart of the response solvers’ kernel: direction-projected
 /// velocity blocks with atom-gauge corrections. `build_dense` has zero orbital
 /// positions, so the existing velocity benchmarks cannot show the tau term;
 /// these models use real fractional positions.
@@ -405,7 +428,9 @@ fn bench_gen_v_projected_batch(c: &mut Criterion) {
     for (name, gauge) in [("Atom", Gauge::Atom), ("Lattice", Gauge::Lattice)] {
         group.bench_function(format!("{name}/medium(18sta)"), |b| {
             b.iter(|| {
-                medium.gen_v_projected_batch(black_box(&points), gauge, black_box(&directions))
+                medium
+                    .velocity_projected(on(black_box(&points)), gauge, black_box(&directions))
+                    .unwrap()
             })
         });
     }
@@ -413,7 +438,9 @@ fn bench_gen_v_projected_batch(c: &mut Criterion) {
     let spinful = build_small_spinful();
     group.bench_function("Atom/spinful(4sta)", |b| {
         b.iter(|| {
-            spinful.gen_v_projected_batch(black_box(&points), Gauge::Atom, black_box(&directions))
+            spinful
+                .velocity_projected(on(black_box(&points)), Gauge::Atom, black_box(&directions))
+                .unwrap()
         })
     });
     group.finish();
@@ -495,7 +522,8 @@ fn bench_hall_conductivity(c: &mut Criterion) {
     group.bench_function("small_21x21", |b| {
         b.iter(|| {
             model
-                .hall_conductivity(black_box(&params), [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)
+                .response(black_box(&params))
+                .hall([[1.0, 0.0], [0.0, 1.0]], 1e-3, None)
                 .unwrap()
         })
     });
@@ -505,10 +533,15 @@ fn bench_hall_conductivity(c: &mut Criterion) {
 fn bench_dos(c: &mut Criterion) {
     let mut group = c.benchmark_group("dos");
     let model = build_small();
-    let kmesh = arr1(&[31, 31]);
+    let shape = [31, 31];
 
     group.bench_function("small_31x31", |b| {
-        b.iter(|| model.dos(black_box(&kmesh), -3.0, 3.0, 500, 1e-2).unwrap())
+        b.iter(|| {
+            // The previous DOS call also generated both grids inside the timed work.
+            let mesh = KMesh::new(black_box(shape)).unwrap();
+            let energy = EnergyGrid::new(-3.0, 3.0, 500).unwrap();
+            model.dos(&mesh, &energy, 1e-2).unwrap()
+        })
     });
     group.finish();
 }
@@ -588,25 +621,25 @@ fn bench_surfgreen(c: &mut Criterion) {
 
     group.bench_function("from_Model", |b| {
         b.iter(|| {
-            let sg = SurfGreen::from_Model(black_box(&m), 0, 0.01, None).unwrap();
+            let sg = SurfGreen::from_model(black_box(&m), 0, 0.01, None).unwrap();
             black_box(sg)
         })
     });
 
-    let sg = SurfGreen::from_Model(&m, 0, 0.01, None).unwrap();
+    let sg = SurfGreen::from_model(&m, 0, 0.01, None).unwrap();
     let kvec_1d_sg = arr1(&[0.3]);
     group.bench_function("gen_ham_onek", |b| {
         b.iter(|| {
-            let (h0, hr) = sg.gen_ham_onek(black_box(&kvec_1d_sg)).unwrap();
+            let (h0, hr) = sg.principal_layer(black_box(&kvec_1d_sg)).unwrap();
             black_box((h0, hr))
         })
     });
 
-    let sg = SurfGreen::from_Model(&m, 1, 0.01, None).unwrap();
+    let sg = SurfGreen::from_model(&m, 1, 0.01, None).unwrap();
     let kvec_1d = arr1(&[0.3]);
     group.bench_function("surf_green_one", |b| {
         b.iter(|| {
-            let r = sg.surf_green_one(black_box(&kvec_1d), 0.0).unwrap();
+            let r = sg.spectrum_at(black_box(&kvec_1d), 0.0).unwrap();
             black_box(r)
         })
     });
@@ -615,7 +648,7 @@ fn bench_surfgreen(c: &mut Criterion) {
     group.bench_function("surf_green_onek", |b| {
         b.iter(|| {
             let r = sg
-                .surf_green_onek(black_box(&kvec_1d), black_box(&energies))
+                .spectrum_on(black_box(&kvec_1d), black_box(&energies))
                 .unwrap();
             black_box(r)
         })
@@ -646,7 +679,8 @@ fn bench_ahc_ec_2d(c: &mut Criterion) {
             b.iter(|| {
                 let r = black_box(
                     model
-                        .hall_conductivity(black_box(&params), [[1.0, 0.0], [0.0, 1.0]], eta, None)
+                        .response(black_box(&params))
+                        .hall([[1.0, 0.0], [0.0, 1.0]], eta, None)
                         .unwrap(),
                 );
                 black_box(r)
@@ -674,10 +708,8 @@ fn bench_intrinsic_ec_2d(c: &mut Criterion) {
             b.iter(|| {
                 let r = black_box(
                     model
-                        .intrinsic_nonlinear_hall(
-                            black_box(&params),
-                            [[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-                        )
+                        .response(black_box(&params))
+                        .intrinsic_hall([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
                         .unwrap(),
                 );
                 black_box(r)
@@ -713,7 +745,8 @@ fn bench_response_paths(c: &mut Criterion) {
             b.iter(|| {
                 black_box(
                     medium
-                        .hall_conductivity(black_box(&params), xy, eta, None)
+                        .response(black_box(&params))
+                        .hall(xy, eta, None)
                         .unwrap(),
                 )
             })
@@ -737,7 +770,8 @@ fn bench_response_paths(c: &mut Criterion) {
             b.iter(|| {
                 black_box(
                     medium
-                        .hall_conductivity(black_box(&hall_cut), xy, eta, None)
+                        .response(black_box(&hall_cut))
+                        .hall(xy, eta, None)
                         .unwrap(),
                 )
             })
@@ -773,9 +807,9 @@ fn bench_response_paths(c: &mut Criterion) {
         group.bench_function(label, |b| {
             b.iter(|| {
                 let result = if tensor {
-                    medium.optical_conductivity_tensor(black_box(&params), eta)
+                    medium.response(black_box(&params)).optical_tensor(eta)
                 } else {
-                    medium.optical_conductivity(black_box(&params), xy, eta)
+                    medium.response(black_box(&params)).optical(xy, eta)
                 };
                 black_box(result.unwrap())
             })
@@ -795,7 +829,8 @@ fn bench_response_paths(c: &mut Criterion) {
         b.iter(|| {
             black_box(
                 medium
-                    .quantum_geometry(black_box(&geometry), xy, eta)
+                    .response(black_box(&geometry))
+                    .quantum_geometry(xy, eta)
                     .unwrap(),
             )
         })
@@ -829,8 +864,8 @@ fn bench_response_paths(c: &mut Criterion) {
             b.iter(|| {
                 black_box(
                     spinful
-                        .extrinsic_nonlinear_hall(
-                            black_box(&params),
+                        .response(black_box(&params))
+                        .extrinsic_hall(
                             [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
                             eta,
                             Some(SpinDirection::Z),
@@ -856,7 +891,8 @@ fn bench_response_paths(c: &mut Criterion) {
         b.iter(|| {
             black_box(
                 intrinsic_model
-                    .intrinsic_nonlinear_hall(black_box(&intrinsic), xxy)
+                    .response(black_box(&intrinsic))
+                    .intrinsic_hall(xxy)
                     .unwrap(),
             )
         })
@@ -876,10 +912,8 @@ fn bench_response_paths(c: &mut Criterion) {
         b.iter(|| {
             black_box(
                 intrinsic_3d_model
-                    .intrinsic_nonlinear_hall(
-                        black_box(&intrinsic_3d),
-                        [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                    )
+                    .response(black_box(&intrinsic_3d))
+                    .intrinsic_hall([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
                     .unwrap(),
             )
         })
@@ -900,7 +934,8 @@ fn bench_floquet_effective(c: &mut Criterion) {
             b.iter(|| {
                 black_box(
                     black_box(&model)
-                        .floquet_effective_model(black_box(&light), Some(black_box(&options)))
+                        .driven(black_box(&light))
+                        .effective(black_box(&options))
                         .unwrap(),
                 )
             })

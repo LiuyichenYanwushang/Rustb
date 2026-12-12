@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de};
 
 #[test]
 fn validation_rejects_singular_lattices_and_nonfinite_operators() {
-    let valid = Model::<false, 2, HasRMatrix>::tb_model(
+    let valid = Model::<false, 2, HasRMatrix>::new(
         array![[1.0, 0.2], [0.3, 1.0]],
         array![[0.0, 0.0]],
         None,
@@ -25,7 +25,7 @@ fn validation_rejects_singular_lattices_and_nonfinite_operators() {
                 ..
             })
         ));
-        assert!(Model::<false, 2>::tb_model(lattice, array![[0.0, 0.0]], None).is_err());
+        assert!(Model::<false, 2>::new(lattice, array![[0.0, 0.0]], None).is_err());
         let encoded = toml::to_string(&model).unwrap();
         assert!(toml::from_str::<Model<false, 2, HasRMatrix>>(&encoded).is_err());
     }
@@ -55,7 +55,7 @@ fn validation_rejects_singular_lattices_and_nonfinite_operators() {
 
 #[test]
 fn validation_rejects_nonfinite_atomic_and_orbital_geometry() {
-    let valid = Model::<false, 2>::tb_model(
+    let valid = Model::<false, 2>::new(
         Array2::eye(2),
         array![[0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -108,7 +108,7 @@ where
     } else {
         array![[0.125, 0.0, 0.0], [0.0, 0.25, 0.0]]
     };
-    let mut model = Model::<SPIN, 3, R>::tb_model_with_state_centres(
+    let mut model = Model::<SPIN, 3, R>::from_state_centres(
         Array2::eye(3),
         centres,
         Some(vec![Atom::with_orbitals(
@@ -119,10 +119,14 @@ where
     )
     .unwrap();
     model.atoms[0].set_magnetic_moment([0.0, 0.0, 2.0]).unwrap();
-    model.set_hop(Complex::new(0.3, -0.2), 0, 1, &array![1, 0, 0], None);
-    model.add_hop(0.7, 0, 1, &array![1, 0, 0], None);
+    model
+        .set_hop(Complex::new(0.3, -0.2), 0, 1, &array![1, 0, 0], None)
+        .unwrap();
+    model.add_hop(0.7, 0, 1, &array![1, 0, 0], None).unwrap();
     if SPIN {
-        model.set_hop(0.4, 0, 1, &array![0, 0, 0], SpinDirection::Y);
+        model
+            .set_hop(0.4, 0, 1, &array![0, 0, 0], SpinDirection::Y)
+            .unwrap();
     }
     if R::HAS_RMATRIX {
         let last = model.nsta() - 1;
@@ -154,7 +158,7 @@ where
 fn non_contiguous_model() -> Model<false, 3> {
     // Orbitals are owned explicitly; their positions are near their parent
     // atoms here, but displaced Wannier centres are accepted with a warning.
-    Model::tb_model(
+    Model::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 0.0]],
         Some(vec![
@@ -181,7 +185,7 @@ fn atom_view_borrows_explicit_non_contiguous_orbitals() {
 
 #[test]
 fn spinful_orbital_access_uses_paired_slots_and_first_centres() {
-    let mut model = Model::<true, 1>::tb_model_with_state_centres(
+    let mut model = Model::<true, 1>::from_state_centres(
         array![[2.0]],
         array![[0.125], [0.25], [0.625], [-0.25]],
         Some(vec![Atom::with_orbitals(
@@ -191,7 +195,7 @@ fn spinful_orbital_access_uses_paired_slots_and_first_centres() {
         )]),
     )
     .unwrap();
-    model.set_projection(&vec![OrbProj::s, OrbProj::pz]);
+    model.set_projection(&[OrbProj::s, OrbProj::pz]).unwrap();
     assert_eq!((model.norb(), model.nsta()), (2, 4));
     let atom = model.atom(AtomId::new(0)).unwrap();
     assert_eq!(atom.orbitals().len(), 2);
@@ -216,11 +220,11 @@ fn spinful_orbital_access_uses_paired_slots_and_first_centres() {
 
 #[test]
 fn orbital_only_model_has_no_fabricated_atoms() {
-    let model = Model::<false, 3>::tb_model(Array2::eye(3), array![[0.0, 0.0, 0.0]], None).unwrap();
+    let model = Model::<false, 3>::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], None).unwrap();
     assert!(model.atoms.is_empty());
     assert_eq!(model.orbital_owners().unwrap(), vec![None]);
     assert!(matches!(
-        model.orb_angular(),
+        model.orbital_angular(),
         Err(TbError::MissingAtomicStructure)
     ));
 }
@@ -237,7 +241,7 @@ fn rmatrix_diagonal_is_cartesian_orbital_position() {
         [0.7, -0.2, 0.9],
         [1.4, 0.8, 0.0]
     ];
-    let model = Model::<true, 3, HasRMatrix>::tb_model_with_state_centres(lat, orb, None).unwrap();
+    let model = Model::<true, 3, HasRMatrix>::from_state_centres(lat, orb, None).unwrap();
     let rmatrix = model.rmatrix.as_array4();
     let cart = model.orb.dot(&model.lat);
     for i in 0..model.nsta() {
@@ -256,7 +260,7 @@ fn validate_warns_but_accepts_orbitals_far_from_their_atom() {
     // The old hard error was downgraded to a soft warning: displaced Wannier
     // centres are valid model geometry, while symmetry/irrep algorithms check
     // atom centring themselves.
-    let ok = Model::<false, 3>::tb_model(
+    let ok = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.05, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -267,7 +271,7 @@ fn validate_warns_but_accepts_orbitals_far_from_their_atom() {
     );
     assert!(ok.is_ok(), "deviation within threshold must pass");
 
-    let displaced = Model::<false, 3>::tb_model(
+    let displaced = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.15, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -283,7 +287,7 @@ fn validate_warns_but_accepts_orbitals_far_from_their_atom() {
 
     // Periodicity-aware: 0.97 vs 0.03 is 0.06 apart mod 1 (across the
     // boundary) — must pass even though the raw difference is 0.94.
-    let across_boundary = Model::<false, 3>::tb_model(
+    let across_boundary = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.97, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -303,7 +307,7 @@ fn remove_last_orbital_is_transactional() {
     // Regression: removing every orbital mutated all arrays before the
     // final validate() reported NoOrbitals, leaving the caller's model
     // corrupted. The error must fire before any mutation.
-    let mut model = Model::<false, 3>::tb_model(
+    let mut model = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -330,20 +334,20 @@ fn remove_last_orbital_is_transactional() {
 }
 
 #[test]
-fn tb_model_rejects_empty_orbital_set() {
-    // Regression: tb_model with a zero-row orb matrix used to succeed and
+fn model_new_rejects_empty_orbital_set() {
+    // Regression: Model::new with a zero-row orb matrix used to succeed and
     // produce a model that silently flowed into solve/response entry
     // points. It must now fail with NoOrbitals.
-    let result = Model::<false, 3>::tb_model(Array2::eye(3), Array2::<f64>::zeros((0, 3)), None);
+    let result = Model::<false, 3>::new(Array2::eye(3), Array2::<f64>::zeros((0, 3)), None);
     assert!(matches!(result, Err(TbError::NoOrbitals)));
 }
 
 #[test]
-fn orb_angular_rejects_unowned_orbitals() {
+fn orbital_angular_rejects_unowned_orbitals() {
     // Regression: an orbital not owned by any atom used to silently keep
     // zero angular-momentum matrix elements (indistinguishable from a
     // genuine s-orbital). It must now produce a clear error.
-    let model = Model::<false, 3>::tb_model(
+    let model = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -353,7 +357,7 @@ fn orb_angular_rejects_unowned_orbitals() {
         )]),
     )
     .unwrap();
-    let err = model.orb_angular().unwrap_err();
+    let err = model.orbital_angular().unwrap_err();
     assert!(
         err.to_string().contains("has no owner"),
         "unexpected error: {err}"
@@ -362,7 +366,7 @@ fn orb_angular_rejects_unowned_orbitals() {
 
 #[test]
 fn duplicate_orbital_ownership_is_rejected() {
-    let result = Model::<false, 3>::tb_model(
+    let result = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0]],
         Some(vec![
@@ -404,7 +408,7 @@ fn explicit_atom_removal_modes_preserve_their_named_semantics() {
     assert_eq!(metadata_only.natom(), 0);
 
     let mut cascading = non_contiguous_model();
-    cascading.remove_atoms_and_orbitals(&[0]).unwrap();
+    cascading.remove_atom(&[0]).unwrap();
     assert_eq!(cascading.natom(), 1);
     assert_eq!(cascading.norb(), 1);
     assert_eq!(cascading.atoms[0].orbitals(), &[OrbitalId::new(0)]);
@@ -412,7 +416,7 @@ fn explicit_atom_removal_modes_preserve_their_named_semantics() {
 
 #[test]
 fn orbital_only_supercell_remains_orbital_only() {
-    let model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.25]], None).unwrap();
+    let model = Model::<false, 1>::new(array![[1.0]], array![[0.25]], None).unwrap();
     let supercell = model.make_supercell(&array![[2.0]]).unwrap();
     assert_eq!(supercell.norb(), 2);
     assert!(supercell.atoms.is_empty());
@@ -422,7 +426,7 @@ fn orbital_only_supercell_remains_orbital_only() {
 
 #[test]
 fn supercell_replicates_optional_atom_moments() {
-    let mut model = Model::<false, 1>::tb_model(
+    let mut model = Model::<false, 1>::new(
         array![[1.0]],
         array![[0.25]],
         Some(vec![Atom::with_orbitals(
@@ -456,10 +460,10 @@ fn model_serde_round_trips_all_type_level_storage_combinations() {
 fn spinful_common_and_full_state_constructors_are_distinct() {
     let common = array![[0.125], [0.375]];
     let duplicated =
-        Model::<true, 1, HasRMatrix>::tb_model(array![[2.0]], common.clone(), None).unwrap();
+        Model::<true, 1, HasRMatrix>::new(array![[2.0]], common.clone(), None).unwrap();
     assert_eq!(duplicated.orb, array![[0.125], [0.375], [0.125], [0.375]]);
     assert_eq!((duplicated.norb(), duplicated.nsta()), (2, 4));
-    let rebuilt = Model::<true, 1, HasRMatrix>::tb_model_with_state_centres(
+    let rebuilt = Model::<true, 1, HasRMatrix>::from_state_centres(
         duplicated.lat.clone(),
         duplicated.orb.clone(),
         None,
@@ -468,8 +472,7 @@ fn spinful_common_and_full_state_constructors_are_distinct() {
     assert_eq!(rebuilt.orb, duplicated.orb);
     assert_eq!(rebuilt.rmatrix.0, duplicated.rmatrix.0);
     let spinless =
-        Model::<false, 1>::tb_model_with_state_centres(array![[2.0]], common.clone(), None)
-            .unwrap();
+        Model::<false, 1>::from_state_centres(array![[2.0]], common.clone(), None).unwrap();
     assert_eq!(spinless.orb, common);
     assert_eq!((spinless.norb(), spinless.nsta()), (2, 2));
 }
@@ -482,12 +485,9 @@ fn spinful_state_centres_reject_invalid_geometry_and_compact_wire_storage() {
         [0.625, 0.25, 0.0],
         [-0.125, 0.0, 0.5]
     ];
-    let valid = Model::<true, 3, HasRMatrix>::tb_model_with_state_centres(
-        Array2::eye(3),
-        full.clone(),
-        None,
-    )
-    .unwrap();
+    let valid =
+        Model::<true, 3, HasRMatrix>::from_state_centres(Array2::eye(3), full.clone(), None)
+            .unwrap();
     let mut bad_down = full.clone();
     bad_down[[3, 2]] = f64::NAN;
     for centres in [
@@ -497,7 +497,7 @@ fn spinful_state_centres_reject_invalid_geometry_and_compact_wire_storage() {
         bad_down,
     ] {
         assert!(
-            Model::<true, 3, HasRMatrix>::tb_model_with_state_centres(
+            Model::<true, 3, HasRMatrix>::from_state_centres(
                 Array2::eye(3),
                 centres.clone(),
                 None,
@@ -532,8 +532,7 @@ fn spinful_state_centres_reject_invalid_geometry_and_compact_wire_storage() {
 #[test]
 fn model_serde_checks_required_fields_types_and_storage() {
     let model =
-        Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), array![[0.0, 0.0, 0.0]], None)
-            .unwrap();
+        Model::<false, 3, HasRMatrix>::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], None).unwrap();
     let value = toml::Value::try_from(&model).unwrap();
     let encoded = toml::to_string(&value).unwrap();
     let stripped: Model<false, 3> = toml::from_str(&encoded).unwrap();
@@ -587,8 +586,7 @@ fn model_serde_checks_required_fields_types_and_storage() {
 #[test]
 fn model_serde_rejects_unknown_and_duplicate_fields() {
     let model =
-        Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), array![[0.0, 0.0, 0.0]], None)
-            .unwrap();
+        Model::<false, 3, HasRMatrix>::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], None).unwrap();
     let value = toml::Value::try_from(&model).unwrap();
     for field in ["spin", "rmatrix", "unexpected"] {
         let mut fields: Vec<_> = value.as_table().unwrap().clone().into_iter().collect();
@@ -619,7 +617,7 @@ fn model_serde_rejects_unknown_and_duplicate_fields() {
 
 #[test]
 fn legacy_atom_counts_deserialize_to_contiguous_typed_ids() {
-    let mut model = Model::<false, 3>::tb_model(
+    let mut model = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
         Some(vec![
@@ -654,7 +652,7 @@ fn standalone_legacy_atom_deserialization_is_rejected() {
     // producing overlapping OrbitalIds that surfaced later as a cryptic
     // DuplicateOrbitalOwner at Model attach. It must now be rejected with
     // a migration hint.
-    let model = Model::<false, 3>::tb_model(
+    let model = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(
@@ -680,7 +678,7 @@ fn standalone_legacy_atom_deserialization_is_rejected() {
 
 #[test]
 fn legacy_zero_magnetic_alias_is_distinct_from_a_missing_moment() {
-    let model = Model::<false, 3>::tb_model(
+    let model = Model::<false, 3>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0]],
         Some(vec![Atom::with_orbitals(

@@ -9,46 +9,51 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
 //! let k = arr1(&[0.25, 0.0]);
 //!
 //! // Energies ascend independently at every k-point.
-//! let bands = model.solve_band_onek(&k)?;
+//! let bands = model.energies(at(&k))?;
 //! assert_eq!(bands.len(), model.nsta());
 //! assert!(bands.iter().zip(bands.iter().skip(1)).all(|(a, b)| a <= b));
 //!
 //! // Eigenvectors are row kets: H C^T = C^T diag(E).
-//! let (energies, kets) = model.solve_onek(&k)?;
-//! let h = model.gen_ham(&k, Gauge::Atom);
-//! for (n, energy) in energies.iter().enumerate() {
-//!     let ket = kets.row(n).to_owned();
+//! let states = model.eigenpairs(at(&k))?;
+//! let h = model.hamiltonian(at(&k), Gauge::Atom)?;
+//! for (n, energy) in states.energies.iter().enumerate() {
+//!     let ket = states.vectors.row(n).to_owned();
 //!     let residual = h.dot(&ket) - ket.mapv(|z| z * *energy);
 //!     assert!(residual.iter().all(|z| z.norm() < 1e-10));
 //! }
 //!
 //! // Energy windows are half-open, (low, high], with an absolute tolerance;
 //! // a nonpositive tolerance selects LAPACK's default.
-//! let window = model.solve_band_range_onek(&k, (-1.0, 1.0), 0.0)?;
+//! let window = model.energies(at(&k).window(-1.0, 1.0, 0.0))?;
 //! assert!(window.iter().all(|&e| e > -1.0 && e <= 1.0));
 //!
 //! // Batched solvers share one Fourier preparation and keep input order.
-//! let points = gen_kmesh::<f64>(&arr1(&[8usize, 8]))?;
-//! let batch = model.solve_band_all_parallel(&points)?;
+//! let points = KMesh::new([8, 8])?;
+//! let batch = model.energies(on(&points).parallel())?;
 //! assert_eq!(batch.dim(), (64, model.nsta()));
-//! let (batch_e, batch_c) = model.solve_all_parallel(&points)?;
-//! assert_eq!(batch_e.dim(), (64, model.nsta()));
-//! assert_eq!(batch_c.dim(), (64, model.nsta(), model.nsta()));
+//! let batch = model.eigenpairs(on(&points).parallel())?;
+//! assert_eq!(batch.energies.dim(), (64, model.nsta()));
+//! assert_eq!(batch.vectors.dim(), (64, model.nsta(), model.nsta()));
+//! // Project one operator at every k, without another diagonalization.
+//! let identity = ndarray::Array2::eye(model.nsta());
+//! let norms = batch.expectation(&identity)?;
+//! assert!(norms.iter().all(|z| (z - 1.).norm() < 1e-10));
 //! # Ok(())
 //! # }
 //! ```
 use crate::Gauge;
 use crate::Model;
 use crate::RMatrixData;
-use crate::error::{Result, TbError};
+use crate::error::{Result, TbError, check_array_size};
 use crate::ndarray_lapack::{eigh_full, eigh_r, eigvalsh_r, eigvalsh_v};
+use crate::{Batch, Eigenpairs, EnergyWindow, Point};
 use ndarray::prelude::*;
 use ndarray::*;
 use ndarray_linalg::*;
@@ -301,7 +306,9 @@ fn batch_plan(
 }
 
 // Finite model data can still overflow during the Fourier sum or gauge transform.
-fn check_finite_hamiltonian<S: Data<Elem = Complex<f64>>>(ham: &ArrayBase<S, Ix2>) -> Result<()> {
+pub(crate) fn check_finite_hamiltonian<S: Data<Elem = Complex<f64>>>(
+    ham: &ArrayBase<S, Ix2>,
+) -> Result<()> {
     if ham.iter().any(|z| !z.re.is_finite() || !z.im.is_finite()) {
         return Err(TbError::Other(
             "H(k) contains nonfinite matrix elements".into(),
@@ -310,89 +317,30 @@ fn check_finite_hamiltonian<S: Data<Elem = Complex<f64>>>(ham: &ArrayBase<S, Ix2
     Ok(())
 }
 
-/// Solve the tight-binding Hamiltonian H(k).
+/// Solve for energies or row kets. The query fixes the result rank at compile time.
 ///
-/// 本征值按能量升序排列；Rustb 返回的本征矢以“能带为行、基底分量为列”。
+/// | Query | Energies | Vectors |
+/// | --- | --- | --- |
+/// | [`at(&k)`](crate::at) | `(nband,)` | `(nband, basis_dim)` |
+/// | [`at(&k).window(low, high, tol)`](Point::window) | `(selected,)` | `(selected, basis_dim)` |
+/// | [`on(&points)`](crate::on), optionally [parallel](Batch::parallel) | `(nk, nband)` | `(nk, nband, basis_dim)` |
 ///
-/// 本 trait 同时为电子模型 [`Model`](crate::Model) 与磁振子模型
-/// [`Magnon`](crate::Magnon) 实现：
+/// [`CollinearModel`](crate::CollinearModel) returns [`Channels`](crate::Channels) of
+/// these results, with no sorting or alignment between channels. The selected
+/// counts can differ. For every model, energies ascend independently at each
+/// point. Batches preserve point order and validate the model once per channel.
 ///
-/// - **电子 `Model`**：使用 [`Gauge::Atom`] 求解厄米 $H(\mathbf k)$，返回长度
-///   `nsta` 的本征能量与 `(nsta, nsta)`（或 `(nk, nsta, nsta)`）酉归一化本征矢；
-///   `solve_*_range_onek` 的 `tolerance` 传给 LAPACK 区间特征值求解器。
-/// - **磁振子 `Magnon`**：求解博戈留波夫矩阵 [`Magnon::gen_bdg`](crate::Magnon::gen_bdg)
-///   的正频 paraunitary (Colpa) 本征系，返回长度 `nspin` 的非负频率（eV）与
-///   `(nspin, 2 * nspin)`（或 `(nq, nspin, 2 * nspin)`）的 Nambu 基底本征矢
-///   （正频模满足 $\phi\_m^\dagger g \phi\_m = 1$，零频 Goldstone 模为 $H$ 的单位欧氏核向量）；
-///   `solve_*_range_onek` 校验 `tolerance` 有限性后在完整 Colpa 谱上按 `(low, high]` 筛选。
-///
-/// 泛型代码应使用 [`Solve::nband`] 和 [`Solve::basis_dim`] 分配能带轴与基底轴，
-/// 不要直接假设二者都等于 `nsta`。
-///
-/// 电子模型的完整数组轴、共轭、规范及基底变换约定见 [`Solve::solve_onek`] 和
-/// [`Solve::solve_all`]。
-///
-/// All methods return errors for invalid models, incorrectly sized or nonfinite
-/// k-points, nonfinite generated Hamiltonians, and eigensolver failures.
-/// Models must pass [`Model::validate`] and have Hermitian H(k); Hermiticity
-/// remains the caller's responsibility. Batched methods validate the model once
-/// per call and preserve input k-point order, including for empty batches.
-pub trait Solve {
-    /// Number of bands returned by the solve methods.
-    ///
-    /// This is the length of the energy arrays and the band axis of the batched
-    /// results. For an electronic [`Model`](crate::Model) it is `nsta`; for a
-    /// [`Magnon`](crate::Magnon) it is `nspin()` (the positive Colpa branch),
-    /// while each eigenvector has [`Self::basis_dim`] components.
-    fn nband(&self) -> usize;
+/// # Errors
+/// Invalid models, incorrectly sized or nonfinite coordinates, invalid window
+/// parameters, nonfinite Hamiltonians and eigensolver failures give errors.
+/// Electronic matrices must be Hermitian; only one triangle is used by LAPACK.
+pub trait Solve<Q> {
+    type Energies;
+    type Eigenpairs;
 
-    /// Width of one eigenvector row returned by the solve methods.
-    ///
-    /// For an electronic [`Model`](crate::Model) the eigenvectors are square,
-    /// so this equals [`Self::nband`]. For a [`Magnon`](crate::Magnon) it is
-    /// `2 * nspin()`: the Nambu basis contains both particle and hole blocks.
-    fn basis_dim(&self) -> usize {
-        self.nband()
-    }
-
-    /// Solve energy bands at a single k-point.
-    ///
-    /// 返回长度为 [`Self::nband`] 的实数数组，按能量非递减排列：`E[0] <= E[1] <= ...`。
-    /// 这是所有态的统一能量排序，不是轨道顺序、自旋分块顺序或按能量绝对值排序。
-    /// Errors follow the shared [`Solve`] contract.
-    fn solve_band_onek<S: Data<Elem = f64>>(&self, kvec: &ArrayBase<S, Ix1>)
-    -> Result<Array1<f64>>;
-    /// Solve only energies in the half-open energy window `(low, high]`.
-    ///
-    /// `energy_window` bounds use the model's energy units (usually eV).
-    /// For an electronic model `tolerance` is LAPACK's absolute energy
-    /// convergence tolerance in those same units; nonpositive values select
-    /// LAPACK's default tolerance. For a magnon model the full Colpa spectrum is
-    /// computed and filtered by `(low, high]`, so `tolerance` is only checked
-    /// for finiteness and does not change the result.
-    /// Returns ascending energies of length at most [`Self::nband`], or an empty
-    /// array if no band is selected.
-    ///
-    /// # Errors
-    /// In addition to the shared [`Solve`] errors, rejects nonfinite or unordered
-    /// window bounds and a nonfinite tolerance. See [`Self::solve_range_onek`]
-    /// for the counterpart that also returns eigenvectors.
-    fn solve_band_range_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<Array1<f64>>;
-    /// Solve energy bands at all given k-points.
-    ///
-    /// 返回形状 `(nk, self.nband())`，`bands[[ik, n]]` 对应输入第 `ik` 个 k 点的
-    /// 第 `n` 小能量。每个 k 点独立升序排序，不进行跨 k 点的能带追踪。
-    /// Batches use the same construction and adaptive memory budget as
-    /// [`Solve::solve_band_all_parallel`]. A serial call uses one worker's share
-    /// from the current Rayon pool, including inside an outer parallel loop.
-    /// Errors follow the shared [`Solve`] contract.
-    fn solve_band_all<S: Data<Elem = f64>>(&self, kvec: &ArrayBase<S, Ix2>) -> Result<Array2<f64>>;
-    /// Solve energy bands in parallel, using bounded batches of Fourier sums.
+    /// Compute only energies. Electronic batches use bounded Fourier sums;
+    /// orbital phases cancel from the spectrum. Eigenvector solves also need
+    /// storage for the output kets outside this batching budget.
     /// Each job processes a contiguous k-point range and diagonalizes individual
     /// H(k) matrices before building its next batch. Returns eigenvalues in
     /// input k-point order. Configure BLAS threading separately from Rayon.
@@ -419,16 +367,16 @@ pub trait Solve {
     /// are not rejected solely for exceeding the target. Returned arrays,
     /// orbital phases and LAPACK workspace are additional, so allocating the
     /// Fourier buffers does not guarantee the complete solve fits in memory.
-    /// Shape and energy ordering are identical to [`Solve::solve_band_all`].
-    fn solve_band_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<Array2<f64>>;
-    /// Solve energies and eigenvectors at one k-point in [`Gauge::Atom`].
+    fn energies(&self, query: Q) -> Result<Self::Energies>;
+
+    /// Compute energies and matching [`Eigenpairs::vectors`] in one solve.
+    /// The following single-point conventions apply to each slice along
+    /// the leading point axis for a batch. The selected count replaces
+    /// `nband()` in a windowed solve, which may have zero rows.
     ///
     /// # 本征值排序与本征矢的轴
     ///
-    /// 返回 `(energies, evec)`，令 `N = self.nband()`、`M = self.basis_dim()`：
+    /// 下文以 `evec` 表示 `vectors` 字段。对无能窗的单点查询，令 `N = self.nband()`、`M = self.basis_dim()`：
     ///
     /// | 返回值 | 形状/索引 | 含义 |
     /// |---|---|---|
@@ -436,12 +384,12 @@ pub trait Solve {
     /// | `evec` | `(N, M)`，`evec[[n, alpha]]` | 第 `n` 个本征态在第 `alpha` 个基底态上的 ket 系数 |
     ///
     /// `energies[0] <= energies[1] <= ... <= energies[N-1]`，允许相等。
-    /// 对电子 [`Model`](crate::Model)，`M = N = nsta`，本征矢是普通正交归一基；
+    /// 对电子 [`Model`]，`M = N = nsta`，本征矢是普通正交归一基；
     /// 对 [`Magnon`](crate::Magnon)，`N = nspin()`、`M = 2 * nspin()`，本征矢是
     /// Nambu 空间的玻色型本征矢，满足 `gH phi = omega phi` 与
     /// `phi^dagger g phi = 1`（零频 Goldstone 模为 `H` 的单位欧氏零模）。
     /// 下面“行中存的是 ket 系数”和 `C* C^T = I` 的变换公式仅适用于
-    /// [`Model`](crate::Model)；Magnon 用不定度规 `g`，不能用这些公式。
+    /// [`Model`]；Magnon 用不定度规 `g`，不能用这些公式。
     ///
     /// 要求模型的完整 H 为 Hermitian；求解器只使用一个三角，不会验证另一侧是否一致。
     /// 同一索引 `n` 始终配对 `energies[n]` 与 `evec.row(n)`；**一个本征矢是一行，
@@ -453,7 +401,7 @@ pub trait Solve {
     ///
     /// # 行中存的是 ket 系数，不是 bra
     ///
-    /// 令 `C = evec`、`H = self.gen_ham(kvec, Gauge::Atom)`、`D = diag(energies)`。
+    /// 令 `C = evec`、`H = self.hamiltonian(at(kvec), Gauge::Atom)?`、`D = diag(energies)`。
     /// `C[n, alpha] = <alpha | psi_n>`，所以逐元素满足
     /// `sum_beta H[alpha,beta] * C[n,beta] = energies[n] * C[n,alpha]`。
     /// 虽然系数存在二维数组的一行，取出的 `C.row(n)` 是一维数组，可以直接传给
@@ -488,20 +436,20 @@ pub trait Solve {
     /// # Example: 检查复数 Hamiltonian 的返回约定
     ///
     /// ```
-    /// use Rustb::{Gauge, Model, Solve};
+    /// use Rustb::{at, Gauge, Model, Solve};
     /// use ndarray::{array, Array2};
     /// use num_complex::Complex;
     ///
-    /// let mut model = Model::<false, 1>::tb_model(
+    /// let mut model = Model::<false, 1>::new(
     ///     array![[1.0]], array![[0.0], [0.2], [0.4]], None,
     /// ).unwrap();
-    /// model.set_onsite(&array![-0.8, 0.3, 1.2], None);
-    /// model.add_hop(Complex::new(0.4, 0.7), 0, 1, &array![0], None);
-    /// model.add_hop(Complex::new(-0.2, 0.5), 1, 2, &array![1], None);
-    /// model.add_hop(0.17, 0, 0, &array![1], None); // 使能量随 k 改变
+    /// model.set_onsite(&array![-0.8, 0.3, 1.2], None)?;
+    /// model.add_hop(Complex::new(0.4, 0.7), 0, 1, &array![0], None)?;
+    /// model.add_hop(Complex::new(-0.2, 0.5), 1, 2, &array![1], None)?;
+    /// model.add_hop(0.17, 0, 0, &array![1], None)?; // 使能量随 k 改变
     /// let k = array![0.23];
-    /// let h = model.gen_ham(&k, Gauge::Atom);
-    /// let (energies, evec) = model.solve_onek(&k)?;
+    /// let h = model.hamiltonian(at(&k), Gauge::Atom)?;
+    /// let (energies, evec) = model.eigenpairs(at(&k))?.into_parts();
     ///
     /// for n in 0..energies.len() {
     ///     if n > 0 { assert!(energies[n - 1] <= energies[n]); }
@@ -518,207 +466,82 @@ pub trait Solve {
     /// assert!(overlap.iter().zip(&identity).all(|(a, b)| (a - b).norm() < 1e-12));
     /// # Ok::<(), Rustb::error::TbError>(())
     /// ```
-    fn solve_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-    ) -> Result<(Array1<f64>, Array2<Complex<f64>>)>;
-    /// Solve energies and eigenvectors in the half-open energy window `(low, high]`.
-    ///
-    /// Returns ascending energies and row ket coefficients with shape
-    /// `(number_of_selected_bands, self.basis_dim())`, in the same convention as
-    /// [`Self::solve_onek`].
-    /// `energy_window` and `tolerance` use the model's energy units (usually eV).
-    /// For an electronic model `tolerance` is LAPACK's absolute convergence
-    /// tolerance; nonpositive values select its default. For a magnon model the
-    /// full Colpa spectrum is computed and filtered by `(low, high]`, so
-    /// `tolerance` is only checked for finiteness. No selected bands gives empty
-    /// energies and a `(0, self.basis_dim())` eigenvector matrix. See
-    /// [`Self::solve_band_range_onek`] for the energy-only counterpart.
-    ///
-    /// # Errors
-    /// In addition to the shared [`Solve`] errors, rejects nonfinite or unordered
-    /// window bounds and a nonfinite tolerance.
-    fn solve_range_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<(Array1<f64>, Array2<Complex<f64>>)>;
-    /// Solve energies and eigenvectors for all input k-points, serially.
-    ///
-    /// # 数组排列与逐点排序
-    ///
-    /// 输入 `kvec` 的形状为 `(nk, DIM)`，每一行是一个分数倒空间坐标。
-    /// 返回 `(energies, evec)`，令 `N = self.nband()`、`M = self.basis_dim()`：
-    ///
-    /// - `energies.shape() == [nk, N]`，索引为 `energies[[ik, n]]`；
-    /// - `evec.shape() == [nk, N, M]`，索引为 `evec[[ik, n, alpha]]`；
-    /// - 轴 0 是**输入 k 点索引**，轴 1 是**能带索引**，轴 2 是**基底索引**
-    ///   （电子模型 `M = nsta`；磁振子模型 `M = 2 * nspin()`）。
-    ///   `evec.slice(s![ik, n, ..])` 才是一个完整本征矢。
-    ///
-    /// 对 [`Magnon`](crate::Magnon)，轴 2 是 Nambu 基底，本征矢满足
-    /// `gH phi = omega phi` 与 `phi^dagger g phi = 1`；下面 `H C^T = C^T D`、
-    /// `C* C^T = I` 等公式仅适用于电子 [`Model`](crate::Model)。
-    ///
-    /// k 点顺序与输入完全一致，不按坐标或能量重排 k 点；内部如何分批不改变这一点。
-    /// 在每个 `ik` 内，`energies[[ik, 0]] <= ... <= energies[[ik, N-1]]`，
-    /// 同一个 `n` 与 `evec[[ik, n, ..]]` 配对，所有自旋/轨道态一起按能量排序。
-    /// 各 k 点**独立排序**，没有跨 k 点的能带追踪：能带交叉处，同一个 `n` 不保证
-    /// 代表连续的轨道或自旋特征。
-    ///
-    /// # 本征矢约定与单点接口一致
-    ///
-    /// 电子模型使用 [`Gauge::Atom`]；每个 `evec.index_axis(Axis(0), ik)` 都遵循
-    /// [`Solve::solve_onek`] 的“行存 ket 系数”约定。对 [`Magnon`](crate::Magnon)，
-    /// 该切片是 Nambu 本征矢矩阵，行仍是 ket，但下面的 `H C^T = C^T D` 不成立；
-    /// 详见 [`Solve::solve_onek`]。电子模型令该二维切片为 C，则：
-    ///
-    /// ```text
-    /// H(k_ik) C^T = C^T diag(energies[ik, :])
-    /// O_band(k_ik) = C* O(k_ik) C^T
-    /// ```
-    ///
-    /// 应先取出二维的第 `ik` 个切片，再对它调用 `.t()`；不要对整个三维 `evec`
-    /// 转置/反转轴来替代逐 k 点的矩阵转置。共轭、基底顺序、简并和整体相位的细节
-    /// 见 [`Solve::solve_onek`]。与逐点或并行求解比较时，允许浮点舍入差异以及
-    /// 本征矢的整体相位/简并子空间旋转，不保证逐元素或逐 bit 相同。
-    ///
-    /// # Example: 按 `[k, band, basis]` 取态
-    ///
-    /// ```
-    /// use Rustb::{Gauge, Model, Solve};
-    /// use ndarray::{array, s};
-    /// use num_complex::Complex;
-    /// # let mut model = Model::<false, 1>::tb_model(
-    /// #     array![[1.0]], array![[0.0], [0.2], [0.4]], None,
-    /// # ).unwrap();
-    /// # model.set_onsite(&array![-0.8, 0.3, 1.2], None);
-    /// # model.add_hop(Complex::new(0.4, 0.7), 0, 1, &array![0], None);
-    /// # model.add_hop(Complex::new(-0.2, 0.5), 1, 2, &array![1], None);
-    /// # model.add_hop(0.17, 0, 0, &array![1], None);
-    /// let points = array![[0.31], [0.07], [0.22]]; // 保留这个输入顺序
-    /// let (energies, evec) = model.solve_all(&points)?;
-    /// assert_eq!(energies.dim(), (3, model.nsta()));
-    /// assert_eq!(evec.dim(), (3, model.nsta(), model.nsta()));
-    /// for ik in 0..points.nrows() {
-    ///     let k = points.row(ik);
-    ///     let h = model.gen_ham(&k, Gauge::Atom);
-    ///     let (one_energy, _) = model.solve_onek(&k)?;
-    ///     for n in 0..model.nsta() {
-    ///         assert!((energies[[ik, n]] - one_energy[n]).abs() < 1e-12);
-    ///         let ket = evec.slice(s![ik, n, ..]);
-    ///         let residual = h.dot(&ket) - &ket * energies[[ik, n]];
-    ///         assert!(residual.iter().all(|z| z.norm() < 1e-12));
-    ///     }
-    /// }
-    /// let (parallel_energy, _) = model.solve_all_parallel(&points)?;
-    /// assert!(parallel_energy.iter().zip(&energies).all(|(a, b)| (a - b).abs() < 1e-12));
-    /// # Ok::<(), Rustb::error::TbError>(())
-    /// ```
-    fn solve_all<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array3<Complex<f64>>)>;
-    /// Parallel counterpart of [`Solve::solve_all`], with the same return convention.
-    ///
-    /// `energies[[ik, n]]` 配对 `evec[[ik, n, alpha]]`，能量在每个 k 点内升序，
-    /// k 点保留输入顺序。电子模型的本征矢使用 Atom 规范且按行存放 ket 系数；
-    /// [`Magnon`](crate::Magnon) 的行是 Nambu 本征矢，详见 [`Solve::solve_onek`]。
-
-    /// 并行完成顺序不改变输出轴顺序；不进行能带追踪或相位对齐。
-    /// 数组形状、变换公式及简并态比较方法详见 [`Solve::solve_all`]、[`Solve::solve_onek`]。
-    ///
-    /// Batching follows [`Solve::solve_band_all_parallel`], including its adaptive
-    /// `RUSTB_FOURIER_MEMORY_MIB` budget; the returned eigenvectors are an
-    /// additional `nk * nband * basis_dim` allocation outside that budget and
-    /// usually dominate the peak for a large basis. The serial
-    /// [`Solve::solve_all`] shares the same
-    /// policy and uses one worker's fixed share from the current Rayon pool.
-    fn solve_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array3<Complex<f64>>)>;
+    fn eigenpairs(&self, query: Q) -> Result<Self::Eigenpairs>;
 }
 
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Solve for Model<SPIN, DIM, R> {
-    fn nband(&self) -> usize {
-        self.nsta()
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Solve<Point<'_>> for Model<SPIN, DIM, R> {
+    type Energies = Array1<f64>;
+    type Eigenpairs = Eigenpairs<Self::Energies, Array2<Complex<f64>>>;
+
+    fn energies(&self, query: Point<'_>) -> Result<Self::Energies> {
+        let h = self.hamiltonian(query, Gauge::Atom)?;
+        eigvalsh_v(&h, UPLO::Upper)
     }
 
-    #[allow(non_snake_case)]
-    #[inline(always)]
-    fn solve_band_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-    ) -> Result<Array1<f64>> {
-        self.validate_solver_input(kvec.view().insert_axis(Axis(0)))?;
-        let hamk = self.gen_ham(kvec, Gauge::Atom);
-        check_finite_hamiltonian(&hamk)?;
-        eigvalsh_v(&hamk, UPLO::Upper)
+    fn eigenpairs(&self, query: Point<'_>) -> Result<Self::Eigenpairs> {
+        let h = self.hamiltonian(query, Gauge::Atom)?;
+        let (energies, vectors) = eigh_full(&h, UPLO::Lower)?;
+        Ok(Eigenpairs { energies, vectors })
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Solve<Point<'_, EnergyWindow>>
+    for Model<SPIN, DIM, R>
+{
+    type Energies = Array1<f64>;
+    type Eigenpairs = Eigenpairs<Self::Energies, Array2<Complex<f64>>>;
+
+    fn energies(&self, query: Point<'_, EnergyWindow>) -> Result<Self::Energies> {
+        let h = self.hamiltonian(crate::at(&query.k), Gauge::Atom)?;
+        let EnergyWindow {
+            low,
+            high,
+            tolerance,
+        } = query.selection;
+        eigvalsh_r(&h, (low, high), tolerance, UPLO::Upper)
     }
 
-    fn solve_band_range_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<Array1<f64>> {
-        self.validate_solver_input(kvec.view().insert_axis(Axis(0)))?;
-        let hamk = self.gen_ham(&kvec, Gauge::Atom);
-        check_finite_hamiltonian(&hamk)?;
-        eigvalsh_r(&hamk, energy_window, tolerance, UPLO::Upper)
+    fn eigenpairs(&self, query: Point<'_, EnergyWindow>) -> Result<Self::Eigenpairs> {
+        let h = self.hamiltonian(crate::at(&query.k), Gauge::Atom)?;
+        let EnergyWindow {
+            low,
+            high,
+            tolerance,
+        } = query.selection;
+        let (energies, vectors) = eigh_r(&h, (low, high), tolerance, UPLO::Upper)?;
+        Ok(Eigenpairs { energies, vectors })
     }
-    fn solve_band_all<S: Data<Elem = f64>>(&self, kvec: &ArrayBase<S, Ix2>) -> Result<Array2<f64>> {
-        self.solve_band_batches(kvec, false)
-    }
-    #[allow(non_snake_case)]
-    fn solve_band_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<Array2<f64>> {
-        self.solve_band_batches(kvec, true)
-    }
-    #[allow(non_snake_case)]
-    #[inline(always)]
-    fn solve_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-    ) -> Result<(Array1<f64>, Array2<Complex<f64>>)> {
-        self.validate_solver_input(kvec.view().insert_axis(Axis(0)))?;
-        let hamk = self.gen_ham(&kvec, Gauge::Atom);
-        eigh_full(&hamk, UPLO::Lower)
-    }
-    fn solve_range_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<(Array1<f64>, Array2<Complex<f64>>)> {
-        self.validate_solver_input(kvec.view().insert_axis(Axis(0)))?;
-        let hamk = self.gen_ham(&kvec, Gauge::Atom);
-        check_finite_hamiltonian(&hamk)?;
-        eigh_r(&hamk, energy_window, tolerance, UPLO::Upper)
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Solve<Batch<'_>> for Model<SPIN, DIM, R> {
+    type Energies = Array2<f64>;
+    type Eigenpairs = Eigenpairs<Self::Energies, Array3<Complex<f64>>>;
+
+    fn energies(&self, query: Batch<'_>) -> Result<Self::Energies> {
+        check_array_size::<f64>(&[query.points.nrows(), self.nsta()])?;
+        self.solve_band_batches(&query.points, query.parallel_linalg())
     }
 
-    #[allow(non_snake_case)]
-    fn solve_all<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array3<Complex<f64>>)> {
-        self.solve_eigenvector_batches(kvec, false)
-    }
-    #[allow(non_snake_case)]
-    fn solve_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array3<Complex<f64>>)> {
-        self.solve_eigenvector_batches(kvec, true)
+    fn eigenpairs(&self, query: Batch<'_>) -> Result<Self::Eigenpairs> {
+        check_array_size::<Complex<f64>>(&[query.points.nrows(), self.nsta(), self.nsta()])?;
+        let (energies, vectors) =
+            self.solve_eigenvector_batches(&query.points, query.parallel_linalg())?;
+        Ok(Eigenpairs { energies, vectors })
     }
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
-    fn validate_solver_input(&self, points: ArrayView2<'_, f64>) -> Result<()> {
+    /// Number of electronic bands (including both spin sectors for spinful models).
+    pub fn nband(&self) -> usize {
+        self.nsta()
+    }
+
+    /// Number of basis coefficients per electronic ket.
+    pub fn basis_dim(&self) -> usize {
+        self.nsta()
+    }
+
+    pub(crate) fn validate_solver_input(&self, points: ArrayView2<'_, f64>) -> Result<()> {
         if points.ncols() != DIM {
             return Err(TbError::DimensionMismatch {
                 context: "solver k-point dimension".into(),
@@ -755,7 +578,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 Ok(())
             };
         if parallel {
-            points
+            if let Some(err) = points
                 .axis_chunks_iter(Axis(0), job_size)
                 .into_par_iter()
                 .zip(
@@ -763,7 +586,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                         .axis_chunks_iter_mut(Axis(0), job_size)
                         .into_par_iter(),
                 )
-                .try_for_each(solve)?;
+                .find_map_first(|job| solve(job).err())
+            {
+                return Err(err);
+            }
         } else {
             points
                 .axis_chunks_iter(Axis(0), job_size)
@@ -798,6 +624,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     .zip(output.outer_iter_mut())
                     .zip(states.outer_iter_mut())
                 {
+                    check_finite_hamiltonian(&ham)?;
                     let (energies, eigenvectors) = eigh_full(&ham, UPLO::Lower)?;
                     row.assign(&energies);
                     state.assign(&eigenvectors);
@@ -806,7 +633,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             Ok(())
         };
         if parallel {
-            points
+            if let Some(err) = points
                 .axis_chunks_iter(Axis(0), job_size)
                 .into_par_iter()
                 .zip(
@@ -819,7 +646,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                         .axis_chunks_iter_mut(Axis(0), job_size)
                         .into_par_iter(),
                 )
-                .try_for_each(solve)?;
+                .find_map_first(|job| solve(job).err())
+            {
+                return Err(err);
+            }
         } else {
             points
                 .axis_chunks_iter(Axis(0), job_size)
@@ -847,26 +677,35 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HasRMatrix, Velocity};
+    use crate::{HasRMatrix, at, on};
     use std::f64::consts::TAU;
 
     fn solve_at_every_entry(model: &Model<false, 1>, k: &Array1<f64>) -> [Result<()>; 8] {
         let points = k.view().insert_axis(Axis(0));
         [
-            model.solve_band_onek(k).map(|_| ()),
-            model.solve_band_range_onek(k, (-1.0, 1.0), 0.0).map(|_| ()),
-            model.solve_onek(k).map(|_| ()),
-            model.solve_range_onek(k, (-1.0, 1.0), 0.0).map(|_| ()),
-            model.solve_band_all(&points).map(|_| ()),
-            model.solve_band_all_parallel(&points).map(|_| ()),
-            model.solve_all(&points).map(|_| ()),
-            model.solve_all_parallel(&points).map(|_| ()),
+            model.energies(at(k)).map(|_| ()),
+            model.energies(at(k).window(-1.0, 1.0, 0.0)).map(|_| ()),
+            model.eigenpairs(at(k)).map(|_| ()),
+            model.eigenpairs(at(k).window(-1.0, 1.0, 0.0)).map(|_| ()),
+            model.energies(on(&points)).map(|_| ()),
+            model.energies(on(&points).parallel()).map(|_| ()),
+            model.eigenpairs(on(&points)).map(|_| ()),
+            model.eigenpairs(on(&points).parallel()).map(|_| ()),
         ]
     }
 
     #[test]
+    fn unrepresentable_batch_is_rejected_before_reading_a_broadcast() {
+        let m = Model::<false, 1>::new(array![[1.]], array![[0.]], None).unwrap();
+        let origin = array![[0.]];
+        let huge = origin.broadcast((isize::MAX as usize / 4, 1)).unwrap();
+        assert!(m.energies(on(&huge)).is_err());
+        assert!(m.eigenpairs(on(&huge).parallel()).is_err());
+    }
+
+    #[test]
     fn solvers_return_errors_for_invalid_points_and_models() {
-        let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
         for k in [array![], array![0.0, 0.0]] {
             for result in solve_at_every_entry(&model, &k) {
                 assert!(matches!(result, Err(TbError::DimensionMismatch {
@@ -908,22 +747,25 @@ mod tests {
         let model = complex_model::<true, 2>();
         let points = Array2::<f64>::zeros((0, 2));
         for bands in [
-            model.solve_band_all(&points),
-            model.solve_band_all_parallel(&points),
+            model.energies(on(&points)),
+            model.energies(on(&points).parallel()),
         ] {
             assert_eq!(bands.unwrap().dim(), (0, model.nsta()));
         }
-        for result in [model.solve_all(&points), model.solve_all_parallel(&points)] {
-            let (energies, vectors) = result.unwrap();
+        for result in [
+            model.eigenpairs(on(&points)),
+            model.eigenpairs(on(&points).parallel()),
+        ] {
+            let Eigenpairs { energies, vectors } = result.unwrap();
             assert_eq!(energies.dim(), (0, model.nsta()));
             assert_eq!(vectors.dim(), (0, model.nsta(), model.nsta()));
         }
         let wrong_shape = Array2::<f64>::zeros((0, 3));
         for result in [
-            model.solve_band_all(&wrong_shape).map(|_| ()),
-            model.solve_band_all_parallel(&wrong_shape).map(|_| ()),
-            model.solve_all(&wrong_shape).map(|_| ()),
-            model.solve_all_parallel(&wrong_shape).map(|_| ()),
+            model.energies(on(&wrong_shape)).map(|_| ()),
+            model.energies(on(&wrong_shape).parallel()).map(|_| ()),
+            model.eigenpairs(on(&wrong_shape)).map(|_| ()),
+            model.eigenpairs(on(&wrong_shape).parallel()).map(|_| ()),
         ] {
             assert!(matches!(
                 result,
@@ -937,10 +779,10 @@ mod tests {
         let mut invalid_model = model;
         invalid_model.ham = Array3::zeros((1, 4, 4));
         for result in [
-            invalid_model.solve_band_all(&points).map(|_| ()),
-            invalid_model.solve_band_all_parallel(&points).map(|_| ()),
-            invalid_model.solve_all(&points).map(|_| ()),
-            invalid_model.solve_all_parallel(&points).map(|_| ()),
+            invalid_model.energies(on(&points)).map(|_| ()),
+            invalid_model.energies(on(&points).parallel()).map(|_| ()),
+            invalid_model.eigenpairs(on(&points)).map(|_| ()),
+            invalid_model.eigenpairs(on(&points).parallel()).map(|_| ()),
         ] {
             assert!(matches!(
                 result,
@@ -955,26 +797,30 @@ mod tests {
     #[test]
     fn range_solvers_use_energy_window_and_tolerance_contract() {
         let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0], [0.0]], None).unwrap();
-        model.set_onsite(&array![-1.0, 0.0, 2.0], None);
+            Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0], [0.0]], None).unwrap();
+        model.set_onsite(&array![-1.0, 0.0, 2.0], None).unwrap();
         let k = array![0.0];
         for tolerance in [-1.0, 0.0, 1e-12] {
             assert_eq!(
-                model
-                    .solve_band_range_onek(&k, (-1.0, 2.0), tolerance)
-                    .unwrap(),
+                model.energies(at(&k).window(-1.0, 2.0, tolerance)).unwrap(),
                 array![0.0, 2.0]
             );
-            let (energies, vectors) = model.solve_range_onek(&k, (-1.0, 2.0), tolerance).unwrap();
+            let (energies, vectors) = model
+                .eigenpairs(at(&k).window(-1.0, 2.0, tolerance))
+                .unwrap()
+                .into_parts();
             assert_eq!(energies, array![0.0, 2.0]);
             assert_eq!(vectors.dim(), (2, 3));
             assert!(
                 model
-                    .solve_band_range_onek(&k, (3.0, 4.0), tolerance)
+                    .energies(at(&k).window(3.0, 4.0, tolerance))
                     .unwrap()
                     .is_empty()
             );
-            let (empty, vectors) = model.solve_range_onek(&k, (3.0, 4.0), tolerance).unwrap();
+            let (empty, vectors) = model
+                .eigenpairs(at(&k).window(3.0, 4.0, tolerance))
+                .unwrap()
+                .into_parts();
             assert!(empty.is_empty());
             assert_eq!(vectors.dim(), (0, 3));
         }
@@ -987,11 +833,11 @@ mod tests {
             ((-1.0, 2.0), f64::INFINITY),
         ] {
             assert!(matches!(
-                model.solve_band_range_onek(&k, window, tolerance),
+                model.energies(at(&k).window(window.0, window.1, tolerance)),
                 Err(TbError::Other(_))
             ));
             assert!(matches!(
-                model.solve_range_onek(&k, window, tolerance),
+                model.eigenpairs(at(&k).window(window.0, window.1, tolerance)),
                 Err(TbError::Other(_))
             ));
         }
@@ -999,8 +845,8 @@ mod tests {
 
     #[test]
     fn solvers_propagate_fourier_overflow_from_worker_jobs() {
-        let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-        model.set_hop(1e308, 0, 0, &array![1], None);
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+        model.set_hop(1e308, 0, 0, &array![1], None).unwrap();
         model.validate().unwrap(); // finite R blocks; H(0) = 2e308 overflows
         for result in solve_at_every_entry(&model, &array![0.0]) {
             assert!(
@@ -1015,10 +861,10 @@ mod tests {
                 .unwrap();
             for result in pool.install(|| {
                 [
-                    model.solve_band_all(&points).map(|_| ()),
-                    model.solve_band_all_parallel(&points).map(|_| ()),
-                    model.solve_all(&points).map(|_| ()),
-                    model.solve_all_parallel(&points).map(|_| ()),
+                    model.energies(on(&points)).map(|_| ()),
+                    model.energies(on(&points).parallel()).map(|_| ()),
+                    model.eigenpairs(on(&points)).map(|_| ()),
+                    model.eigenpairs(on(&points).parallel()).map(|_| ()),
                 ]
             }) {
                 assert!(
@@ -1030,8 +876,7 @@ mod tests {
 
     #[test]
     fn solvers_reject_finite_hamiltonian_spectral_overflow() {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
         model.ham.fill(Complex::new(1e308, 0.0));
         model.validate().unwrap();
         let points = array![[0.0], [0.13], [0.25], [0.51], [0.75]];
@@ -1039,8 +884,8 @@ mod tests {
             let ham = model.gen_ham(&k, Gauge::Atom);
             assert!(ham.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
             for result in [
-                model.solve_onek(&k).map(|_| ()),
-                model.solve_band_onek(&k).map(|_| ()),
+                model.eigenpairs(at(&k)).map(|_| ()),
+                model.energies(at(&k)).map(|_| ()),
             ] {
                 assert!(matches!(
                     result,
@@ -1057,10 +902,10 @@ mod tests {
                 let hams = model.gen_ham_batch(&points, Gauge::Atom);
                 assert!(hams.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
                 [
-                    model.solve_band_all(&points).map(|_| ()),
-                    model.solve_band_all_parallel(&points).map(|_| ()),
-                    model.solve_all(&points).map(|_| ()),
-                    model.solve_all_parallel(&points).map(|_| ()),
+                    model.energies(on(&points)).map(|_| ()),
+                    model.energies(on(&points).parallel()).map(|_| ()),
+                    model.eigenpairs(on(&points)).map(|_| ()),
+                    model.eigenpairs(on(&points).parallel()).map(|_| ()),
                 ]
             }) {
                 assert!(matches!(
@@ -1073,20 +918,26 @@ mod tests {
 
     #[test]
     fn range_solvers_preserve_finite_subsets_of_overflowing_spectra() {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], Array2::zeros((3, 1)), None).unwrap();
-        model.set_onsite(&array![-1e308, 1e308, 1e308], None);
-        model.add_hop(1e308, 1, 2, &array![0], None);
+        let mut model = Model::<false, 1>::new(array![[1.0]], Array2::zeros((3, 1)), None).unwrap();
+        model
+            .set_onsite(&array![-1e308, 1e308, 1e308], None)
+            .unwrap();
+        model.add_hop(1e308, 1, 2, &array![0], None).unwrap();
         model.validate().unwrap();
         let k = array![0.0];
-        assert!(model.solve_onek(&k).is_err());
-        assert!(model.solve_band_onek(&k).is_err());
+        assert!(model.eigenpairs(at(&k)).is_err());
+        assert!(model.energies(at(&k)).is_err());
         for window in [(-1.5e308, -0.5e308), (-1.7e308, -1.6e308)] {
             let expected_count = usize::from(window.1 == -0.5e308);
-            let energies = model.solve_band_range_onek(&k, window, 0.0).unwrap();
+            let energies = model
+                .energies(at(&k).window(window.0, window.1, 0.0))
+                .unwrap();
             assert_eq!(energies.len(), expected_count);
             assert!(energies.iter().all(|e| (e / 1e308 + 1.0).abs() < 1e-12));
-            let (energies, vectors) = model.solve_range_onek(&k, window, 0.0).unwrap();
+            let (energies, vectors) = model
+                .eigenpairs(at(&k).window(window.0, window.1, 0.0))
+                .unwrap()
+                .into_parts();
             assert_eq!(energies.len(), expected_count);
             assert_eq!(vectors.dim(), (expected_count, model.nsta()));
             assert!(energies.iter().all(|e| (e / 1e308 + 1.0).abs() < 1e-12));
@@ -1098,10 +949,12 @@ mod tests {
         }
         // A range solve need not fail just because an omitted band overflows;
         // regardless of backend rounding, every successful output must be finite.
-        if let Ok(energies) = model.solve_band_range_onek(&k, (-f64::MAX, f64::MAX), 0.0) {
+        if let Ok(energies) = model.energies(at(&k).window(-f64::MAX, f64::MAX, 0.0)) {
             assert!(energies.iter().all(|e| e.is_finite()));
         }
-        if let Ok((energies, vectors)) = model.solve_range_onek(&k, (-f64::MAX, f64::MAX), 0.0) {
+        if let Ok(Eigenpairs { energies, vectors }) =
+            model.eigenpairs(at(&k).window(-f64::MAX, f64::MAX, 0.0))
+        {
             assert!(energies.iter().all(|e| e.is_finite()));
             assert!(vectors.iter().all(|z| z.re.is_finite() && z.im.is_finite()));
         }
@@ -1112,9 +965,12 @@ mod tests {
         let model = complex_model::<true, 3>();
         let k = array![0.17, 0.31, 0.07];
         let ham = model.gen_ham(&k, Gauge::Atom);
-        let full = model.solve_band_onek(&k).unwrap();
+        let full = model.energies(at(&k)).unwrap();
         let lower = (full[0] + full[1]) * 0.5;
-        let (energies, vectors) = model.solve_range_onek(&k, (lower, 10.0), 0.0).unwrap();
+        let (energies, vectors) = model
+            .eigenpairs(at(&k).window(lower, 10.0, 0.0))
+            .unwrap()
+            .into_parts();
         assert_eq!(energies.len(), model.nsta() - 1);
         for (n, ket) in vectors.outer_iter().enumerate() {
             assert!((energies[n] - full[n + 1]).abs() < 1e-12);
@@ -1189,7 +1045,7 @@ mod tests {
 
     #[test]
     fn serial_and_parallel_plans_use_the_calling_pools_worker_share() {
-        let model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+        let model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
         let total = fourier_memory_budget();
         // Plan only; this ensures job length does not truncate the batch.
         let nk = usize::MAX / 16;
@@ -1581,7 +1437,7 @@ mod tests {
     fn operator_case<const SPIN: bool, const DIM: usize>() {
         let mut bare = complex_model::<SPIN, DIM>();
         compare_operators(&bare);
-        let mut position = Model::<SPIN, DIM, HasRMatrix>::tb_model_with_state_centres(
+        let mut position = Model::<SPIN, DIM, HasRMatrix>::from_state_centres(
             bare.lat.clone(),
             bare.orb.clone(),
             None,
@@ -1637,8 +1493,8 @@ mod tests {
     #[test]
     fn velocity_rejects_position_support_prefix_like_model_validation() {
         let mut model =
-            Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-        model.add_hop(1.0, 0, 0, &array![1], None);
+            Model::<false, 1, HasRMatrix>::new(array![[1.0]], array![[0.0]], None).unwrap();
+        model.add_hop(1.0, 0, 0, &array![1], None).unwrap();
         model.rmatrix.0 = model.rmatrix.0.slice(s![..1, .., .., ..]).to_owned();
         assert!(model.validate().is_err());
         for nproj in [0, 1] {
@@ -1661,8 +1517,13 @@ mod tests {
             .num_threads(3)
             .build()
             .unwrap();
-        let (bands, vectors) = pool.install(|| model.solve_all_parallel(&points)).unwrap();
-        let (serial_bands, _) = model.solve_all(&points).unwrap();
+        let Eigenpairs {
+            energies: bands,
+            vectors,
+        } = pool
+            .install(|| model.eigenpairs(on(&points).parallel()))
+            .unwrap();
+        let (serial_bands, _) = model.eigenpairs(on(&points)).unwrap().into_parts();
         assert!(
             bands
                 .iter()
@@ -1689,7 +1550,7 @@ mod tests {
         let orb = Array2::from_shape_fn((if SPIN { 4 } else { 2 }, DIM), |(i, axis)| {
             0.13 + 0.17 * i as f64 + 0.11 * axis as f64
         });
-        let mut model = Model::tb_model_with_state_centres(lat, orb, None).unwrap();
+        let mut model = Model::from_state_centres(lat, orb, None).unwrap();
         let nsta = model.nsta();
         model.hamR = Array2::zeros((1 + 2 * DIM, DIM));
         model.ham = Array3::zeros((1 + 2 * DIM, nsta, nsta));
@@ -1732,11 +1593,11 @@ mod tests {
                 let points = storage.slice(s![..;2, ..;2]);
                 let mut expected = Array2::zeros((nk, model.nsta()));
                 for (k, mut row) in points.outer_iter().zip(expected.outer_iter_mut()) {
-                    row.assign(&model.solve_band_onek(&k).unwrap());
+                    row.assign(&model.energies(at(&k)).unwrap());
                 }
-                let serial = model.solve_band_all(&points).unwrap();
+                let serial = model.energies(on(&points)).unwrap();
                 let actual = pool
-                    .install(|| model.solve_band_all_parallel(&points))
+                    .install(|| model.energies(on(&points).parallel()))
                     .unwrap();
                 assert_eq!(actual.dim(), (nk, model.nsta()));
                 for result in [&serial, &actual] {
@@ -1779,7 +1640,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(
-            pool.install(|| model.solve_band_all_parallel(&Array2::zeros((17, 3)))),
+            pool.install(|| model.energies(on(&Array2::zeros((17, 3))).parallel())),
             Err(TbError::InvalidModelInvariant {
                 invariant: "hamiltonian_shape",
                 ..

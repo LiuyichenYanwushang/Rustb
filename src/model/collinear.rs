@@ -2,18 +2,25 @@ use super::{Model, NoRMatrix, RMatrixData};
 use crate::error::{Result, TbError};
 use crate::floquet::{FloquetDrive, FloquetEffectiveOptions, drive_has_ac_components};
 use crate::solve_ham::Solve;
-use ndarray::{Array1, Array2, Array3, Array4, ArrayBase, Axis, Data, Ix1, Ix2, s};
+use ndarray::{Array2, Array3, Array4, Axis, s};
 use num_complex::Complex;
 use std::collections::BTreeMap;
 use std::ops::AddAssign;
+
+/// Independent results for the two ordered, unmixed spin channels.
+/// For a windowed solve their band counts need not be equal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Channels<T> {
+    pub up: T,
+    pub down: T,
+}
 
 /// Two uncoupled spin channels of one collinear tight-binding system.
 ///
 /// The supplied models have exactly equal lattice, atomic metadata, orbital
 /// counts and ordered orbital projections. Each model retains its storage;
 /// orbital centres, hopping supports, and position
-/// matrices remain independent. The inherent solvers mirror [`Solve`] with
-/// results in `(up, down)` order. No spin-flip terms are represented; use a
+/// matrices remain independent. [`Solve`] returns named [`Channels`]. No spin-flip terms are represented; use a
 /// spinor [`Model`] if the channels are coupled.
 ///
 /// Size and geometry queries mirror the spinless [`Model`] interface.
@@ -22,24 +29,40 @@ use std::ops::AddAssign;
 /// types and atom ownership, but their orbital centres may differ.
 ///
 /// ```
-/// use Rustb::{CollinearModel, Model};
+/// use Rustb::prelude::*;
 /// use ndarray::array;
 ///
-/// let mut up = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
+/// let mut up = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None)?;
 /// let mut down = up.clone();
-/// up.set_onsite(&array![-1.0], None);
-/// down.set_onsite(&array![1.0], None);
+/// up.set_onsite(&array![-1.0], None)?;
+/// down.set_onsite(&array![1.0], None)?;
 /// let model = CollinearModel::new(up, down)?;
 /// assert_eq!(model.norb(), 1);
 /// assert_eq!(model.nsta(), model.norb());
-/// let (e_up, e_down) = model.solve_band_onek(&array![0.0])?;
-/// assert_eq!((e_up[0], e_down[0]), (-1.0, 1.0));
+/// let energies = model.energies(at(&array![0.0]))?;
+/// assert_eq!((energies.up[0], energies.down[0]), (-1.0, 1.0));
 /// # Ok::<(), Rustb::TbError>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct CollinearModel<const DIM: usize = 3, R: RMatrixData = NoRMatrix> {
     up: Model<false, DIM, R>,
     down: Model<false, DIM, R>,
+}
+
+impl<const DIM: usize, R: RMatrixData, Q: Copy> Solve<Q> for CollinearModel<DIM, R>
+where
+    Model<false, DIM, R>: Solve<Q>,
+{
+    type Energies = Channels<<Model<false, DIM, R> as Solve<Q>>::Energies>;
+    type Eigenpairs = Channels<<Model<false, DIM, R> as Solve<Q>>::Eigenpairs>;
+
+    fn energies(&self, query: Q) -> Result<Self::Energies> {
+        self.try_map_channels(|model| model.energies(query))
+    }
+
+    fn eigenpairs(&self, query: Q) -> Result<Self::Eigenpairs> {
+        self.try_map_channels(|model| model.eigenpairs(query))
+    }
 }
 
 impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
@@ -174,9 +197,44 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
         &self.down
     }
 
-    /// Recover the owned models in `up, down` order.
-    pub fn into_channels(self) -> (Model<false, DIM, R>, Model<false, DIM, R>) {
-        (self.up, self.down)
+    /// Recover both owned models without copying.
+    pub fn into_channels(self) -> Channels<Model<false, DIM, R>> {
+        Channels {
+            up: self.up,
+            down: self.down,
+        }
+    }
+
+    /// Apply an independent, fallible calculation first to up, then to down.
+    /// The first error stops the calculation. A parallel query parallelizes
+    /// points *within* each channel, never the two channels against each other.
+    /// Use the pair's dedicated methods for operations that couple channels.
+    ///
+    /// ```
+    /// use Rustb::prelude::*;
+    /// # fn hall(pair: &CollinearModel<2>, params: &Parameters<2>) -> Result<()> {
+    /// let xy = [[1., 0.], [0., 1.]];
+    /// let conductivities = pair.try_map_channels(|m| m.response(params).hall(xy, 0.01, None))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn try_map_channels<'a, T>(
+        &'a self,
+        mut f: impl FnMut(&'a Model<false, DIM, R>) -> Result<T>,
+    ) -> Result<Channels<T>> {
+        Ok(Channels {
+            up: f(&self.up)?,
+            down: f(&self.down)?,
+        })
+    }
+
+    /// Number of bands per channel, not the sum of the two counts.
+    pub fn nband(&self) -> usize {
+        self.up.nband()
+    }
+
+    /// Number of coefficients per electronic ket in one channel.
+    pub fn basis_dim(&self) -> usize {
+        self.up.basis_dim()
     }
 
     /// Embed the two channels in a spin-major spinful model without changing them.
@@ -196,8 +254,8 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
     /// ```rust
     /// use ndarray::array;
     /// use Rustb::{CollinearModel, Model};
-    /// let up = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
-    /// let down = Model::<false, 1>::tb_model(array![[1.0]], array![[0.25]], None)?;
+    /// let up = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None)?;
+    /// let down = Model::<false, 1>::new(array![[1.0]], array![[0.25]], None)?;
     /// let pair = CollinearModel::new(up, down)?;
     /// let spinful = pair.to_spinful()?;
     /// assert_eq!(spinful.norb(), pair.norb());
@@ -291,137 +349,9 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
         Self::new(self.up.make_supercell(u)?, self.down.make_supercell(u)?)
     }
 
-    /// Return the two independently sorted energy arrays in `up, down` order.
-    pub fn solve_band_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-    ) -> Result<(Array1<f64>, Array1<f64>)> {
-        Ok((
-            self.up.solve_band_onek(kvec)?,
-            self.down.solve_band_onek(kvec)?,
-        ))
-    }
-
-    /// Return independently sorted energies in the same window for both channels.
-    ///
-    /// Uses the half-open window `(low, high]` and absolute energy tolerance of
-    /// [`Solve::solve_band_range_onek`]. Nonpositive tolerance selects LAPACK's
-    /// default. The two arrays may have different lengths, including zero.
-    pub fn solve_band_range_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<(Array1<f64>, Array1<f64>)> {
-        Ok((
-            self.up
-                .solve_band_range_onek(kvec, energy_window, tolerance)?,
-            self.down
-                .solve_band_range_onek(kvec, energy_window, tolerance)?,
-        ))
-    }
-
-    /// Serial counterpart of [`Self::solve_band_all_parallel`].
-    ///
-    /// Returns `(up, down)`, each shaped `(nk, nband_channel)` in input k order.
-    pub fn solve_band_all<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array2<f64>)> {
-        Ok((
-            self.up.solve_band_all(kvec)?,
-            self.down.solve_band_all(kvec)?,
-        ))
-    }
-
-    /// Return `up, down` energy arrays, each with shape `(nk, nband)`.
-    ///
-    /// The channels run sequentially, with k-points parallelized inside each
-    /// solve. Each channel keeps the input k-point order. Energies are sorted
-    /// independently at each k-point; matching bands between channels is a
-    /// separate calculation.
-    pub fn solve_band_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(Array2<f64>, Array2<f64>)> {
-        Ok((
-            self.up.solve_band_all_parallel(kvec)?,
-            self.down.solve_band_all_parallel(kvec)?,
-        ))
-    }
-
-    /// Return `((energies_up, vectors_up), (energies_down, vectors_down))`.
-    ///
-    /// Each channel uses its own [`super::Gauge::Atom`] embedding and the row-ket
-    /// convention of [`Solve::solve_onek`]: `vectors[band, basis]`. No phase
-    /// alignment or band tracking is performed between channels or k-points.
-    pub fn solve_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-    ) -> Result<(
-        (Array1<f64>, Array2<Complex<f64>>),
-        (Array1<f64>, Array2<Complex<f64>>),
-    )> {
-        Ok((self.up.solve_onek(kvec)?, self.down.solve_onek(kvec)?))
-    }
-
-    /// Windowed counterpart of [`Self::solve_onek`], in `(up, down)` order.
-    ///
-    /// Both channels use the same `(low, high]` window and absolute energy
-    /// tolerance; nonpositive tolerance selects LAPACK's default. Each vector
-    /// array is `(nselected_channel, nband_channel)`, possibly with zero rows.
-    pub fn solve_range_onek<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix1>,
-        energy_window: (f64, f64),
-        tolerance: f64,
-    ) -> Result<(
-        (Array1<f64>, Array2<Complex<f64>>),
-        (Array1<f64>, Array2<Complex<f64>>),
-    )> {
-        Ok((
-            self.up.solve_range_onek(kvec, energy_window, tolerance)?,
-            self.down.solve_range_onek(kvec, energy_window, tolerance)?,
-        ))
-    }
-
-    /// Solve both channels serially, returning `((E_up, C_up), (E_down, C_down))`.
-    ///
-    /// Each energy array is `(nk, nband_channel)`; vectors are
-    /// `(nk, nband_channel, nband_channel)` with row ket coefficients in that
-    /// channel's Atom gauge. Input k order is preserved, with independent
-    /// ascending energy order at each point. See [`Solve::solve_all`].
-    pub fn solve_all<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(
-        (Array2<f64>, Array3<Complex<f64>>),
-        (Array2<f64>, Array3<Complex<f64>>),
-    )> {
-        Ok((self.up.solve_all(kvec)?, self.down.solve_all(kvec)?))
-    }
-
-    /// Parallel-k counterpart of [`Self::solve_all`], with identical axes.
-    ///
-    /// Channels run sequentially. Returned eigenvector arrays for both channels
-    /// are retained and are outside the per-channel Fourier workspace budget;
-    /// pass k-point chunks when the full `nk * nband_channel²` arrays are too large.
-    pub fn solve_all_parallel<S: Data<Elem = f64>>(
-        &self,
-        kvec: &ArrayBase<S, Ix2>,
-    ) -> Result<(
-        (Array2<f64>, Array3<Complex<f64>>),
-        (Array2<f64>, Array3<Complex<f64>>),
-    )> {
-        Ok((
-            self.up.solve_all_parallel(kvec)?,
-            self.down.solve_all_parallel(kvec)?,
-        ))
-    }
-
     /// Apply [`Model::floquet_effective_model`] independently to both channels,
     /// with the same coherent uniform drive, finite order and input harmonic cutoff.
-    pub fn floquet_effective_model(
+    pub(crate) fn floquet_effective_model(
         &self,
         drive: &FloquetDrive,
         options: Option<&FloquetEffectiveOptions>,
@@ -444,7 +374,7 @@ impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
     /// separately per batch. At most two completed up-channel models are held
     /// while solving the down channel. The FFT workspace budget applies to each
     /// channel separately, not to the retained models or callback work.
-    pub fn floquet_effective_sweep(
+    pub(crate) fn floquet_effective_sweep(
         &self,
         drive: &FloquetDrive,
         requests: &[(usize, isize)],

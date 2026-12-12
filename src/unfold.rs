@@ -1,16 +1,16 @@
 //! Band unfolding from a supercell onto the primitive-cell Brillouin zone.
 //!
-//! The [`Unfold`] trait implements the projection of PRL 104, 216401 (2010):
+//! [`Model::unfold`] implements the projection of PRL 104, 216401 (2010):
 //! the supercell spectral function is weighted by the overlap of supercell
 //! eigenstates with primitive-cell Bloch states, producing the primitive-cell
 //! spectral weight on a requested path.
 //!
 //! The transformation matrix `U` relates supercell and primitive lattice
-//! vectors as `A = U a` and must have an integer determinant greater than
+//! vectors as `A = U a` and must have integer entries and determinant greater than
 //! one. The path uses
 //! fractional reciprocal coordinates of the primitive lattice
 //! `U⁻¹ · self.lat`, and the sampling follows the same node-preserving rules as
-//! [`crate::Kpath::k_path`] with the primitive reciprocal metric. Folded models
+//! [`crate::Kpath::kpath`] with the primitive reciprocal metric. Folded models
 //! whose translations alias in the database frame must be unfolded before
 //! primitive-cell symmetry labels can be assigned.
 //!
@@ -23,26 +23,28 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut primitive = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! primitive.add_hop(-1.0, 0, 1, &array![0, 0], None);
+//! let mut primitive = Model::<false, 2>::new(lat, orb, None)?;
+//! primitive.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
 //!
 //! // 2 x 2 supercell and its primitive-cell path.
 //! let u = arr2(&[[2.0, 0.0], [0.0, 2.0]]);
 //! let supercell = primitive.make_supercell(&u)?;
-//! let path = arr2(&[[0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]);
+//! let nodes = arr2(&[[0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]);
+//! let path = primitive.kpath(&nodes, 101)?;
+//! let energy = EnergyGrid::new(-3.0, 3.0, 51)?;
 //!
 //! // Spectral weight, shape (n_energy, nk).
-//! let weight = supercell.unfold(&u, &path, 101, -3.0, 3.0, 101, 1e-2, 1e-5)?;
-//! assert_eq!(weight.dim(), (101, 101));
+//! let weight = supercell.unfold(&u, &path, &energy, 1e-2, 1e-5)?;
+//! assert_eq!(weight.dim(), (51, 101));
 //! # Ok(())
 //! # }
 //! ```
 
-use crate::Model;
-use crate::OrbProj;
-use crate::RMatrixData;
 use crate::error::{Result, TbError};
+use crate::kpath::{KPath, interpolate_k_path};
+use crate::kpoints::EnergyGrid;
 use crate::solve_ham::Solve;
+use crate::{Model, OrbProj, RMatrixData, on};
 use ndarray::prelude::*;
 use ndarray::*;
 use ndarray_linalg::*;
@@ -156,20 +158,26 @@ fn match_periodic_orbitals(
         .all(|&index| index != usize::MAX)
         .then_some(assignment)
 }
-pub trait Unfold {
-    //! Band unfolding algorithm. Computes the unfolded band structure, and can be
-    //! used to study alloys, supercells, impurities, defects, and charge density
-    //! waves projected onto the primitive cell.
-    /// The algorithm follows PRL 104, 216401 (2010).
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Project the supercell spectrum onto a primitive-cell path following
+    /// PRL 104, 216401 (2010). The result has shape `(energy.len(), path.nrows())`.
+    /// `eta` is the finite positive Lorentzian broadening and `precision` is
+    /// the finite, nonnegative tolerance for rounding `det(U)` to an integer > 1.
+    /// As for [`Model::make_supercell`], each entry must be within `1e-8` of an
+    /// integer. Use the rounded matrix for the lattice, centres and momenta.
     /// Representative centers are matched within a fixed fractional-coordinate
     /// tolerance of `1e-8`, jointly over both centres of each spinful paired slot.
     /// Orthogonal spin channels contribute probabilities, not coherent amplitudes.
     ///
     /// `path` uses fractional reciprocal coordinates of the primitive lattice
-    /// `U.inv() * self.lat`. Sampling uses the same validation and rounded,
-    /// clamped node indices as [`crate::Kpath::k_path`], with this primitive
-    /// lattice's reciprocal metric. Coordinates must be finite, consecutive
-    /// nodes must be distinct, and `nk >= path.nrows() >= 2`.
+    /// `U.inv().dot(&self.lat)`. The original nodes and sample count are
+    /// resampled using [`crate::Kpath::kpath`]'s rounded, clamped allocation
+    /// in this **primitive** reciprocal metric. If the path lattice maps exactly
+    /// to this supercell under `U`, its original metric is used to avoid inverse
+    /// roundoff at half-interval ties. An anisotropic supercell may
+    /// allocate samples differently: construct `path` on the primitive model
+    /// if its distances will be used for plotting.
     ///
     /// First, define the supercell Brillouin-zone Hamiltonian $H_{\\bm K}$ and its
     /// Green's function $$G(\og,\bm K)=(\og+i\eta-H_{\bm K})^{-1}$$
@@ -186,55 +194,25 @@ pub trait Unfold {
     /// However, we want the primitive-cell spectrum, so we need the primitive-cell
     /// basis $\ket{n\bm k}$.
     ///
-    /// The unfolded spectral function is
-    /// $$A_{nn}(\og,\bm k)=\sum_{N\bm K}\lt\\vert \braket{n\bm k}{\psi_{N\bm K}}\rt\\vert^2 A_{NN}(\og,\bm K)$$
+    /// With lattice vectors stored in rows, the real and reciprocal bases obey
+    /// `A = U a` and `b = Uᵀ B`, respectively. Hence the supercell momentum for
+    /// a primitive fractional row `k` is `K = k Uᵀ`, without wrapping `K`.
+    /// For each primitive state `s`, sum the Atom-gauge ket coefficients over
+    /// its supercell copies `J` before taking the squared magnitude. Distinct
+    /// spin states contribute separate probabilities:
     ///
-    ///Next we compute $\braket{n\bm k}{\psi_{N\bm K}}$.
+    /// ```math
+    /// A(E,k) = \sum_{n,s}\left|\sum_{J\mapsto s} C_{nJ}(K)\right|^2
+    ///          \frac{\eta}{\pi[(E-E_n(K))^2+\eta^2]}.
+    /// ```
     ///
-    ///First, we have $$ \lt\\{
-    ///\\begin{aligned}
-    ///\ket{N\bm K}&=\f{1}{\sqrt{V}}\sum_{\bm R}e^{-i\bm K\cdot(\bm R+\bm\tau_N)}\ket{N\bm R}\\\\
-    ///\ket{n\bm k}&=\f{1}{\sqrt{v}}\sum_{\bm r}e^{-i\bm k\cdot(\bm r+\bm\tau_n)}\ket{n\bm r}\\\\
-    ///\\end{aligned}\rt\.$$
-    ///
-    ///Then, consider a supercell mapping relating the primitive cell $a$ to the
-    ///supercell $A$ via $A=Ua$, where $A$ and $a$ are the lattice vectors. From
-    ///the relation $b a^T=(2\pi)I$ and $B A^T=(2\pi)I$, we immediately obtain
-    ///$b=BU^T$. Here $B$ and $b$ are the reciprocal lattice vectors of the
-    ///supercell and primitive cell, respectively.
-    ///
-    /// $$
-    /// \begin{aligned}
-    /// \bra{n\bm k}\ket{N\bm K}&=\sum_{J\bm R}\braket{n\bm k}{J\bm R}\braket{J\bm R}{J\bm K}\braket{J\bm K}{N\bm K}\\\\
-    /// &=\sum_{J\bm R}\braket{n\bm k}{n'(J)\bm R+\bm r(J)}\braket{J\bm R}{J\bm k}\braket{J\bm K}{N\bm K}\\\\
-    /// &=\sqrt{\frac{1}{V}}\sum_{J\bm R}e^{i(\bm K-\bm k)\cdot\bm R-i\bm k\cdot\bm r(J)}\delta_{n,n'(J)}\braket{J\bm k}{N\bm K}.
-    /// \end{aligned}
-    /// $$
-    ///
-    /// Clearly, $r(J)$ and $n'(J)$ can be computed. Using $U$, the correspondence
-    /// between folded and unfolded states is obtained.
-    fn unfold(
+    /// The copy sum is not normalized by the supercell multiplicity. For a
+    /// perfect supercell, an unfolded primitive band has weight `det(U)`.
+    pub fn unfold(
         &self,
         U: &Array2<f64>,
-        path: &Array2<f64>,
-        nk: usize,
-        E_min: f64,
-        E_max: f64,
-        E_n: usize,
-        eta: f64,
-        precision: f64,
-    ) -> Result<Array2<f64>>;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Unfold for Model<SPIN, DIM, R> {
-    fn unfold(
-        &self,
-        U: &Array2<f64>,
-        path: &Array2<f64>,
-        nk: usize,
-        E_min: f64,
-        E_max: f64,
-        E_n: usize,
+        path: &KPath,
+        energy: &EnergyGrid,
         eta: f64,
         precision: f64,
     ) -> Result<Array2<f64>> {
@@ -245,37 +223,64 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Unfold for Model<SPIN, 
                 message: "band unfolding requires every orbital to belong to an atom".to_string(),
             });
         }
-        let li: Complex<f64> = Complex::i();
-        let E = Array1::<f64>::linspace(E_min, E_max, E_n);
-        let inv_U = U.inv().map_err(TbError::Linalg)?;
-        let unfold_lat = &inv_U.dot(&self.lat);
-        let _V = self.lat.det().map_err(TbError::Linalg)?;
-        let _unfold_V = unfold_lat.det().map_err(TbError::Linalg)?;
-        let U_det = U.det().map_err(TbError::Linalg)?;
-        if !U_det.is_finite() || U_det <= 1.0 {
-            // NaN must not reach the rounding/modulo below: NaN passes the
-            // arithmetic guards and NaN.round() as usize saturates to 0,
-            // which would panic in `norb % 0`.
-            return Err(TbError::InvalidSupercellDet { det: U_det });
+        if DIM == 0 {
+            return Err(TbError::ZeroDimKPathError);
         }
-        let cell_count = U_det.round();
-        if (U_det - cell_count).abs() > precision {
-            return Err(TbError::InvalidSupercellDet { det: U_det });
+        if U.dim() != (DIM, DIM) {
+            return Err(TbError::TransformationMatrixDimMismatch {
+                expected: DIM,
+                actual: if U.nrows() != DIM {
+                    U.nrows()
+                } else {
+                    U.ncols()
+                },
+            });
         }
-        let cell_count = cell_count as usize;
-        if cell_count == 0 || self.norb() % cell_count != 0 || self.natom() % cell_count != 0 {
+        if !eta.is_finite() || eta <= 0.0 || !precision.is_finite() || precision < 0.0 {
+            return Err(TbError::Other(
+                "unfold requires finite eta > 0 and finite precision >= 0".into(),
+            ));
+        }
+        if U.iter().any(|x| !x.is_finite()) {
+            return Err(TbError::InvalidSupercellDet { det: f64::NAN });
+        }
+        let det = U.det()?;
+        let cells = det.round();
+        if !det.is_finite() || cells <= 1.0 || (det - cells).abs() > precision {
+            return Err(TbError::InvalidSupercellDet { det });
+        }
+        let U = &crate::model::supercell::rounded_supercell_matrix(U)?;
+        if U.det()?.round() != cells {
+            return Err(TbError::InvalidSupercellMatrix);
+        }
+        let cell_count = cells as usize;
+        if !self.norb().is_multiple_of(cell_count) || !self.natom().is_multiple_of(cell_count) {
             return Err(TbError::InvalidAtomConfiguration);
         }
-        //我们先根据path计算一下k点
-        let (kvec, _kdist, _knode) = crate::kpath::interpolate_k_path(unfold_lat, DIM, path, nk)?;
+        let nk = path.nrows();
+        let E_n = energy.len();
+        nk.checked_mul(E_n)
+            .and_then(|n| n.checked_mul(self.nsta()))
+            .filter(|&n| n <= isize::MAX as usize / size_of::<Complex<f64>>())
+            .ok_or_else(|| TbError::Other("unfold spectral grid size overflows".into()))?;
 
-        //我们先unfold一下k点
-        let fold_k = &kvec.dot(&U.t()); // fold_k 是要求解的本征值和本征态
-        let (eval, evec) = self.solve_all_parallel(&fold_k)?; //开始求解本征态和本征值
+        // Only the requested nodes, not intermediate samples in a possibly
+        // different metric, determine the primitive path. Fold *after* sampling.
+        // Use the same forward product as make_supercell. Round-tripping
+        // U⁻¹(U a) can change the side of a half-interval tie, shifting a
+        // whole segment relative to the primitive path's distance axis.
+        let unfold_lat = if path.lattice.dim() == (DIM, DIM) && U.dot(&path.lattice) == self.lat {
+            path.lattice.clone()
+        } else {
+            U.inv()?.dot(&self.lat)
+        };
+        let kvec = interpolate_k_path(&unfold_lat, DIM, &path.node_coordinates()?, nk)?.points;
+        let fold_k = kvec.dot(&U.t());
+        let (eval, evec) = self.eigenpairs(on(&fold_k).parallel())?.into_parts();
         let eval = eval.mapv(|x| Complex::new(x, 0.0));
+        let li: Complex<f64> = Complex::i();
         let mut G = Array3::<Complex<f64>>::zeros((E_n, nk, self.nsta()));
-        //Zip::from(G.outer_iter_mut()).and(E.view()).par_for_each(|mut g,og| {g.assign(&(Complex::new(1.0,0.0)/(*og+li*eta-&eval)));});
-        for (e, og) in E.iter().enumerate() {
+        for (e, og) in energy.values().iter().enumerate() {
             for (k, vec) in eval.outer_iter().enumerate() {
                 for i in 0..self.nsta() {
                     G[[e, k, i]] = 1.0 / (*og + eta * li - vec[[i]]);
@@ -427,22 +432,33 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Unfold for Model<SPIN, 
                 .assign(&(-2.0 * PI * phase).mapv(|x| Complex::new(0.0, x).exp()));
         }
         let mut B = Array3::<f64>::zeros((nk, E_n, primitive_nsta));
-        Zip::from(B.outer_iter_mut())
+        let jobs = Zip::from(B.outer_iter_mut())
             .and(G.outer_iter())
             .and(weight.outer_iter())
-            .and(evec.outer_iter())
-            .par_for_each(|mut b, g, w, vec| {
-                for (i0, mut b0) in b.axis_iter_mut(Axis(1)).enumerate() {
-                    let mut amplitude = Array1::<Complex<f64>>::zeros(self.nsta());
-                    for (state, &representative) in match_orb_list.iter().enumerate() {
-                        if representative == i0 {
-                            amplitude += &(w[state] * &vec.column(state));
-                        }
+            .and(evec.outer_iter());
+        let project = |mut b: ArrayViewMut2<'_, f64>,
+                       g: ArrayView2<'_, f64>,
+                       w: ArrayView1<'_, Complex<f64>>,
+                       vec: ArrayView2<'_, Complex<f64>>| {
+            for (i0, mut b0) in b.axis_iter_mut(Axis(1)).enumerate() {
+                let mut amplitude = Array1::<Complex<f64>>::zeros(self.nsta());
+                for (state, &representative) in match_orb_list.iter().enumerate() {
+                    if representative == i0 {
+                        amplitude += &(w[state] * &vec.column(state));
                     }
-                    b0.assign(&g.dot(&amplitude.mapv(|x| x.norm_sqr())));
                 }
-            });
+                b0.assign(&g.dot(&amplitude.mapv(|x| x.norm_sqr())));
+            }
+        };
+        if crate::query::PARALLEL_LINALG {
+            jobs.par_for_each(project);
+        } else {
+            jobs.for_each(project);
+        }
         let A0 = B.sum_axis(Axis(2));
+        if A0.iter().any(|x| !x.is_finite()) {
+            return Err(TbError::Other("nonfinite unfolded spectral weight".into()));
+        }
         Ok(A0.reversed_axes())
     }
 }
@@ -450,10 +466,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Unfold for Model<SPIN, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OutPut;
-    use crate::draw_heatmap;
-    use crate::kpath::*;
     use crate::{Atom, AtomType, OrbitalId};
+    use crate::{Kpath, draw_heatmap, plot};
 
     use num_complex::Complex;
 
@@ -471,27 +485,17 @@ mod tests {
         let u = array![[2.0]];
         let mut reference = None;
         for spin in [crate::SpinDirection::X, crate::SpinDirection::Z] {
-            let mut primitive = Model::<true, 1>::tb_model_with_state_centres(
-                array![[1.0]],
-                array![[0.1], [0.7]],
-                None,
-            )
-            .unwrap();
-            primitive.set_onsite(&array![m], spin);
-            primitive.add_hop(-0.2, 0, 0, &array![1], None);
+            let mut primitive =
+                Model::<true, 1>::from_state_centres(array![[1.0]], array![[0.1], [0.7]], None)
+                    .unwrap();
+            primitive.set_onsite(&array![m], spin).unwrap();
+            primitive.add_hop(-0.2, 0, 0, &array![1], None).unwrap();
             let supercell = primitive.make_supercell(&u).unwrap();
-            let spectrum = supercell
-                .unfold(
-                    &u,
-                    &array![[0.0], [0.25]],
-                    samples.len(),
-                    -0.8,
-                    0.8,
-                    energies.len(),
-                    eta,
-                    1e-8,
-                )
+            let path = primitive
+                .kpath(&array![[0.0], [0.25]], samples.len())
                 .unwrap();
+            let grid = EnergyGrid::new(-0.8, 0.8, energies.len()).unwrap();
+            let spectrum = supercell.unfold(&u, &path, &grid, eta, 1e-8).unwrap();
             for (ik, &k) in samples.iter().enumerate() {
                 let centre = -0.4 * (2.0 * PI * k).cos();
                 for (ie, &energy) in energies.iter().enumerate() {
@@ -515,7 +519,7 @@ mod tests {
     #[test]
     fn unfolding_matches_both_centres_of_each_paired_slot() {
         for with_atoms in [false, true] {
-            let primitive = Model::<true, 1>::tb_model_with_state_centres(
+            let primitive = Model::<true, 1>::from_state_centres(
                 array![[1.0]],
                 array![[0.1], [0.1], [0.2], [0.3]],
                 with_atoms.then(|| {
@@ -529,17 +533,14 @@ mod tests {
             .unwrap();
             let u = array![[2.0]];
             let mut supercell = primitive.make_supercell(&u).unwrap();
-            let path = array![[0.0], [0.25]];
-            assert!(
-                supercell
-                    .unfold(&u, &path, 2, -1.0, 1.0, 2, 0.1, 1e-8)
-                    .is_ok()
-            );
+            let path = primitive.kpath(&array![[0.0], [0.25]], 2).unwrap();
+            let energy = EnergyGrid::new(-1.0, 1.0, 2).unwrap();
+            assert!(supercell.unfold(&u, &path, &energy, 0.1, 1e-8).is_ok());
             // A down-only mismatch must not be hidden by identical up rows.
             let down = supercell.norb();
             supercell.orb[[down, 0]] += 0.02;
             assert!(matches!(
-                supercell.unfold(&u, &path, 2, -1.0, 1.0, 2, 0.1, 1e-8),
+                supercell.unfold(&u, &path, &energy, 0.1, 1e-8),
                 Err(TbError::InvalidAtomConfiguration)
             ));
         }
@@ -548,11 +549,11 @@ mod tests {
     #[test]
     fn unfold_uses_primitive_metric_and_preserves_short_path_nodes() {
         let mut primitive =
-            Model::<false, 2>::tb_model(array![[2.0, 0.0], [1.0, 1.0]], array![[0.0, 0.0]], None)
+            Model::<false, 2>::new(array![[2.0, 0.0], [1.0, 1.0]], array![[0.0, 0.0]], None)
                 .unwrap();
-        primitive.set_onsite(&array![0.11], None);
-        primitive.set_hop(0.37, 0, 0, &array![1, 0], None);
-        primitive.set_hop(-0.19, 0, 0, &array![0, 1], None);
+        primitive.set_onsite(&array![0.11], None).unwrap();
+        primitive.set_hop(0.37, 0, 0, &array![1, 0], None).unwrap();
+        primitive.set_hop(-0.19, 0, 0, &array![0, 1], None).unwrap();
         let u = array![[2.0, 1.0], [0.0, 1.0]];
         let supercell = primitive.make_supercell(&u).unwrap();
         let path = array![[0.1, 0.1], [0.1001, 0.1], [0.5, 0.1], [0.5, 0.4]];
@@ -562,7 +563,7 @@ mod tests {
         // and 0.4/sqrt(2) + 0.3. With nine samples, rounding and reserving
         // every segment gives node indices [0, 1, 4, 8]. Flooring instead
         // gives [0, 0, 3, 8]; using the supercell metric gives [0, 1, 2, 8].
-        // This grid is deliberately independent of k_path/interpolate_k_path.
+        // This grid is deliberately independent of kpath/interpolate_k_path.
         let samples = [
             [0.1, 0.1],
             [0.1001, 0.1],
@@ -576,18 +577,17 @@ mod tests {
         ];
         let energies = [-0.9, -0.4, 0.1, 0.6, 1.1];
         let eta = 0.08;
+        let grid = EnergyGrid::new(-0.9, 1.1, energies.len()).unwrap();
+        let primitive_path = primitive.kpath(&path, samples.len()).unwrap();
+        let supercell_path = supercell.kpath(&path, samples.len()).unwrap();
+        assert_ne!(primitive_path.points, supercell_path.points);
         let spectrum = supercell
-            .unfold(
-                &u,
-                &path,
-                samples.len(),
-                -0.9,
-                1.1,
-                energies.len(),
-                eta,
-                1e-8,
-            )
+            .unfold(&u, &supercell_path, &grid, eta, 1e-8)
             .unwrap();
+        let reference = supercell
+            .unfold(&u, &primitive_path, &grid, eta, 1e-8)
+            .unwrap();
+        assert!((&spectrum - &reference).iter().all(|x| x.abs() < 1e-10));
         assert_eq!(spectrum.dim(), (energies.len(), samples.len()));
         for (ik, &[kx, ky]) in samples.iter().enumerate() {
             let band = 0.11 + 0.74 * (2.0 * PI * kx).cos() - 0.38 * (2.0 * PI * ky).cos();
@@ -605,23 +605,46 @@ mod tests {
     }
 
     #[test]
+    fn unfold_matches_the_primitive_sample_at_a_half_interval_tie() -> Result<()> {
+        let mut cell = Model::<false, 2>::new(Array2::eye(2) * 0.7, array![[0., 0.]], None)?;
+        cell.add_hop(1., 0, 0, &array![1, 0], None)?;
+        let u = array![[5., 0.], [0., 1.]];
+        let supercell = cell.make_supercell(&u)?;
+        let path = cell.kpath(&array![[0., 0.], [0.5, 0.], [0.5, 0.5]], 4)?;
+        assert_eq!(path.points[[1, 0]], 0.25);
+        // At kx=1/4 the primitive band is at zero, not -2 as it would be
+        // if rounding assigned the middle node to row 1 instead of row 2.
+        let eta = 0.01;
+        let weight = supercell.unfold(&u, &path, &EnergyGrid::new(-2., 2., 3)?, eta, 1e-8)?;
+        assert!((weight[[1, 1]] * PI * eta - 5.).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn skew_supercell_preserves_the_primitive_metric_at_a_tie() -> Result<()> {
+        let mut cell =
+            Model::<false, 2>::new(array![[2.05, 2.05], [-32.8, 32.8]], array![[0., 0.]], None)?;
+        cell.add_hop(1., 0, 0, &array![0, 1], None)?;
+        let u = array![[1., 4.], [0., 2.]];
+        let supercell = cell.make_supercell(&u)?;
+        let path = cell.kpath(&array![[0., 0.], [0.03125, 0.], [0.03125, 0.5]], 4)?;
+        assert_eq!(path.points[[2, 1]], 0.);
+        let eta = 0.01;
+        let weight = supercell.unfold(&u, &path, &EnergyGrid::new(-2., 2., 3)?, eta, 1e-8)?;
+        // The y-hopping peaks at +2 eV, not at the 0 eV of ky=1/4.
+        assert!((weight[[2, 2]] * PI * eta - 2.).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
     fn unfold_rejects_invalid_path_coordinates_and_sampling() {
         let primitive =
-            Model::<false, 2>::tb_model(array![[2.0, 0.0], [1.0, 1.0]], array![[0.0, 0.0]], None)
+            Model::<false, 2>::new(array![[2.0, 0.0], [1.0, 1.0]], array![[0.0, 0.0]], None)
                 .unwrap();
         let u = array![[2.0, 1.0], [0.0, 1.0]];
         let supercell = primitive.make_supercell(&u).unwrap();
         for columns in [0, 1, 3] {
-            let result = supercell.unfold(
-                &u,
-                &Array2::zeros((2, columns)),
-                4,
-                -1.0,
-                1.0,
-                2,
-                0.08,
-                1e-8,
-            );
+            let result = primitive.kpath(&Array2::zeros((2, columns)), 4);
             assert!(matches!(
                 result,
                 Err(TbError::PathLengthMismatch { expected: 2, actual }) if actual == columns
@@ -636,7 +659,7 @@ mod tests {
             array![[0.0, 0.0], [0.5, f64::INFINITY]],
             array![[0.0, 0.0], [f64::NEG_INFINITY, 0.0]],
         ] {
-            let result = supercell.unfold(&u, &path, 4, -1.0, 1.0, 2, 0.08, 1e-8);
+            let result = primitive.kpath(&path, 4);
             assert!(
                 matches!(result, Err(TbError::Other(_))),
                 "expected path validation before diagonalization, got {result:?} for {path:?}"
@@ -644,11 +667,66 @@ mod tests {
         }
         let path = array![[0.0, 0.0], [0.2, 0.0], [0.5, 0.0]];
         for nk in [0, 1, 2] {
-            let result = supercell.unfold(&u, &path, nk, -1.0, 1.0, 2, 0.08, 1e-8);
+            let result = primitive.kpath(&path, nk);
             assert!(
                 matches!(result, Err(TbError::Other(_))),
                 "expected sampling validation before diagonalization, got {result:?} for nk={nk}"
             );
+        }
+        let energy = EnergyGrid::new(-1.0, 1.0, 2).unwrap();
+        let mut sampled = primitive.kpath(&path, 4).unwrap();
+        sampled.points[[1, 0]] = f64::NAN;
+        assert!(supercell.unfold(&u, &sampled, &energy, 0.08, 1e-8).is_err());
+        sampled.points = Array2::zeros((2, 2));
+        assert!(supercell.unfold(&u, &sampled, &energy, 0.08, 1e-8).is_err());
+        let wrong_dim = interpolate_k_path(&array![[1.]], 1, &array![[0.], [0.5]], 3).unwrap();
+        assert!(matches!(
+            supercell.unfold(&u, &wrong_dim, &energy, 0.08, 1e-8),
+            Err(TbError::PathLengthMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn unfold_requires_integer_translations_even_for_integer_determinant() -> Result<()> {
+        let mut cell = Model::<false, 2>::new(Array2::eye(2), array![[0., 0.]], None)?;
+        cell.add_hop(1., 0, 0, &array![1, 0], None)?;
+        let u = array![[1., 0.], [0., 2.]];
+        let supercell = cell.make_supercell(&u)?;
+        let path = cell.kpath(&array![[0., 0.], [0., 1.]], 3)?;
+        let energy = EnergyGrid::new(-2., 2., 2)?;
+        let spectrum = |matrix: &Array2<f64>| supercell.unfold(matrix, &path, &energy, 0.1, 1e-8);
+        assert!(matches!(
+            spectrum(&array![[1., 0.5], [0., 2.]]),
+            Err(TbError::InvalidSupercellMatrix)
+        ));
+        assert_eq!(spectrum(&array![[1., 1e-10], [0., 2.]])?, spectrum(&u)?);
+        Ok(())
+    }
+
+    #[test]
+    fn unfold_rejects_bad_transform_broadening_and_determinant_tolerance() {
+        let primitive = Model::<false, 1>::new(array![[1.]], array![[0.]], None).unwrap();
+        let u = array![[2.]];
+        let supercell = primitive.make_supercell(&u).unwrap();
+        let path = primitive.kpath(&array![[0.], [0.5]], 3).unwrap();
+        let grid = EnergyGrid::new(-1.0, 1.0, 2).unwrap();
+        for matrix in [
+            Array2::eye(2),
+            array![[1., 2.]],
+            array![[0.]],
+            array![[1.]],
+            array![[2.1]],
+        ] {
+            assert!(supercell.unfold(&matrix, &path, &grid, 0.1, 1e-8).is_err());
+        }
+        for eta in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+            assert!(supercell.unfold(&u, &path, &grid, eta, 1e-8).is_err());
+        }
+        for precision in [-0.1, f64::NAN, f64::INFINITY] {
+            assert!(supercell.unfold(&u, &path, &grid, 0.1, precision).is_err());
         }
     }
 
@@ -677,14 +755,11 @@ mod tests {
         // Regression: a NaN determinant used to pass both arithmetic guards
         // (NaN <= 1.0 is false, (NaN - 0).abs() > prec is false), then
         // NaN.round() as usize saturated to 0 and `norb % 0` panicked.
-        let model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+        let model = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
         let result = model.unfold(
             &array![[f64::NAN, 0.0], [0.0, 1.0]],
-            &array![[0.0, 0.0], [0.5, 0.0]],
-            2,
-            -1.0,
-            1.0,
-            2,
+            &model.kpath(&array![[0.0, 0.0], [0.5, 0.0]], 2).unwrap(),
+            &EnergyGrid::new(-1.0, 1.0, 2).unwrap(),
             1e-2,
             1e-3,
         );
@@ -698,18 +773,14 @@ mod tests {
         // representative, unit_orb got 1 row instead of norb/cell_count = 2,
         // and unfold returned Err(InvalidAtomConfiguration) for a valid model.
         let model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0], [0.03, 0.0]], None)
-                .unwrap();
+            Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0], [0.03, 0.0]], None).unwrap();
         let supercell = model
             .make_supercell(&array![[2.0, 0.0], [0.0, 1.0]])
             .unwrap();
         let result = supercell.unfold(
             &array![[2.0, 0.0], [0.0, 1.0]],
-            &array![[0.0, 0.0], [0.5, 0.0]],
-            2,
-            -1.0,
-            1.0,
-            2,
+            &model.kpath(&array![[0.0, 0.0], [0.5, 0.0]], 2).unwrap(),
+            &EnergyGrid::new(-1.0, 1.0, 2).unwrap(),
             1e-2,
             1e-3,
         );
@@ -718,7 +789,7 @@ mod tests {
 
     #[test]
     fn unfold_rejects_nondivisible_orbital_count() {
-        let model = Model::<false, 2>::tb_model(
+        let model = Model::<false, 2>::new(
             Array2::eye(2),
             array![[0.0, 0.0], [0.2, 0.0], [0.4, 0.0]],
             None,
@@ -726,11 +797,8 @@ mod tests {
         .unwrap();
         let result = model.unfold(
             &array![[2.0, 0.0], [0.0, 1.0]],
-            &array![[0.0, 0.0], [0.5, 0.0]],
-            2,
-            -1.0,
-            1.0,
-            2,
+            &model.kpath(&array![[0.0, 0.0], [0.5, 0.0]], 2).unwrap(),
+            &EnergyGrid::new(-1.0, 1.0, 2).unwrap(),
             1e-2,
             1e-3,
         );
@@ -755,7 +823,7 @@ mod tests {
                 [OrbitalId::new(3), OrbitalId::new(1)],
             ),
         ];
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[2.0, 0.0], [0.0, 1.0]],
             array![[0.02, 0.0], [0.52, 0.0], [0.0, 0.0], [0.5, 0.0]],
             Some(atoms),
@@ -765,11 +833,8 @@ mod tests {
 
         let result = model.unfold(
             &array![[2.0, 0.0], [0.0, 1.0]],
-            &array![[0.0, 0.0], [0.5, 0.0]],
-            2,
-            -1.0,
-            1.0,
-            2,
+            &model.kpath(&array![[0.0, 0.0], [0.5, 0.0]], 2).unwrap(),
+            &EnergyGrid::new(-1.0, 1.0, 2).unwrap(),
             1e-2,
             1e-8,
         );
@@ -785,7 +850,7 @@ mod tests {
             Atom::with_orbitals(array![0.0, 0.0], AtomType::C, [OrbitalId::new(0)]),
             Atom::with_orbitals(array![0.5, 0.0], AtomType::C, [OrbitalId::new(1)]),
         ];
-        let model = Model::<false, 2>::tb_model(
+        let model = Model::<false, 2>::new(
             array![[2.0, 0.0], [0.0, 1.0]],
             array![[0.0, 0.0], [0.54, 0.0]],
             Some(atoms),
@@ -794,11 +859,8 @@ mod tests {
 
         let result = model.unfold(
             &array![[2.0, 0.0], [0.0, 1.0]],
-            &array![[0.0, 0.0], [0.5, 0.0]],
-            2,
-            -1.0,
-            1.0,
-            2,
+            &model.kpath(&array![[0.0, 0.0], [0.5, 0.0]], 2).unwrap(),
+            &EnergyGrid::new(-1.0, 1.0, 2).unwrap(),
             1e-2,
             1e-8,
         );
@@ -814,19 +876,20 @@ mod tests {
         let _norb: usize = 2;
         let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
         let orb = arr2(&[[0., 0.], [1.0 / 3.0, 0.0], [0.0, 1.0 / 3.0]]);
-        let mut model = Model::<true, 2>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<true, 2>::new(lat, orb, None).unwrap();
         //最近邻hopping
-        model.add_hop(t1, 0, 1, &array![0, 0], None);
-        model.add_hop(t1, 2, 0, &array![0, 0], None);
-        model.add_hop(t1, 1, 2, &array![0, 0], None);
-        model.add_hop(t1, 0, 2, &array![0, -1], None);
-        model.add_hop(t1, 0, 1, &array![-1, 0], None);
-        model.add_hop(t1, 2, 1, &array![-1, 1], None);
+        model.add_hop(t1, 0, 1, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 2, 0, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 1, 2, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 0, 2, &array![0, -1], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![-1, 0], None).unwrap();
+        model.add_hop(t1, 2, 1, &array![-1, 1], None).unwrap();
 
         let nk: usize = 301;
         let path = array![[0.0, 0.0], [2.0 / 3.0, 1.0 / 3.0], [0.5, 0.], [0.0, 0.0]];
         let label = vec!["G", "K", "M", "G"];
-        let (_kvec, _kdist, _knode) = model.k_path(&path, nk).unwrap();
+        let primitive_path = model.kpath(&path, nk).unwrap();
+        let energy = EnergyGrid::new(-3.0, 5.0, nk).unwrap();
         let U = array![[2.0, 0.0], [0.0, 2.0]];
 
         let start = Instant::now(); // 开始计时
@@ -835,11 +898,13 @@ mod tests {
         let duration = end.duration_since(start); // 计算执行时间
         println!("make_supercell took {} seconds", duration.as_secs_f64()); // 输出执行时间
         let A = super_model
-            .unfold(&U, &path, nk, -3.0, 5.0, nk, 1e-2, 1e-3)
+            .unfold(&U, &primitive_path, &energy, 1e-2, 1e-3)
             .unwrap();
-        let name = "./tests/unfold_test/";
-        create_dir_all(&name).expect("can't creat the file");
-        draw_heatmap(&A.reversed_axes(), "./tests/unfold_test/unfold_band.pdf");
-        super_model.show_band(&path, &label, nk, name).unwrap();
+        let name = "target/test-output/unfold_test";
+        create_dir_all(name).unwrap();
+        draw_heatmap(&A.reversed_axes(), &format!("{name}/unfold_band.pdf")).unwrap();
+        let super_path = super_model.kpath(&path, nk).unwrap();
+        let bands = super_model.energies(on(&super_path).parallel()).unwrap();
+        plot::bands(&super_path, &bands, &label, name).unwrap();
     }
 }

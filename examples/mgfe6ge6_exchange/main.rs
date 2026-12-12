@@ -19,8 +19,7 @@
 
 use Rustb::magnon::{ExchangeParams, Magnon};
 use Rustb::ndarray_lapack::eigh_x;
-use Rustb::wannier90::Wannier90;
-use Rustb::{AtomType, CollinearModel, Model, Solve, TbError};
+use Rustb::{AtomType, CollinearModel, Model, Solve, TbError, at};
 use ndarray::{Array1, Array2};
 use ndarray_linalg::UPLO;
 
@@ -136,7 +135,7 @@ fn main() -> Rustb::Result<()> {
             [0.17, 0.24, 0.31],
             [0.13, 0.29, 0.09],
         ] {
-            match magnon.solve_band_onek(&Array1::from_vec(q.to_vec())) {
+            match magnon.energies(at(&Array1::from_vec(q.to_vec()))) {
                 Ok(energies) => println!("  q={q:?}: {:.6?} meV", energies.mapv(|ev| 1000.0 * ev)),
                 Err(TbError::InvalidMagnonInvariant {
                     invariant: "positive_semidefinite_bdg",
@@ -245,7 +244,7 @@ fn site_moments(
     let mut down_occ = Array2::<f64>::zeros((n, n));
     for k in points.axis_iter(ndarray::Axis(0)) {
         for (model, target) in [(&up, &mut up_occ), (&down, &mut down_occ)] {
-            let hk = model.gen_ham(&k, Rustb::Gauge::Lattice);
+            let hk = model.hamiltonian(at(&k), Rustb::Gauge::Lattice)?;
             let (values, vectors) =
                 eigh_x(&hk, (f64::MIN / 2.0, f64::MAX / 2.0), 0.0, UPLO::Lower)?;
             for band in 0..n {

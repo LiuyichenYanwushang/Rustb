@@ -1,8 +1,8 @@
 use super::*;
-use crate::SpinDirection;
 use crate::atom_struct::{Atom, AtomType, OrbProj, OrbitalId};
 use crate::floquet_test::{FloquetTimeGrid, peierls_fourier_coeffs};
 use crate::model::NoRMatrix;
+use crate::{SpinDirection, at, on};
 
 use crate::solve_ham::Solve;
 use ndarray::{arr1, array};
@@ -18,7 +18,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         gauge: Gauge,
     ) -> Result<Array2<Complex<f64>>> {
         validate_floquet_input(self, kvec, drive, trunc)?;
-        Ok(self.floquet_model(drive, trunc)?.gen_ham(kvec, gauge))
+        Ok(self.driven(drive).sambe(trunc)?.gen_ham(kvec, gauge))
     }
 }
 
@@ -28,12 +28,13 @@ fn finite_q_fft_recovers_finite_derivative_of_large_anticommutator() {
     let q = 0.01;
     let a = 0.01;
     let t = 6.5e155;
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-    model.set_hop(t, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+    model.set_hop(t, 0, 0, &array![1], None).unwrap();
     let drive = FloquetDrive::with_modes(w, vec![LightMode::new(1, array![Complex::from(a)])]);
     let options = FloquetEffectiveOptions::new().with_harmonic_max(1);
     let effective = model
-        .floquet_effective_q_model(&drive, Some(&options), &array![q])
+        .driven(&drive)
+        .effective_q(Some(&options), &array![q])
         .unwrap();
     let r = find_R(&effective.hamR, &array![2]).unwrap();
     let g = a * t;
@@ -49,7 +50,7 @@ fn finite_q_fft_recovers_finite_derivative_of_large_anticommutator() {
 fn peierls_link_keeps_displacement_across_fractional_boundary() {
     let dx = 2.0_f64.powi(-53);
     let model =
-        Model::<false, 1>::tb_model(array![[1.0]], array![[-0.125], [0.875 + dx]], None).unwrap();
+        Model::<false, 1>::new(array![[1.0]], array![[-0.125], [0.875 + dx]], None).unwrap();
     // The fractional difference rounds to 1 before cancellation if the
     // rounding residual is discarded. The reverse link must agree as well.
     assert_eq!(
@@ -928,16 +929,18 @@ fn harmonic_cache_bessel_matches_time_grid_and_dedupes_links() {
     // backend must agree with the time grid.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.3, 0.0]];
-    let mut model = Model::<true, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None);
-    model.add_hop(
-        Complex::new(0.1, 0.2),
-        0,
-        1,
-        &array![1, 1],
-        SpinDirection::X,
-    );
+    let mut model = Model::<true, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .add_hop(
+            Complex::new(0.1, 0.2),
+            0,
+            1,
+            &array![1, 1],
+            SpinDirection::X,
+        )
+        .unwrap();
 
     // Observable dedup premise: the model's non-zero hopping entries
     // share only 6 distinct link displacements (3 bonds and their
@@ -1012,7 +1015,7 @@ fn sambe_validation_mirrors_the_backend_limits() {
             LightMode::new(4096, array![Complex::new(MAX_BESSEL_ARG_CLOSED_FORM, 0.0)]),
         ],
     );
-    assert!(model.floquet_model(&split, &trunc).is_err());
+    assert!(model.driven(&split).sambe(&trunc).is_err());
 
     // Exactly at the cap is still the ladder's range, and one float above it
     // is resolvable by the per-link fallback, so both must build and agree.
@@ -1062,8 +1065,8 @@ fn sambe_validation_mirrors_the_backend_limits() {
     );
     let high = FloquetDrive::with_modes(1.0, vec![cancelling.modes[1].clone()]);
     assert_eq!(
-        model.floquet_model(&cancelling, &trunc).unwrap().ham,
-        model.floquet_model(&high, &trunc).unwrap().ham,
+        model.driven(&cancelling).sambe(&trunc).unwrap().ham,
+        model.driven(&high).sambe(&trunc).unwrap().ham,
     );
 
     // A drive-level carrier count that disagrees with the link's must keep both
@@ -1110,7 +1113,8 @@ fn sambe_validation_mirrors_the_backend_limits() {
     );
     assert!(
         model
-            .floquet_model(&static_and_big, &FloquetTruncation::new(500))
+            .driven(&static_and_big)
+            .sambe(&FloquetTruncation::new(500))
             .is_err()
     );
 
@@ -1127,7 +1131,8 @@ fn sambe_validation_mirrors_the_backend_limits() {
     );
     assert!(
         model
-            .floquet_model(&above, &FloquetTruncation::new(300_000))
+            .driven(&above)
+            .sambe(&FloquetTruncation::new(300_000))
             .is_err()
     );
 
@@ -1140,7 +1145,7 @@ fn sambe_validation_mirrors_the_backend_limits() {
             array![Complex::new(MAX_BESSEL_ARG, 0.0)],
         )],
     );
-    assert!(model.floquet_model(&high_harmonic, &trunc).is_ok());
+    assert!(model.driven(&high_harmonic).sambe(&trunc).is_ok());
     assert!(bessel_peierls_coeffs(&array![1.0], &high_harmonic, 0, 0, 6).is_ok());
 
     // Tiny amplitudes at enormous distinct harmonics stay inside the cap on
@@ -1172,7 +1177,7 @@ fn sambe_validation_mirrors_the_backend_limits() {
             "n = {n}: {value} vs {expected}"
         );
     }
-    assert!(model.floquet_model(&wide, &trunc).is_ok());
+    assert!(model.driven(&wide).sambe(&trunc).is_ok());
 
     // A third carrier falls back to the fold, whose window is `Σ|l|·M` wide:
     // that one must be refused, not allocated.
@@ -1184,7 +1189,7 @@ fn sambe_validation_mirrors_the_backend_limits() {
             LightMode::new(1_000_000_002, array![Complex::new(1e-6, 0.0)]),
         ],
     );
-    assert!(model.floquet_model(&wider, &trunc).is_err());
+    assert!(model.driven(&wider).sambe(&trunc).is_err());
     assert!(bessel_peierls_coeffs(&array![1.0], &wider, -2, 2, 6).is_err());
 }
 
@@ -1227,7 +1232,8 @@ fn sambe_review_regression_null_imaginary_dc_preserves_the_drive() {
     // bandwidth, even when its imaginary amplitude exceeds the AC cap.
     drive.add_mode(LightMode::new(0, array![Complex::new(0.0, 20_000.0)]));
     let from_model = model
-        .floquet_model(&drive, &trunc)
+        .driven(&drive)
+        .sambe(&trunc)
         .unwrap()
         .gen_ham(&k, Gauge::Lattice);
     for actual in [from_model] {
@@ -1264,7 +1270,8 @@ fn sambe_review_regression_overflowing_drift_never_returns_aliased_coefficients(
                 .collect(),
         );
         let matrices = [model
-            .floquet_model(&drive, &trunc)
+            .driven(&drive)
+            .sambe(&trunc)
             .unwrap()
             .gen_ham(&k, Gauge::Lattice)];
         for ham in matrices {
@@ -1288,8 +1295,8 @@ fn sambe_review_regression_overflowing_drift_never_returns_aliased_coefficients(
 
 #[test]
 fn static_shortcut_preserves_mode_local_link_projections() {
-    let mut model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, -1], None);
+    let mut model = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, -1], None).unwrap();
     let big = (1_u64 << 53) as f64;
     let drive = FloquetDrive::with_modes(
         5.0,
@@ -1320,15 +1327,12 @@ fn static_shortcut_preserves_mode_local_link_projections() {
             .unwrap();
         assert!((sambe[[0, 0]] - expected).norm() < 1e-12);
         for effective in [
+            model.driven(&drive).effective(Some(&options)).unwrap(),
             model
-                .floquet_effective_model(&drive, Some(&options))
+                .driven(&drive)
+                .effective_q(Some(&options), &array![0.0, 0.0])
                 .unwrap(),
-            model
-                .floquet_effective_q_model(&drive, Some(&options), &array![0.0, 0.0])
-                .unwrap(),
-            model
-                .floquet_effective_mode_resolved_model(&drive, Some(&options))
-                .unwrap(),
+            model.driven(&drive).mode_resolved(Some(&options)).unwrap(),
             model
                 .floquet_effective_model_legacy(&drive, 32, [3, 3], Some(&options))
                 .unwrap(),
@@ -1346,8 +1350,8 @@ fn true_fallback_nonzero_bins_preserve_negative_carrier_and_coherent_residual_ph
         0.005_060_997_376_662_55,
         0.000_539_224_867_478_958_5,
     ];
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [1.0]], None).unwrap();
-    model.set_hop(1.0, 0, 1, &array![0], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [1.0]], None).unwrap();
+    model.set_hop(1.0, 0, 1, &array![0], None).unwrap();
     let z = Complex::new(24576.0 * 0.6, 24576.0 * 0.8);
     let drives = [
         (
@@ -1426,7 +1430,8 @@ fn bessel_integer_limits_preserve_resonances_without_panics() {
                 assert!((coefficients[index] - expected).norm() < 1e-12);
             }
             for ham in [model
-                .floquet_model(&drive, &trunc)
+                .driven(&drive)
+                .sambe(&trunc)
                 .unwrap()
                 .gen_ham(&k, Gauge::Lattice)]
             {
@@ -1570,9 +1575,8 @@ fn enumeration_matches_the_cartesian_oracle_for_a_negative_carrier() {
 #[test]
 fn fallback_projection_matches_an_independent_bessel_reference() {
     let mut model =
-        Model::<false, 2>::tb_model(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
-            .unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, -1], None);
+        Model::<false, 2>::new(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, -1], None).unwrap();
     let k = array![0.0, 0.0];
     let options = FloquetEffectiveOptions::new()
         .with_order(0)
@@ -1595,19 +1599,23 @@ fn fallback_projection_matches_an_independent_bessel_reference() {
         assert!((reference - (-0.5 * expected)).norm() < 1e-10);
         for ham in [
             model
-                .floquet_model(&drive, &FloquetTruncation::new(0))
+                .driven(&drive)
+                .sambe(&FloquetTruncation::new(0))
                 .unwrap()
                 .gen_ham(&k, Gauge::Lattice),
             model
-                .floquet_effective_model(&drive, Some(&options))
+                .driven(&drive)
+                .effective(Some(&options))
                 .unwrap()
                 .gen_ham(&k, Gauge::Lattice),
             model
-                .floquet_effective_q_model(&drive, Some(&options), &k)
+                .driven(&drive)
+                .effective_q(Some(&options), &k)
                 .unwrap()
                 .gen_ham(&k, Gauge::Lattice),
             model
-                .floquet_effective_mode_resolved_model(&drive, Some(&options))
+                .driven(&drive)
+                .mode_resolved(Some(&options))
                 .unwrap()
                 .gen_ham(&k, Gauge::Lattice),
         ] {
@@ -1646,15 +1654,18 @@ fn fallback_factors_real_dc_and_coherent_cancellations_before_sampling() {
     }
     for ham in [
         model
-            .floquet_model(&drive, &FloquetTruncation::new(0))
+            .driven(&drive)
+            .sambe(&FloquetTruncation::new(0))
             .unwrap()
             .gen_ham(&k, Gauge::Lattice),
         model
-            .floquet_effective_model(&drive, Some(&options))
+            .driven(&drive)
+            .effective(Some(&options))
             .unwrap()
             .gen_ham(&k, Gauge::Lattice),
         model
-            .floquet_effective_q_model(&drive, Some(&options), &k)
+            .driven(&drive)
+            .effective_q(Some(&options), &k)
             .unwrap()
             .gen_ham(&k, Gauge::Lattice),
     ] {
@@ -1687,12 +1698,14 @@ fn fallback_factors_real_dc_and_coherent_cancellations_before_sampling() {
     assert!(fallback_grid_size(&overflowing, &array![1.0], 0, 0).clamped);
     assert!(
         model
-            .floquet_model(&overflowing, &FloquetTruncation::new(0))
+            .driven(&overflowing)
+            .sambe(&FloquetTruncation::new(0))
             .is_err()
     );
     assert!(
         model
-            .floquet_effective_model(&overflowing, Some(&options))
+            .driven(&overflowing)
+            .effective(Some(&options))
             .is_err()
     );
 }
@@ -1728,7 +1741,8 @@ fn validation_ignores_inert_dc_and_defers_coherent_norms() {
         let k = array![0.0];
         let trunc = FloquetTruncation::new(1);
         for ham in [model
-            .floquet_model(&drive, &trunc)
+            .driven(&drive)
+            .sambe(&trunc)
             .unwrap()
             .gen_ham(&k, Gauge::Lattice)]
         {
@@ -1742,11 +1756,10 @@ fn validation_ignores_inert_dc_and_defers_coherent_norms() {
             }
         }
         for effective in [
+            model.driven(&drive).effective(Some(&options)).unwrap(),
             model
-                .floquet_effective_model(&drive, Some(&options))
-                .unwrap(),
-            model
-                .floquet_effective_q_model(&drive, Some(&options), &k)
+                .driven(&drive)
+                .effective_q(Some(&options), &k)
                 .unwrap(),
         ] {
             assert!((effective.gen_ham(&k, Gauge::Lattice)[[0, 0]] + 2.0).norm() < 1e-12);
@@ -1777,11 +1790,10 @@ fn validation_accepts_the_true_enumeration_budget() {
         .with_order(1)
         .with_harmonic_max(250);
     for effective in [
+        model.driven(&drive).effective(Some(&options)).unwrap(),
         model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap(),
-        model
-            .floquet_effective_q_model(&drive, Some(&options), &array![0.0])
+            .driven(&drive)
+            .effective_q(Some(&options), &array![0.0])
             .unwrap(),
     ] {
         assert!(
@@ -1794,7 +1806,7 @@ fn validation_accepts_the_true_enumeration_budget() {
 #[test]
 fn mode_resolved_accumulates_corrections_without_scaling_the_common_baseline() {
     let mut model = chain_model();
-    model.set_onsite(&array![6e307], None);
+    model.set_onsite(&array![6e307], None).unwrap();
     let options = FloquetEffectiveOptions::new()
         .with_order(0)
         .with_harmonic_max(0);
@@ -1809,9 +1821,7 @@ fn mode_resolved_accumulates_corrections_without_scaling_the_common_baseline() {
     ] {
         let inert = modes[0].harmonic == 0;
         let drive = FloquetDrive::with_modes(5.0, modes);
-        let effective = model
-            .floquet_effective_mode_resolved_model(&drive, Some(&options))
-            .unwrap();
+        let effective = model.driven(&drive).mode_resolved(Some(&options)).unwrap();
         let origin = find_R(&effective.hamR, &array![0]).unwrap();
         let link = find_R(&effective.hamR, &array![1]).unwrap();
         assert_eq!(effective.ham[[origin, 0, 0]], Complex::new(6e307, 0.0));
@@ -1827,9 +1837,9 @@ fn harmonic_cache_bessel_matches_time_grid_at_sambe_range() {
     // multi-harmonic drive, i.e. the case that takes the convolution.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.3, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
     let drive = FloquetDrive::with_modes(
         0.8,
         vec![
@@ -1881,9 +1891,9 @@ fn harmonic_cache_bessel_falls_back_for_large_amplitudes() {
     // hopping at d = (1, 0) has R = 13 and stays on the ladder.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [10.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
 
     let drive = FloquetDrive::with_modes(
         1.0,
@@ -1925,8 +1935,8 @@ fn harmonic_cache_bessel_fallback_uses_alias_free_grid() {
     // (n ≳ 2·|l|·M(R)) and match a 65536-point oracle.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [55.555_555_555_555_56, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 1, &array![0, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 1, &array![0, 1], None).unwrap();
 
     let drive = FloquetDrive::with_modes(
         1.0,
@@ -1973,9 +1983,9 @@ fn harmonic_cache_bessel_wide_range_matches_time_grid() {
     // harmonic range exceeds the fallback link's spectral bandwidth.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [10.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None); // d = (10, 1), R = 130 > MAX_BESSEL_ARG
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap(); // d = (10, 1), R = 130 > MAX_BESSEL_ARG
 
     let drive = FloquetDrive::with_modes(
         1.0,
@@ -2024,9 +2034,9 @@ fn harmonic_cache_bessel_fallback_resolves_requested_range() {
     // C_n for |n| > 147 is exponentially small.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [10.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None); // d = (10, 1), R = 130 > MAX_BESSEL_ARG
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap(); // d = (10, 1), R = 130 > MAX_BESSEL_ARG
 
     let drive = FloquetDrive::with_modes(
         1.0,
@@ -2064,9 +2074,9 @@ fn floquet_effective_apis_use_explicit_default_options() {
     // (the (0,1) link has d = (10, 1), so R = 130 > MAX_BESSEL_ARG).
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [10.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
     let drive = FloquetDrive::with_modes(
         1.0,
         vec![
@@ -2081,30 +2091,28 @@ fn floquet_effective_apis_use_explicit_default_options() {
         .with_order(1)
         .with_harmonic_max(2);
     let q = array![0.001, 0.002];
-    for (implicit, explicit) in [
+    let driven = model.driven(&drive);
+    for (implicit, explicit, borrowed) in [
         (
-            model.floquet_effective_model(&drive, None).unwrap(),
-            model
-                .floquet_effective_model(&drive, Some(&options))
-                .unwrap(),
+            driven.effective(None).unwrap(),
+            driven.effective(Some(&options)).unwrap(),
+            driven.effective(&options).unwrap(),
         ),
         (
-            model
-                .floquet_effective_mode_resolved_model(&drive, None)
-                .unwrap(),
-            model
-                .floquet_effective_mode_resolved_model(&drive, Some(&options))
-                .unwrap(),
+            driven.mode_resolved(None).unwrap(),
+            driven.mode_resolved(Some(&options)).unwrap(),
+            driven.mode_resolved(&options).unwrap(),
         ),
         (
-            model.floquet_effective_q_model(&drive, None, &q).unwrap(),
-            model
-                .floquet_effective_q_model(&drive, Some(&options), &q)
-                .unwrap(),
+            driven.effective_q(None, &q).unwrap(),
+            driven.effective_q(Some(&options), &q).unwrap(),
+            driven.effective_q(&options, &q).unwrap(),
         ),
     ] {
         assert_eq!(implicit.hamR, explicit.hamR);
         assert_eq!(implicit.ham, explicit.ham);
+        assert_eq!(borrowed.hamR, explicit.hamR);
+        assert_eq!(borrowed.ham, explicit.ham);
     }
 }
 
@@ -2117,7 +2125,7 @@ fn floquet_drive_and_method_controls_are_validated_separately() {
         FloquetTruncation::new(-1),
         FloquetTruncation::new(isize::MIN),
     ] {
-        assert!(model.floquet_model(&drive, &trunc).is_err());
+        assert!(model.driven(&drive).sambe(&trunc).is_err());
     }
     assert!(
         model
@@ -2155,9 +2163,9 @@ fn floquet_drive_and_method_controls_are_validated_separately() {
         ),
     ] {
         for result in [
-            model.floquet_effective_model(&drive, Some(&options)),
-            model.floquet_effective_mode_resolved_model(&drive, Some(&options)),
-            model.floquet_effective_q_model(&drive, Some(&options), &q),
+            model.driven(&drive).effective(Some(&options)),
+            model.driven(&drive).mode_resolved(Some(&options)),
+            model.driven(&drive).effective_q(Some(&options), &q),
         ] {
             assert!(result.is_err());
         }
@@ -2171,7 +2179,7 @@ fn sambe_rejects_overflowing_cutoffs() {
     let static_drive = FloquetDrive::new(1.0);
     for n in [isize::MIN, -1, isize::MAX / 2, isize::MAX] {
         let trunc = FloquetTruncation::new(n);
-        assert!(model.floquet_model(&static_drive, &trunc).is_err());
+        assert!(model.driven(&static_drive).sambe(&trunc).is_err());
     }
     for n in [isize::MIN, -1, isize::MAX] {
         assert!(FloquetTruncation::new(n).n_sector().is_err());
@@ -2208,7 +2216,7 @@ fn sambe_places_added_or_displaced_origin_first() {
         let mut model = original.clone();
         model.hamR = model.hamR.select(Axis(0), &order);
         model.ham = model.ham.select(Axis(0), &order);
-        let sambe = model.floquet_model(&drive, &trunc).unwrap();
+        let sambe = model.driven(&drive).sambe(&trunc).unwrap();
         assert!(sambe.hamR.row(0).iter().all(|r| *r == 0));
         let k = array![0.23];
         let expected = model
@@ -2231,11 +2239,10 @@ fn sambe_rejects_nonfinite_arithmetic_from_finite_inputs() {
     for cutoff in [1, 2] {
         model.ham[[0, 0, 0]] = Complex::new(f64::MAX, 0.0);
         let trunc = FloquetTruncation::new(cutoff);
-        assert!(model.floquet_model(&drive, &trunc).is_err());
+        assert!(model.driven(&drive).sambe(&trunc).is_err());
     }
-    let mut diagonal =
-        Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
-    diagonal.add_hop(1.0, 0, 0, &array![1, 1], None);
+    let mut diagonal = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+    diagonal.add_hop(1.0, 0, 0, &array![1, 1], None).unwrap();
     let k = array![0.2, 0.1];
     let trunc = FloquetTruncation::new(0);
     // Two modes whose Cartesian components overflow when summed, but whose
@@ -2247,7 +2254,7 @@ fn sambe_rejects_nonfinite_arithmetic_from_finite_inputs() {
         array![Complex::new(1e308, 0.0), Complex::new(-1e308, 0.0)],
     );
     let cancelling = FloquetDrive::with_modes(1.0, vec![mode.clone(), mode]);
-    let sambe = diagonal.floquet_model(&cancelling, &trunc).unwrap();
+    let sambe = diagonal.driven(&cancelling).sambe(&trunc).unwrap();
     let base = diagonal.gen_ham(&k, Gauge::Atom);
     assert!(
         sambe
@@ -2266,7 +2273,7 @@ fn sambe_rejects_nonfinite_arithmetic_from_finite_inputs() {
             array![Complex::new(1e308, 0.0), Complex::new(0.0, 0.0)],
         )],
     );
-    assert!(diagonal.floquet_model(&huge, &trunc).is_err());
+    assert!(diagonal.driven(&huge).sambe(&trunc).is_err());
 }
 
 #[test]
@@ -2386,7 +2393,7 @@ fn saturated_sambe_estimate_uses_amplitude_and_harmonic_bounds() {
 #[test]
 fn effective_models_put_origin_first_and_add_onsite_once() {
     let mut original = chain_model();
-    original.set_onsite(&array![0.5], None);
+    original.set_onsite(&array![0.5], None).unwrap();
     for support in [vec![0, 1, 2], vec![1, 0, 2], vec![1, 2]] {
         let mut model = original.clone();
         model.ham = model.ham.select(Axis(0), &support);
@@ -2405,19 +2412,16 @@ fn effective_models_put_origin_first_and_add_onsite_once() {
             ] {
                 let drive = FloquetDrive::with_modes(5.0, modes);
                 for mut effective in [
+                    model.driven(&drive).effective(Some(&options)).unwrap(),
                     model
-                        .floquet_effective_model(&drive, Some(&options))
+                        .driven(&drive)
+                        .effective_q(Some(&options), &array![0.01])
                         .unwrap(),
-                    model
-                        .floquet_effective_q_model(&drive, Some(&options), &array![0.01])
-                        .unwrap(),
-                    model
-                        .floquet_effective_mode_resolved_model(&drive, Some(&options))
-                        .unwrap(),
+                    model.driven(&drive).mode_resolved(Some(&options)).unwrap(),
                 ] {
                     let origin = find_R(&effective.hamR, &array![0]).unwrap();
                     let before = effective.ham[[origin, 0, 0]];
-                    effective.add_onsite(&array![1.0], None);
+                    effective.add_onsite(&array![1.0], None).unwrap();
                     assert!((effective.ham[[origin, 0, 0]] - before - 1.0).norm() < 1e-12);
                     assert_eq!(origin, 0);
                     effective.validate().unwrap();
@@ -2444,21 +2448,21 @@ fn effective_review_regression_rejects_unresolved_fallback() {
     // exceeds the fallback grid. A finite result is not evidence of accuracy.
     assert!(
         model
-            .floquet_model(&drive, &FloquetTruncation::new(0))
+            .driven(&drive)
+            .sambe(&FloquetTruncation::new(0))
             .is_err()
     );
     for (entry_point, result) in [
-        (
-            "ordinary",
-            model.floquet_effective_model(&drive, Some(&options)),
-        ),
+        ("ordinary", model.driven(&drive).effective(Some(&options))),
         (
             "zero-q",
-            model.floquet_effective_q_model(&drive, Some(&options), &array![0.0]),
+            model
+                .driven(&drive)
+                .effective_q(Some(&options), &array![0.0]),
         ),
         (
             "mode-resolved",
-            model.floquet_effective_mode_resolved_model(&drive, Some(&options)),
+            model.driven(&drive).mode_resolved(Some(&options)),
         ),
     ] {
         assert!(
@@ -2478,12 +2482,15 @@ fn effective_model_rejects_nonfinite_output_from_finite_input() {
     );
     assert!(
         model
-            .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(0)),)
+            .driven(&drive)
+            .effective(Some(&FloquetEffectiveOptions::new().with_order(0)))
             .is_err()
     );
     let mut cancellation =
-        Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
-    cancellation.add_hop(1.0, 0, 0, &array![2, 2], None);
+        Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+    cancellation
+        .add_hop(1.0, 0, 0, &array![2, 2], None)
+        .unwrap();
     let drive = FloquetDrive::with_modes(
         5.0,
         vec![LightMode::new(
@@ -2496,17 +2503,20 @@ fn effective_model_rejects_nonfinite_output_from_finite_input() {
     let options = FloquetEffectiveOptions::new().with_order(0);
     assert!(
         cancellation
-            .floquet_effective_model(&drive, Some(&options))
+            .driven(&drive)
+            .effective(Some(&options))
             .is_err()
     );
     assert!(
         cancellation
-            .floquet_effective_q_model(&drive, Some(&options), &array![0.0, 0.0])
+            .driven(&drive)
+            .effective_q(Some(&options), &array![0.0, 0.0])
             .is_err()
     );
     assert!(
         cancellation
-            .floquet_effective_mode_resolved_model(&drive, Some(&options))
+            .driven(&drive)
+            .mode_resolved(Some(&options))
             .is_err()
     );
 }
@@ -2533,12 +2543,15 @@ fn quasienergy_folding_does_not_overflow_finite_energies() {
             assert!((folded / omega - expected / omega).abs() < 1e-15);
         }
     }
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
-    model.set_onsite(&array![0.75 * f64::MAX, 0.1 * f64::MAX], None);
-    let sambe = model
-        .floquet_model(&FloquetDrive::new(f64::MAX), &FloquetTruncation::new(0))
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+    model
+        .set_onsite(&array![0.75 * f64::MAX, 0.1 * f64::MAX], None)
         .unwrap();
-    let mut folded = sambe.solve_band_onek(&array![0.0]).unwrap();
+    let sambe = model
+        .driven(&FloquetDrive::new(f64::MAX))
+        .sambe(&FloquetTruncation::new(0))
+        .unwrap();
+    let mut folded = sambe.energies(at(&array![0.0])).unwrap();
     folded.mapv_inplace(|energy| fold_quasienergy(energy, f64::MAX));
     folded.as_slice_mut().unwrap().sort_by(f64::total_cmp);
     assert!(folded.iter().all(|x| x.is_finite()));
@@ -2548,14 +2561,14 @@ fn quasienergy_folding_does_not_overflow_finite_energies() {
 
 #[test]
 fn floquet_rejects_nonfinite_eigenvalues_before_folding() {
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
     // Every matrix entry is finite, but its upper eigenvalue is 2e308.
     model.ham.fill(Complex::new(1e308, 0.0));
     let drive = FloquetDrive::new(1.0);
     let trunc = FloquetTruncation::new(0);
-    let sambe = model.floquet_model(&drive, &trunc).unwrap();
-    assert!(sambe.solve_band_onek(&array![0.0]).is_err());
-    assert!(sambe.solve_band_all_parallel(&array![[0.0]]).is_err());
+    let sambe = model.driven(&drive).sambe(&trunc).unwrap();
+    assert!(sambe.energies(at(&array![0.0])).is_err());
+    assert!(sambe.energies(on(&array![[0.0]]).parallel()).is_err());
 }
 
 #[test]
@@ -2622,8 +2635,8 @@ fn harmonic_cache_bessel_fallback_saturation_matches_oracle() {
     // 131072-point oracle resolves.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [40_000.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.add_hop(-0.5, 0, 1, &array![0, 1], None); // d = (40000, 1), R = 40000
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap(); // d = (40000, 1), R = 40000
     let drive = FloquetDrive::with_modes(
         1.0,
         vec![LightMode::new(
@@ -2700,10 +2713,12 @@ fn real_space_commutator_matches_k_space_commutator() {
     // transposed-product bugs).
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.35, 0.2]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(-0.3, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(-0.3, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
 
     // Circular polarization: a = 0.3·(e_x + i·e_y).
     let drive = FloquetDrive::with_modes(
@@ -3214,10 +3229,14 @@ fn real_space_commutator_vanishes_for_linear_polarization() {
     // other side.
     let lat = array![[1.0]];
     let orb = array![[0.0], [0.35]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1], None);
-    model.set_hop(Complex::new(-0.3, 0.1), 0, 1, &array![1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![2], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1], None).unwrap();
+    model
+        .set_hop(Complex::new(-0.3, 0.1), 0, 1, &array![1], None)
+        .unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![2], None)
+        .unwrap();
 
     let drive =
         FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])]);
@@ -3238,10 +3257,12 @@ fn real_space_commutator_support_and_hermiticity() {
     // symmetrized blocks must satisfy comm(R) = comm(−R)† exactly.
     let lat = array![[1.0]];
     let orb = array![[0.0], [0.35]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1], None);
-    model.set_hop(-0.3, 0, 1, &array![1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![2], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1], None).unwrap();
+    model.set_hop(-0.3, 0, 1, &array![1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![2], None)
+        .unwrap();
 
     let drive =
         FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])]);
@@ -3276,8 +3297,8 @@ fn real_space_commutator_scalar_blocks_vanish() {
     // a structural check on the (AB) − (BA) accumulation.
     let lat = array![[1.0]];
     let orb = array![[0.0]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1], None).unwrap();
 
     let drive =
         FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])]);
@@ -3303,10 +3324,12 @@ fn floquet_effective_model_bessel_matches_legacy_bands() {
     // convolution end to end.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.35, 0.2]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(-0.3, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(-0.3, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
 
     // Circular l = 1 plus a second harmonic l = 2.
     let drive = FloquetDrive::with_modes(
@@ -3318,9 +3341,7 @@ fn floquet_effective_model_bessel_matches_legacy_bands() {
     );
     let n_time = 4096;
     let options = FloquetEffectiveOptions::new().with_harmonic_max(4);
-    let bessel = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let bessel = model.driven(&drive).effective(Some(&options)).unwrap();
 
     // Legacy path on the same (automatically determined) support.
     let legacy = model
@@ -3433,11 +3454,15 @@ fn independent_q_linear_commutator_odd_part<const SPIN: bool>(
 fn floquet_effective_q_model_matches_center_momentum_oracle() {
     let lat = array![[1.3, 0.2], [0.1, 0.9]];
     let orb = array![[0.07, 0.11], [0.31, 0.23]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(0.4, 0, 0, &array![0, 0], None);
-    model.set_hop(-0.8, 0, 0, &array![1, 0], None);
-    model.set_hop(Complex::new(0.35, -0.17), 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(-0.21, 0.09), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(0.4, 0, 0, &array![0, 0], None).unwrap();
+    model.set_hop(-0.8, 0, 0, &array![1, 0], None).unwrap();
+    model
+        .set_hop(Complex::new(0.35, -0.17), 0, 1, &array![0, 1], None)
+        .unwrap();
+    model
+        .set_hop(Complex::new(-0.21, 0.09), 1, 1, &array![1, 1], None)
+        .unwrap();
 
     let amplitude = array![Complex::new(0.24, 0.05), Complex::new(-0.08, 0.19)];
     let drive = FloquetDrive::with_modes(3.7, vec![LightMode::new(1, amplitude.clone())]);
@@ -3451,11 +3476,10 @@ fn floquet_effective_q_model_matches_center_momentum_oracle() {
         let options = FloquetEffectiveOptions::new()
             .with_order(order)
             .with_harmonic_max(1);
-        let baseline = model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
+        let baseline = model.driven(&drive).effective(Some(&options)).unwrap();
         let finite_q = model
-            .floquet_effective_q_model(&drive, Some(&options), &q)
+            .driven(&drive)
+            .effective_q(Some(&options), &q)
             .unwrap();
         let implemented = finite_q.gen_ham(&k, Gauge::Atom) - baseline.gen_ham(&k, Gauge::Atom);
         let error = (&implemented - &expected)
@@ -3472,38 +3496,41 @@ fn floquet_effective_q_model_matches_center_momentum_oracle() {
 
 #[test]
 fn floquet_effective_q_unequal_spin_centres_match_momentum_oracle() {
-    let mut model = Model::<true, 2>::tb_model_with_state_centres(
+    let mut model = Model::<true, 2>::from_state_centres(
         array![[1.3, 0.2], [0.1, 0.9]],
         array![[0.07, 0.11], [0.31, 0.23], [-0.12, 0.28], [0.49, 0.06]],
         None,
     )
     .unwrap();
-    model.set_hop(-0.8, 0, 0, &array![1, 0], None);
-    model.set_hop(
-        Complex::new(0.35, -0.17),
-        0,
-        1,
-        &array![0, 1],
-        SpinDirection::X,
-    );
-    model.set_hop(
-        Complex::new(-0.21, 0.09),
-        1,
-        1,
-        &array![1, 1],
-        SpinDirection::Z,
-    );
-    model.set_hop(0.23, 0, 1, &array![0, 0], None);
+    model.set_hop(-0.8, 0, 0, &array![1, 0], None).unwrap();
+    model
+        .set_hop(
+            Complex::new(0.35, -0.17),
+            0,
+            1,
+            &array![0, 1],
+            SpinDirection::X,
+        )
+        .unwrap();
+    model
+        .set_hop(
+            Complex::new(-0.21, 0.09),
+            1,
+            1,
+            &array![1, 1],
+            SpinDirection::Z,
+        )
+        .unwrap();
+    model.set_hop(0.23, 0, 1, &array![0, 0], None).unwrap();
     let amplitude = array![Complex::new(0.24, 0.05), Complex::new(-0.08, 0.19)];
     let drive = FloquetDrive::with_modes(3.7, vec![LightMode::new(1, amplitude.clone())]);
     let options = FloquetEffectiveOptions::new().with_harmonic_max(1);
     let q = array![8.0e-4, -6.0e-4];
     let k = array![0.17, 0.29];
-    let baseline = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let baseline = model.driven(&drive).effective(Some(&options)).unwrap();
     let finite_q = model
-        .floquet_effective_q_model(&drive, Some(&options), &q)
+        .driven(&drive)
+        .effective_q(Some(&options), &q)
         .unwrap();
     assert_eq!(finite_q.orb, model.orb);
     finite_q.validate().unwrap();
@@ -3524,9 +3551,11 @@ fn floquet_effective_q_unequal_spin_centres_match_momentum_oracle() {
 fn floquet_effective_q_model_is_coherent_and_preserves_size() {
     let lat = array![[1.0, 0.0], [0.0, 1.4]];
     let orb = array![[0.0, 0.0], [0.2, 0.3]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-0.9, 0, 0, &array![1, 0], None);
-    model.set_hop(Complex::new(0.3, 0.2), 0, 1, &array![0, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-0.9, 0, 0, &array![1, 0], None).unwrap();
+    model
+        .set_hop(Complex::new(0.3, 0.2), 0, 1, &array![0, 1], None)
+        .unwrap();
 
     let amplitude = array![Complex::new(0.2, 0.04), Complex::new(-0.03, 0.16)];
     let split_drive = FloquetDrive::with_modes(
@@ -3538,12 +3567,8 @@ fn floquet_effective_q_model_is_coherent_and_preserves_size() {
     );
     let joined_drive = FloquetDrive::with_modes(2.4, vec![LightMode::new(1, amplitude.clone())]);
     let q = array![0.013, -0.007];
-    let split = model
-        .floquet_effective_q_model(&split_drive, None, &q)
-        .unwrap();
-    let joined = model
-        .floquet_effective_q_model(&joined_drive, None, &q)
-        .unwrap();
+    let split = model.driven(&split_drive).effective_q(None, &q).unwrap();
+    let joined = model.driven(&joined_drive).effective_q(None, &q).unwrap();
 
     assert_eq!(split.nsta(), model.nsta());
     assert_eq!(split.hamR, joined.hamR);
@@ -3557,11 +3582,10 @@ fn floquet_effective_q_model_zero_q_is_exact_uniform_path() {
     let model = two_band_qwz(1.0, 0.7, 0.4, 0.8, [[1.0, 0.0], [0.0, 1.0]]);
     let drive = circular_drive(0.35, 1.0, 4.0);
     let options = FloquetEffectiveOptions::new().with_order(2);
-    let uniform = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let uniform = model.driven(&drive).effective(Some(&options)).unwrap();
     let q_zero = model
-        .floquet_effective_q_model(&drive, Some(&options), &array![0.0, 0.0])
+        .driven(&drive)
+        .effective_q(Some(&options), &array![0.0, 0.0])
         .unwrap();
     assert_eq!(q_zero.hamR, uniform.hamR);
     assert_eq!(q_zero.ham, uniform.ham);
@@ -3573,12 +3597,14 @@ fn floquet_effective_q_model_rejects_invalid_q_and_nonpositive_harmonic() {
     let drive = circular_drive(0.2, 1.0, 3.0);
     assert!(
         model
-            .floquet_effective_q_model(&drive, None, &array![0.01])
+            .driven(&drive)
+            .effective_q(None, &array![0.01])
             .is_err()
     );
     assert!(
         model
-            .floquet_effective_q_model(&drive, None, &array![f64::NAN, 0.0])
+            .driven(&drive)
+            .effective_q(None, &array![f64::NAN, 0.0])
             .is_err()
     );
 
@@ -3590,7 +3616,8 @@ fn floquet_effective_q_model_rejects_invalid_q_and_nonpositive_harmonic() {
         )],
     );
     let error = model
-        .floquet_effective_q_model(&negative, None, &array![0.01, 0.0])
+        .driven(&negative)
+        .effective_q(None, &array![0.01, 0.0])
         .unwrap_err();
     assert!(error.to_string().contains("positive temporal harmonics"));
 }
@@ -3610,12 +3637,13 @@ fn floquet_effective_q_model_rejects_finite_arithmetic_overflow() {
 
     let lat = array![[2.0]];
     let orb = array![[0.0]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1], None).unwrap();
     let drive =
         FloquetDrive::with_modes(2.0, vec![LightMode::new(1, array![Complex::new(0.1, 0.0)])]);
     let error = model
-        .floquet_effective_q_model(&drive, None, &array![f64::MAX])
+        .driven(&drive)
+        .effective_q(None, &array![f64::MAX])
         .expect_err("q·d overflow must be rejected");
     assert!(error.to_string().contains("q·d overflowed"));
 
@@ -3647,12 +3675,8 @@ fn floquet_effective_q_model_distinct_harmonics_add_at_linear_q_order() {
     let k = array![0.21, 0.37];
 
     let q_delta = |drive: &FloquetDrive| {
-        let base = model
-            .floquet_effective_model(drive, Some(&options))
-            .unwrap();
-        let finite = model
-            .floquet_effective_q_model(drive, Some(&options), &q)
-            .unwrap();
+        let base = model.driven(drive).effective(Some(&options)).unwrap();
+        let finite = model.driven(drive).effective_q(Some(&options), &q).unwrap();
         finite.gen_ham(&k, Gauge::Atom) - base.gen_ham(&k, Gauge::Atom)
     };
     let combined = q_delta(&combined_drive);
@@ -3666,10 +3690,12 @@ fn floquet_effective_q_model_distinct_harmonics_add_at_linear_q_order() {
 
     let cutoff_one = FloquetEffectiveOptions::new().with_harmonic_max(1);
     let base_two = model
-        .floquet_effective_model(&drive_two, Some(&cutoff_one))
+        .driven(&drive_two)
+        .effective(Some(&cutoff_one))
         .unwrap();
     let finite_two = model
-        .floquet_effective_q_model(&drive_two, Some(&cutoff_one), &q)
+        .driven(&drive_two)
+        .effective_q(Some(&cutoff_one), &q)
         .unwrap();
     assert_eq!(finite_two.hamR, base_two.hamR);
     assert_eq!(finite_two.ham, base_two.ham);
@@ -3679,16 +3705,16 @@ fn floquet_effective_q_model_distinct_harmonics_add_at_linear_q_order() {
 fn floquet_effective_q_model_spinful_matches_two_spinless_copies() {
     let lat = array![[1.1, 0.2], [0.0, 0.9]];
     let orb = array![[0.03, 0.07], [0.28, 0.19]];
-    let mut spinless = Model::<false, 2>::tb_model(lat.clone(), orb.clone(), None).unwrap();
-    let mut spinful = Model::<true, 2>::tb_model(lat, orb, None).unwrap();
+    let mut spinless = Model::<false, 2>::new(lat.clone(), orb.clone(), None).unwrap();
+    let mut spinful = Model::<true, 2>::new(lat, orb, None).unwrap();
     for model_hop in [
         (Complex::new(-0.7, 0.0), 0, 0, array![1, 0]),
         (Complex::new(0.24, -0.13), 0, 1, array![0, 1]),
         (Complex::new(-0.18, 0.04), 1, 1, array![1, 1]),
     ] {
         let (value, i, j, r) = model_hop;
-        spinless.set_hop(value, i, j, &r, None);
-        spinful.set_hop(value, i, j, &r, None);
+        spinless.set_hop(value, i, j, &r, None).unwrap();
+        spinful.set_hop(value, i, j, &r, None).unwrap();
     }
     let drive = FloquetDrive::with_modes(
         2.8,
@@ -3700,11 +3726,13 @@ fn floquet_effective_q_model_spinful_matches_two_spinless_copies() {
     let q = array![0.011, -0.006];
     let k = array![0.23, 0.31];
     let h0 = spinless
-        .floquet_effective_q_model(&drive, None, &q)
+        .driven(&drive)
+        .effective_q(None, &q)
         .unwrap()
         .gen_ham(&k, Gauge::Atom);
     let hs = spinful
-        .floquet_effective_q_model(&drive, None, &q)
+        .driven(&drive)
+        .effective_q(None, &q)
         .unwrap()
         .gen_ham(&k, Gauge::Atom);
     let norb = spinless.norb();
@@ -3722,10 +3750,12 @@ fn floquet_effective_q_model_spinful_matches_two_spinless_copies() {
 fn floquet_mode_resolved_matches_sum_of_isolated_corrections() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.22, 0.14]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(0.9, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.4, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(0.9, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.4, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
 
     let mode1 = LightMode::new(1, array![Complex::new(0.28, 0.0), Complex::new(0.0, 0.21)]);
     let mode2 = LightMode::new(
@@ -3736,14 +3766,14 @@ fn floquet_mode_resolved_matches_sum_of_isolated_corrections() {
     let options = FloquetEffectiveOptions::new().with_harmonic_max(3);
 
     let mode1_only = model
-        .floquet_effective_model(&FloquetDrive::with_modes(1.0, vec![mode1]), Some(&options))
+        .driven(&FloquetDrive::with_modes(1.0, vec![mode1]))
+        .effective(Some(&options))
         .unwrap();
     let mode2_only = model
-        .floquet_effective_model(&FloquetDrive::with_modes(1.0, vec![mode2]), Some(&options))
+        .driven(&FloquetDrive::with_modes(1.0, vec![mode2]))
+        .effective(Some(&options))
         .unwrap();
-    let recombined = model
-        .floquet_effective_mode_resolved_model(&drive, Some(&options))
-        .unwrap();
+    let recombined = model.driven(&drive).mode_resolved(Some(&options)).unwrap();
 
     for k in [array![0.13, 0.27], array![0.31, 0.08]] {
         let h0 = model.gen_ham(&k, Gauge::Lattice);
@@ -3766,9 +3796,9 @@ fn floquet_mode_resolved_matches_sum_of_isolated_corrections() {
 fn floquet_mode_resolved_single_mode_matches_ordinary_model() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.22, 0.14]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(0.9, 0, 1, &array![0, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(0.9, 0, 1, &array![0, 1], None).unwrap();
 
     let drive = FloquetDrive::with_modes(
         1.0,
@@ -3779,12 +3809,8 @@ fn floquet_mode_resolved_single_mode_matches_ordinary_model() {
     );
     let options = FloquetEffectiveOptions::new().with_harmonic_max(3);
 
-    let ordinary = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
-    let resolved = model
-        .floquet_effective_mode_resolved_model(&drive, Some(&options))
-        .unwrap();
+    let ordinary = model.driven(&drive).effective(Some(&options)).unwrap();
+    let resolved = model.driven(&drive).mode_resolved(Some(&options)).unwrap();
     assert_eq!(resolved.hamR, ordinary.hamR);
     assert_eq!(resolved.ham, ordinary.ham);
 }
@@ -3804,10 +3830,12 @@ fn hermiticity_midpoint_preserves_finite_extremes() {
 fn floquet_mode_resolved_empty_and_zero_modes_return_static_model() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.22, 0.14]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(0.9, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.4, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(0.9, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.4, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
 
     let empty = FloquetDrive::new(1.0);
     let zero = FloquetDrive::with_modes(
@@ -3818,9 +3846,7 @@ fn floquet_mode_resolved_empty_and_zero_modes_return_static_model() {
         )],
     );
     for drive in [&empty, &zero] {
-        let resolved = model
-            .floquet_effective_mode_resolved_model(drive, None)
-            .unwrap();
+        let resolved = model.driven(drive).mode_resolved(None).unwrap();
         assert_eq!(resolved.hamR, model.hamR);
         assert_eq!(resolved.ham, model.ham);
     }
@@ -3830,10 +3856,12 @@ fn floquet_mode_resolved_empty_and_zero_modes_return_static_model() {
 fn floquet_effective_model_order_two_matches_legacy_and_has_triple_support() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.35, 0.2]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(-0.3, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(-0.3, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
     let drive = FloquetDrive::with_modes(
         1.7,
         vec![
@@ -3856,16 +3884,9 @@ fn floquet_effective_model_order_two_matches_legacy_and_has_triple_support() {
         .num_threads(4)
         .build()
         .unwrap();
-    let serial = serial_pool.install(|| {
-        model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap()
-    });
-    let real_space = parallel_pool.install(|| {
-        model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap()
-    });
+    let serial = serial_pool.install(|| model.driven(&drive).effective(Some(&options)).unwrap());
+    let real_space =
+        parallel_pool.install(|| model.driven(&drive).effective(Some(&options)).unwrap());
 
     assert_eq!(real_space.hamR, serial.hamR);
     for (actual, expected) in real_space.ham.iter().zip(serial.ham.iter()) {
@@ -3978,14 +3999,16 @@ fn floquet_effective_order_two_improves_high_frequency_scaling() {
         );
 
         let first = model
-            .floquet_effective_model(&drive, Some(&base_options.clone().with_order(1)))
+            .driven(&drive)
+            .effective(Some(&base_options.clone().with_order(1)))
             .unwrap()
-            .solve_band_onek(&kvec)
+            .energies(at(&kvec))
             .unwrap();
         let second = model
-            .floquet_effective_model(&drive, Some(&base_options.clone().with_order(2)))
+            .driven(&drive)
+            .effective(Some(&base_options.clone().with_order(2)))
             .unwrap()
-            .solve_band_onek(&kvec)
+            .energies(at(&kvec))
             .unwrap();
         let first_error = first
             .iter()
@@ -4027,15 +4050,18 @@ fn floquet_effective_model_bessel_order_zero() {
     // match the legacy order-0 path.
     let lat = array![[1.0]];
     let orb = array![[0.0], [0.35]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1], None);
-    model.set_hop(Complex::new(-0.3, 0.1), 0, 1, &array![1], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1], None).unwrap();
+    model
+        .set_hop(Complex::new(-0.3, 0.1), 0, 1, &array![1], None)
+        .unwrap();
 
     let drive =
         FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])]);
     let n_time = 4096;
     let bessel = model
-        .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(0)))
+        .driven(&drive)
+        .effective(Some(&FloquetEffectiveOptions::new().with_order(0)))
         .unwrap();
     // order-0 support = input hamR.
     assert_eq!(bessel.hamR.nrows(), model.hamR.nrows());
@@ -4064,10 +4090,12 @@ fn floquet_effective_model_bessel_support_and_hermiticity() {
     // T(R) = T(−R)† exactly.
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.35, 0.2]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(-0.3, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(-0.3, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
     let drive = FloquetDrive::with_modes(
         1.0,
         vec![LightMode::new(
@@ -4075,7 +4103,7 @@ fn floquet_effective_model_bessel_support_and_hermiticity() {
             array![Complex::new(0.3, 0.0), Complex::new(0.0, 0.3)],
         )],
     );
-    let bessel = model.floquet_effective_model(&drive, None).unwrap();
+    let bessel = model.driven(&drive).effective(None).unwrap();
 
     // Expected support: the Minkowski sum of the input hamR with
     // itself, with the origin first and other rows lexicographically ordered.
@@ -4105,8 +4133,8 @@ fn floquet_effective_model_bessel_support_and_hermiticity() {
 fn floquet_effective_model_bessel_rejects_invalid_options() {
     let lat = array![[1.0]];
     let orb = array![[0.0]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1], None).unwrap();
     let drive =
         FloquetDrive::with_modes(1.0, vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])]);
     let n_time = 512;
@@ -4114,48 +4142,43 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
     // A finite fourth order is valid; an unrepresentable expansion degree is not.
     assert!(
         model
-            .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(4)))
+            .driven(&drive)
+            .effective(Some(&FloquetEffectiveOptions::new().with_order(4)))
             .is_ok()
     );
     assert!(
         model
-            .floquet_effective_model(
-                &drive,
-                Some(&FloquetEffectiveOptions::new().with_order(usize::MAX))
-            )
+            .driven(&drive)
+            .effective(Some(&FloquetEffectiveOptions::new().with_order(usize::MAX)))
             .is_err()
     );
     // target_hamR is rejected on the real-space path.
     let target = array![[-1], [0], [1]];
     assert!(
         model
-            .floquet_effective_model(
-                &drive,
-                Some(&FloquetEffectiveOptions::new().with_target_hamR(target))
-            )
+            .driven(&drive)
+            .effective(Some(
+                &FloquetEffectiveOptions::new().with_target_hamR(target)
+            ))
             .is_err()
     );
     // negative harmonic_max.
     assert!(
         model
-            .floquet_effective_model(
-                &drive,
-                Some(&FloquetEffectiveOptions::new().with_harmonic_max(-1))
-            )
+            .driven(&drive)
+            .effective(Some(&FloquetEffectiveOptions::new().with_harmonic_max(-1)))
             .is_err()
     );
 
     // The cache spans the input cutoff only, so an absurd harmonic_max is
     // rejected by the layout preflight before any ndarray allocation.
     let range_error = model
-        .floquet_effective_model(
-            &drive,
-            Some(
-                &FloquetEffectiveOptions::new()
-                    .with_order(2)
-                    .with_harmonic_max(isize::MAX / 2),
-            ),
-        )
+        .driven(&drive)
+        .effective(Some(
+            &FloquetEffectiveOptions::new()
+                .with_order(2)
+                .with_harmonic_max(isize::MAX / 2),
+        ))
         .unwrap_err();
     assert!(
         range_error.to_string().contains("addressable memory"),
@@ -4169,14 +4192,12 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
         vec![LightMode::new(1, array![Complex::new(0.4, 0.2)])],
     );
     let scalar_result = model
-        .floquet_effective_model(
-            &tiny_frequency_drive,
-            Some(
-                &FloquetEffectiveOptions::new()
-                    .with_order(2)
-                    .with_harmonic_max(1),
-            ),
-        )
+        .driven(&tiny_frequency_drive)
+        .effective(Some(
+            &FloquetEffectiveOptions::new()
+                .with_order(2)
+                .with_harmonic_max(1),
+        ))
         .unwrap();
     assert!(
         scalar_result
@@ -4196,14 +4217,12 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
         )],
     );
     let scale_error = matrix_model
-        .floquet_effective_model(
-            &matrix_drive,
-            Some(
-                &FloquetEffectiveOptions::new()
-                    .with_order(2)
-                    .with_harmonic_max(1),
-            ),
-        )
+        .driven(&matrix_drive)
+        .effective(Some(
+            &FloquetEffectiveOptions::new()
+                .with_order(2)
+                .with_harmonic_max(1),
+        ))
         .unwrap_err();
     assert!(
         scale_error.to_string().contains("representable range"),
@@ -4243,14 +4262,12 @@ fn floquet_effective_model_bessel_rejects_invalid_options() {
     // harmonic_max=0 never evaluates inverse-frequency corrections and remains
     // well-defined even at the same tiny frequency.
     let zero_cutoff = model
-        .floquet_effective_model(
-            &tiny_frequency_drive,
-            Some(
-                &FloquetEffectiveOptions::new()
-                    .with_order(2)
-                    .with_harmonic_max(0),
-            ),
-        )
+        .driven(&tiny_frequency_drive)
+        .effective(Some(
+            &FloquetEffectiveOptions::new()
+                .with_order(2)
+                .with_harmonic_max(0),
+        ))
         .unwrap();
     assert!(
         zero_cutoff
@@ -4266,16 +4283,20 @@ fn floquet_effective_model_spinful_matches_legacy() {
     // spin structure (blocks are nsta x nsta with nsta = 2·norb).
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.35, 0.2], [0.08, -0.03], [0.41, 0.29]];
-    let mut model = Model::<true, 2>::tb_model_with_state_centres(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(-0.3, 0, 1, &array![0, 1], SpinDirection::X);
-    model.set_hop(
-        Complex::new(0.1, -0.2),
-        1,
-        1,
-        &array![1, 1],
-        SpinDirection::Z,
-    );
+    let mut model = Model::<true, 2>::from_state_centres(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model
+        .set_hop(-0.3, 0, 1, &array![0, 1], SpinDirection::X)
+        .unwrap();
+    model
+        .set_hop(
+            Complex::new(0.1, -0.2),
+            1,
+            1,
+            &array![1, 1],
+            SpinDirection::Z,
+        )
+        .unwrap();
 
     let drive = FloquetDrive::with_modes(
         1.0,
@@ -4285,7 +4306,7 @@ fn floquet_effective_model_spinful_matches_legacy() {
         )],
     );
     let n_time = 4096;
-    let bessel = model.floquet_effective_model(&drive, None).unwrap();
+    let bessel = model.driven(&drive).effective(None).unwrap();
     let legacy = model
         .floquet_effective_model_legacy(
             &drive,
@@ -4315,7 +4336,7 @@ fn floquet_effective_model_no_drive_matches_static_bands() {
     // the bands must equal the static model's.
     let model = chain_model();
     let drive = FloquetDrive::new(0.9);
-    let effective = model.floquet_effective_model(&drive, None).unwrap();
+    let effective = model.driven(&drive).effective(None).unwrap();
 
     let k = arr1(&[0.271]);
     for gauge in [Gauge::Lattice, Gauge::Atom] {
@@ -4352,14 +4373,12 @@ fn floquet_effective_model_no_drive_matches_static_bands() {
     // inf*0 = NaN.  Its documented support is still the triple sum.
     let tiny_drive = FloquetDrive::new(1e-200);
     let order_two = model
-        .floquet_effective_model(
-            &tiny_drive,
-            Some(
-                &FloquetEffectiveOptions::new()
-                    .with_order(2)
-                    .with_harmonic_max(1),
-            ),
-        )
+        .driven(&tiny_drive)
+        .effective(Some(
+            &FloquetEffectiveOptions::new()
+                .with_order(2)
+                .with_harmonic_max(1),
+        ))
         .unwrap();
     assert!(
         order_two
@@ -4405,7 +4424,8 @@ fn floquet_effective_model_no_drive_matches_static_bands() {
         .with_harmonic_max(1000);
     for equivalent_drive in non_dynamic_drives {
         let effective = model
-            .floquet_effective_model(&equivalent_drive, Some(&large_cutoff))
+            .driven(&equivalent_drive)
+            .effective(Some(&large_cutoff))
             .unwrap();
         assert!(
             effective
@@ -4428,10 +4448,12 @@ fn floquet_effective_model_no_drive_matches_static_bands() {
 fn floquet_effective_model_bessel_matches_legacy() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.35, 0.2]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-    model.set_hop(-0.3, 0, 1, &array![0, 1], None);
-    model.set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+    model.set_hop(-0.3, 0, 1, &array![0, 1], None).unwrap();
+    model
+        .set_hop(Complex::new(0.1, -0.2), 1, 1, &array![1, 1], None)
+        .unwrap();
     let drive = FloquetDrive::with_modes(
         1.0,
         vec![LightMode::new(
@@ -4441,7 +4463,7 @@ fn floquet_effective_model_bessel_matches_legacy() {
     );
     let n_time = 512;
 
-    let bessel = model.floquet_effective_model(&drive, None).unwrap();
+    let bessel = model.driven(&drive).effective(None).unwrap();
     let legacy_options = FloquetEffectiveOptions::new().with_target_hamR(bessel.hamR.clone());
     let legacy = model
         .floquet_effective_model_legacy(&drive, n_time, [128, 128], Some(&legacy_options))
@@ -4463,10 +4485,10 @@ fn floquet_effective_model_bessel_matches_legacy() {
 fn graphene_model(j: f64) -> Model<false, 2, NoRMatrix> {
     let lat = array![[3f64.sqrt() / 2.0, 0.5], [3f64.sqrt() / 2.0, -0.5],];
     let orb = array![[0.0, 0.0], [0.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
     // e_0 = a1 − a2, e_1 = −a1, e_2 = a2.
     for r in [[1, -1], [-1, 0], [0, 1]] {
-        model.set_hop(j, 0, 1, &array![r[0], r[1]], None);
+        model.set_hop(j, 0, 1, &array![r[0], r[1]], None).unwrap();
     }
     model
 }
@@ -4673,16 +4695,12 @@ fn graphene_haldane_mass_matches_full_bessel_series() {
     };
 
     let eff = model
-        .floquet_effective_model(
-            &drive,
-            Some(&FloquetEffectiveOptions::new().with_harmonic_max(8)),
-        )
+        .driven(&drive)
+        .effective(Some(&FloquetEffectiveOptions::new().with_harmonic_max(8)))
         .unwrap();
     let eff2 = model
-        .floquet_effective_model(
-            &drive,
-            Some(&FloquetEffectiveOptions::new().with_harmonic_max(2)),
-        )
+        .driven(&drive)
+        .effective(Some(&FloquetEffectiveOptions::new().with_harmonic_max(2)))
         .unwrap();
     for k in [[0.13, 0.07], [0.23, 0.11], [-0.07, 0.31]] {
         let kvec = array![k[0], k[1]];
@@ -4721,7 +4739,8 @@ fn graphene_order_zero_matches_renormalized_nn_hopping() {
     let alpha = 0.6;
     let drive = graphene_circular_drive(alpha);
     let eff = model
-        .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(0)))
+        .driven(&drive)
+        .effective(Some(&FloquetEffectiveOptions::new().with_order(0)))
         .unwrap();
     for k in [[0.13, 0.21], [0.5, 0.5], [0.87, 0.11]] {
         let kvec = array![k[0], k[1]];
@@ -4978,11 +4997,13 @@ fn bessel_sliced_fold_keeps_full_window_resource_checks() {
 
 #[test]
 fn link_validation_projects_each_exact_displacement_once() {
-    let mut model = Model::<true, 1>::tb_model(array![[1.0]], Array2::zeros((2, 1)), None).unwrap();
+    let mut model = Model::<true, 1>::new(array![[1.0]], Array2::zeros((2, 1)), None).unwrap();
     for i in 0..2 {
         for j in 0..2 {
-            model.add_hop(0.2, i, j, &array![1], None);
-            model.add_hop(0.1, i, j, &array![1], Some(SpinDirection::X));
+            model.add_hop(0.2, i, j, &array![1], None).unwrap();
+            model
+                .add_hop(0.1, i, j, &array![1], Some(SpinDirection::X))
+                .unwrap();
         }
     }
     let drive = FloquetDrive::with_modes(
@@ -5025,17 +5046,14 @@ fn link_validation_projects_each_exact_displacement_once() {
     LINK_RESOLVABILITY_SCANS.with(|count| count.set(0));
     assert!(
         model
-            .floquet_model(&drive, &FloquetTruncation::new(0))
+            .driven(&drive)
+            .sambe(&FloquetTruncation::new(0))
             .is_err()
     );
     let options = FloquetEffectiveOptions::new()
         .with_order(0)
         .with_harmonic_max(0);
-    assert!(
-        model
-            .floquet_effective_model(&drive, Some(&options))
-            .is_err()
-    );
+    assert!(model.driven(&drive).effective(Some(&options)).is_err());
     assert_eq!(LINK_RESOLVABILITY_SCANS.with(|count| count.get()), 0);
 }
 
@@ -5129,9 +5147,7 @@ fn cancelled_ac_harmonics_preserve_the_static_hamiltonian_at_large_cutoff() {
         let options = FloquetEffectiveOptions::new()
             .with_order(2)
             .with_harmonic_max(harmonic_max);
-        let out = model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
+        let out = model.driven(&drive).effective(Some(&options)).unwrap();
         for (row, r) in out.hamR.outer_iter().enumerate() {
             let expected = find_R(&model.hamR, &r)
                 .map_or(Complex::new(0.0, 0.0), |source| model.ham[[source, 0, 0]]);
@@ -5150,8 +5166,10 @@ fn cancelled_ac_harmonics_preserve_the_static_hamiltonian_at_large_cutoff() {
 fn chain_model() -> Model<false, 1, NoRMatrix> {
     let lat = array![[1.0]];
     let orb = array![[0.0]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0_f64, 0, 0, &arr1(&[1isize]), None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model
+        .set_hop(-1.0_f64, 0, 0, &arr1(&[1isize]), None)
+        .unwrap();
     model
 }
 
@@ -5166,9 +5184,11 @@ fn metadata_model() -> Model<false, 1, NoRMatrix> {
         ),
         Atom::with_orbitals(arr1(&[0.35]), AtomType::O, [OrbitalId::new(2)]),
     ];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, Some(atoms)).unwrap();
+    let mut model = Model::<false, 1>::new(lat, orb, Some(atoms)).unwrap();
     model.orb_projection = vec![OrbProj::s, OrbProj::px, OrbProj::py];
-    model.set_hop(-0.8_f64, 0, 2, &arr1(&[1isize]), None);
+    model
+        .set_hop(-0.8_f64, 0, 2, &arr1(&[1isize]), None)
+        .unwrap();
     model
 }
 
@@ -5199,11 +5219,13 @@ fn floquet_review_regression_preserves_underflow_sized_hoppings() {
         ),
     ] {
         let from_model = model
-            .floquet_model(&drive, &trunc)
+            .driven(&drive)
+            .sambe(&trunc)
             .unwrap()
             .gen_ham(&k, Gauge::Lattice);
         let from_effective = model
-            .floquet_effective_model(&drive, Some(&FloquetEffectiveOptions::new().with_order(0)))
+            .driven(&drive)
+            .effective(Some(&FloquetEffectiveOptions::new().with_order(0)))
             .unwrap()
             .gen_ham(&k, Gauge::Lattice);
         for actual in [from_model, from_effective] {
@@ -5226,9 +5248,9 @@ fn floquet_no_drive_static_replicas() {
     let drive = FloquetDrive::new(0.7);
     let trunc = FloquetTruncation::new(1);
 
-    let sambe = model.floquet_model(&drive, &trunc).unwrap();
-    let bands = sambe.solve_band_onek(&k).unwrap();
-    let e0 = model.solve_band_onek(&k).unwrap()[0];
+    let sambe = model.driven(&drive).sambe(&trunc).unwrap();
+    let bands = sambe.energies(at(&k)).unwrap();
+    let e0 = model.energies(at(&k)).unwrap()[0];
     let mut expected = vec![e0 - 0.7, e0, e0 + 0.7];
     expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
@@ -5241,9 +5263,13 @@ fn floquet_no_drive_static_replicas() {
 fn floquet_hamiltonian_is_hermitian() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0_f64, 0, 0, &arr1(&[1isize, 0]), None);
-    model.set_hop(-0.7_f64, 0, 0, &arr1(&[0isize, 1]), None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model
+        .set_hop(-1.0_f64, 0, 0, &arr1(&[1isize, 0]), None)
+        .unwrap();
+    model
+        .set_hop(-0.7_f64, 0, 0, &arr1(&[0isize, 1]), None)
+        .unwrap();
 
     let drive = FloquetDrive::with_modes(
         0.9,
@@ -5271,10 +5297,16 @@ fn floquet_hamiltonian_is_hermitian() {
 fn floquet_model_matches_onek_construction() {
     let lat = array![[1.0, 0.0], [0.2, 1.1]];
     let orb = array![[0.0, 0.0], [0.31, 0.17]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(0.2_f64, 0, 1, &arr1(&[0isize, 0]), None);
-    model.set_hop(-1.0_f64, 0, 0, &arr1(&[1isize, 0]), None);
-    model.set_hop(-0.6_f64, 1, 1, &arr1(&[0isize, 1]), None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model
+        .set_hop(0.2_f64, 0, 1, &arr1(&[0isize, 0]), None)
+        .unwrap();
+    model
+        .set_hop(-1.0_f64, 0, 0, &arr1(&[1isize, 0]), None)
+        .unwrap();
+    model
+        .set_hop(-0.6_f64, 1, 1, &arr1(&[0isize, 1]), None)
+        .unwrap();
 
     let drive = FloquetDrive::with_modes(
         0.8,
@@ -5285,7 +5317,7 @@ fn floquet_model_matches_onek_construction() {
     );
     let trunc = FloquetTruncation::new(1);
     let k = arr1(&[0.23, 0.31]);
-    let floquet_model = model.floquet_model(&drive, &trunc).unwrap();
+    let floquet_model = model.driven(&drive).sambe(&trunc).unwrap();
 
     assert_eq!(
         floquet_model.nsta(),
@@ -5313,11 +5345,14 @@ fn floquet_model_matches_onek_construction() {
 
 #[test]
 fn floquet_model_reuses_real_space_hamiltonian_across_batch_solvers() {
-    let mut model =
-        Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.23]], None).unwrap();
-    model.set_onsite(&array![0.2, -0.3], None);
-    model.set_hop(Complex::new(0.3, 0.2), 0, 1, &array![0], None);
-    model.set_hop(Complex::new(-0.7, 0.1), 0, 1, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.23]], None).unwrap();
+    model.set_onsite(&array![0.2, -0.3], None).unwrap();
+    model
+        .set_hop(Complex::new(0.3, 0.2), 0, 1, &array![0], None)
+        .unwrap();
+    model
+        .set_hop(Complex::new(-0.7, 0.1), 0, 1, &array![1], None)
+        .unwrap();
     let drive = FloquetDrive::with_modes(
         2.5,
         vec![
@@ -5326,12 +5361,12 @@ fn floquet_model_reuses_real_space_hamiltonian_across_batch_solvers() {
         ],
     );
     let trunc = FloquetTruncation::new(2);
-    let sambe = model.floquet_model(&drive, &trunc).unwrap();
+    let sambe = model.driven(&drive).sambe(&trunc).unwrap();
     let stored = sambe.ham.clone();
     let support = sambe.hamR.clone();
     let points = array![[0.0], [0.21], [0.49]];
-    let serial = sambe.solve_band_all(&points).unwrap();
-    let parallel = sambe.solve_band_all_parallel(&points).unwrap();
+    let serial = sambe.energies(on(&points)).unwrap();
+    let parallel = sambe.energies(on(&points).parallel()).unwrap();
     assert_eq!(serial.dim(), (3, model.nsta() * trunc.n_sector().unwrap()));
     for (row, k) in points.outer_iter().enumerate() {
         let reference_ham = model
@@ -5345,19 +5380,27 @@ fn floquet_model_reuses_real_space_hamiltonian_across_batch_solvers() {
     }
     assert_eq!(sambe.ham, stored);
     assert_eq!(sambe.hamR, support);
-    assert!(sambe.solve_band_onek(&array![0.0, 0.0]).is_err());
-    assert!(sambe.solve_band_onek(&array![f64::NAN]).is_err());
+    assert!(sambe.energies(at(&array![0.0, 0.0])).is_err());
+    assert!(sambe.energies(at(&array![f64::NAN])).is_err());
 }
 
 #[test]
 fn floquet_model_preserves_spinful_layout() {
     let lat = array![[1.0, 0.0], [0.0, 1.0]];
     let orb = array![[0.0, 0.0], [0.27, 0.19], [0.12, -0.08], [0.21, 0.31]];
-    let mut model = Model::<true, 2>::tb_model_with_state_centres(lat, orb, None).unwrap();
-    model.set_hop(0.3_f64, 0, 0, &arr1(&[0isize, 0]), crate::SpinDirection::Z);
-    model.add_hop(0.2_f64, 0, 0, &arr1(&[0isize, 0]), crate::SpinDirection::X);
-    model.set_hop(-0.9_f64, 0, 1, &arr1(&[1isize, 0]), None);
-    model.set_hop(-0.4_f64, 1, 1, &arr1(&[0isize, 1]), None);
+    let mut model = Model::<true, 2>::from_state_centres(lat, orb, None).unwrap();
+    model
+        .set_hop(0.3_f64, 0, 0, &arr1(&[0isize, 0]), crate::SpinDirection::Z)
+        .unwrap();
+    model
+        .add_hop(0.2_f64, 0, 0, &arr1(&[0isize, 0]), crate::SpinDirection::X)
+        .unwrap();
+    model
+        .set_hop(-0.9_f64, 0, 1, &arr1(&[1isize, 0]), None)
+        .unwrap();
+    model
+        .set_hop(-0.4_f64, 1, 1, &arr1(&[0isize, 1]), None)
+        .unwrap();
 
     let drive = FloquetDrive::with_modes(
         0.6,
@@ -5392,7 +5435,7 @@ fn floquet_model_preserves_spinful_layout() {
             );
         }
     }
-    let floquet_model = model.floquet_model(&drive, &trunc).unwrap();
+    let floquet_model = model.driven(&drive).sambe(&trunc).unwrap();
     floquet_model.validate().unwrap();
     for spin in 0..2 {
         for sector in 0..3 {
@@ -5438,7 +5481,7 @@ fn floquet_models_preserve_atom_metadata() {
     let drive = FloquetDrive::new(1.2);
     let trunc = FloquetTruncation::new(1);
 
-    let sambe = model.floquet_model(&drive, &trunc).unwrap();
+    let sambe = model.driven(&drive).sambe(&trunc).unwrap();
     assert_eq!(sambe.natom(), model.natom() * trunc.n_sector().unwrap());
     for sector in 0..trunc.n_sector().unwrap() {
         for i_atom in 0..model.natom() {
@@ -5453,7 +5496,7 @@ fn floquet_models_preserve_atom_metadata() {
         .collect();
     assert_eq!(sambe.orb_projection, expected_projection);
 
-    let effective = model.floquet_effective_model(&drive, None).unwrap();
+    let effective = model.driven(&drive).effective(None).unwrap();
     assert_eq!(effective.natom(), model.natom());
     for i_atom in 0..model.natom() {
         assert_same_atom_metadata(&model.atoms[i_atom], &effective.atoms[i_atom]);
@@ -5654,10 +5697,16 @@ fn incident_basis_review_regression_validates_and_normalizes_extreme_directions(
 fn floquet_incident_basis_public_api_example() {
     let lat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let orb = array![[0.0, 0.0, 0.0]];
-    let mut model = Model::<false, 3>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(-1.0_f64, 0, 0, &arr1(&[1isize, 0, 0]), None);
-    model.set_hop(-0.8_f64, 0, 0, &arr1(&[0isize, 1, 0]), None);
-    model.set_hop(-0.6_f64, 0, 0, &arr1(&[0isize, 0, 1]), None);
+    let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
+    model
+        .set_hop(-1.0_f64, 0, 0, &arr1(&[1isize, 0, 0]), None)
+        .unwrap();
+    model
+        .set_hop(-0.8_f64, 0, 0, &arr1(&[0isize, 1, 0]), None)
+        .unwrap();
+    model
+        .set_hop(-0.6_f64, 0, 0, &arr1(&[0isize, 0, 1]), None)
+        .unwrap();
 
     let incident = IncidentBasis::from_direction(&arr1(&[0.0, 0.0, 1.0])).unwrap();
     let circular = incident.polarization([
@@ -5668,7 +5717,7 @@ fn floquet_incident_basis_public_api_example() {
     let trunc = FloquetTruncation::new(1);
     let k = arr1(&[0.2, 0.1, 0.0]);
 
-    let sambe = model.floquet_model(&drive, &trunc).unwrap();
+    let sambe = model.driven(&drive).sambe(&trunc).unwrap();
     let hf = sambe.gen_ham(&k, Gauge::Lattice);
     assert_eq!(hf.dim(), (3, 3));
 
@@ -5680,7 +5729,7 @@ fn floquet_incident_basis_public_api_example() {
     }
     assert!(max_diff < 1e-11, "max hermiticity error = {max_diff:e}");
 
-    let mut qe = sambe.solve_band_onek(&k).unwrap();
+    let mut qe = sambe.energies(at(&k)).unwrap();
     qe.mapv_inplace(|energy| fold_quasienergy(energy, drive.omega0_ev));
     qe.as_slice_mut().unwrap().sort_by(f64::total_cmp);
     assert_eq!(qe.len(), 3);
@@ -5721,17 +5770,17 @@ fn two_band_qwz(
 ) -> Model<false, 2, NoRMatrix> {
     let lat = array![lat[0], lat[1]];
     let orb = array![[0.0, 0.0], [0.0, 0.0]];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_hop(m, 0, 0, &array![0, 0], None);
-    model.set_hop(-m, 1, 1, &array![0, 0], None);
+    let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+    model.set_hop(m, 0, 0, &array![0, 0], None).unwrap();
+    model.set_hop(-m, 1, 1, &array![0, 0], None).unwrap();
     for r in [[1, 0], [0, 1]] {
-        model.set_hop(-tz, 0, 0, &array![r[0], r[1]], None);
-        model.set_hop(tz, 1, 1, &array![r[0], r[1]], None);
+        model.set_hop(-tz, 0, 0, &array![r[0], r[1]], None).unwrap();
+        model.set_hop(tz, 1, 1, &array![r[0], r[1]], None).unwrap();
     }
-    model.set_hop(tx / 2.0, 0, 1, &array![1, 0], None);
-    model.set_hop(tx / 2.0, 0, 1, &array![-1, 0], None);
-    model.set_hop(-ty / 2.0, 0, 1, &array![0, 1], None);
-    model.set_hop(ty / 2.0, 0, 1, &array![0, -1], None);
+    model.set_hop(tx / 2.0, 0, 1, &array![1, 0], None).unwrap();
+    model.set_hop(tx / 2.0, 0, 1, &array![-1, 0], None).unwrap();
+    model.set_hop(-ty / 2.0, 0, 1, &array![0, 1], None).unwrap();
+    model.set_hop(ty / 2.0, 0, 1, &array![0, -1], None).unwrap();
     model
 }
 
@@ -5837,9 +5886,7 @@ fn code_heff(
     harmonic_max: isize,
 ) -> Array2<Complex<f64>> {
     let options = FloquetEffectiveOptions::new().with_harmonic_max(harmonic_max);
-    let eff = model
-        .floquet_effective_model(drive, Some(&options))
-        .unwrap();
+    let eff = model.driven(drive).effective(Some(&options)).unwrap();
     eff.gen_ham(&array![k[0], k[1]], Gauge::Lattice)
 }
 
@@ -5850,9 +5897,7 @@ fn code_heff_order0(
     drive: &FloquetDrive,
 ) -> Array2<Complex<f64>> {
     let options = FloquetEffectiveOptions::new().with_order(0);
-    let eff = model
-        .floquet_effective_model(drive, Some(&options))
-        .unwrap();
+    let eff = model.driven(drive).effective(Some(&options)).unwrap();
     eff.gen_ham(&array![k[0], k[1]], Gauge::Lattice)
 }
 
@@ -6111,13 +6156,13 @@ mod order_two {
     };
 
     fn fixture() -> Model<false, 2> {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[1.0, 0.18], [-0.11, 1.2]],
             array![[0.02, 0.07], [0.31, 0.14], [0.67, 0.43]],
             None,
         )
         .unwrap();
-        model.set_onsite(&array![0.21, -0.33, 0.17], None);
+        model.set_onsite(&array![0.21, -0.33, 0.17], None).unwrap();
         for (i, j, r, re, im) in [
             (0, 1, [0, 0], 0.4, 0.19),
             (1, 2, [0, 0], -0.23, 0.31),
@@ -6125,7 +6170,9 @@ mod order_two {
             (1, 2, [0, 1], 0.47, -0.36),
             (2, 0, [1, 1], 0.29, 0.14),
         ] {
-            model.set_hop(Complex::new(re, im), i, j, &arr1(&r), None);
+            model
+                .set_hop(Complex::new(re, im), i, j, &arr1(&r), None)
+                .unwrap();
         }
         model
     }
@@ -6200,10 +6247,10 @@ mod order_two {
         for n in 0..=3 {
             let options = options(n);
             let actual = serial
-                .install(|| model.floquet_effective_model(&drive, Some(&options)))
+                .install(|| model.driven(&drive).effective(Some(&options)))
                 .unwrap();
             let threaded = parallel
-                .install(|| model.floquet_effective_model(&drive, Some(&options)))
+                .install(|| model.driven(&drive).effective(Some(&options)))
                 .unwrap();
             assert_models_close(&actual, &threaded);
             let cache = model.floquet_harmonic_cache(&drive, -2 * n, 2 * n, &BESSEL);
@@ -6225,9 +6272,7 @@ mod order_two {
         for omega in [1e-200_f64, 1e200] {
             let zero = FloquetDrive::with_modes(omega, vec![LightMode::new(1, Array1::zeros(2))]);
             for drive in [FloquetDrive::new(omega), zero] {
-                let actual = model
-                    .floquet_effective_model(&drive, Some(&options))
-                    .unwrap();
+                let actual = model.driven(&drive).effective(Some(&options)).unwrap();
                 assert_eq!(actual.hamR.row(0), array![0, 0]);
                 for (r, block) in actual.hamR.outer_iter().zip(actual.ham.outer_iter()) {
                     if let Some(i) = find_R(&model.hamR, &r) {
@@ -6238,7 +6283,7 @@ mod order_two {
                 }
             }
             let drive = drive(omega);
-            let actual = model.floquet_effective_model(&drive, Some(&options));
+            let actual = model.driven(&drive).effective(Some(&options));
             if omega < 1.0 {
                 assert!(
                     actual.is_err(),
@@ -6247,7 +6292,8 @@ mod order_two {
             } else {
                 let actual = actual.unwrap();
                 let time_average = model
-                    .floquet_effective_model(&drive, Some(&time_average_options))
+                    .driven(&drive)
+                    .effective(Some(&time_average_options))
                     .unwrap();
                 for k in [array![0.0, 0.0], array![0.17, 0.29]] {
                     let actual = actual.gen_ham(&k, Gauge::Lattice);
@@ -6262,14 +6308,13 @@ mod order_two {
     fn jointly_scaled_model_and_frequency_scale_the_effective_hamiltonian() {
         let model = fixture();
         let options = options(2);
-        let expected = model
-            .floquet_effective_model(&drive(6.0), Some(&options))
-            .unwrap();
+        let expected = model.driven(&drive(6.0)).effective(Some(&options)).unwrap();
         for scale in [1e-20, 1e20, 1e-90, 1e90, 1e110] {
             let mut model = model.clone();
             model.ham.mapv_inplace(|z| z * scale);
             let mut actual = model
-                .floquet_effective_model(&drive(6.0 * scale), Some(&options))
+                .driven(&drive(6.0 * scale))
+                .effective(Some(&options))
                 .unwrap();
             actual.ham.mapv_inplace(|z| z / scale);
             assert_models_close(&actual, &expected);
@@ -6282,11 +6327,10 @@ mod order_two {
         let drive = drive(6.0);
         let w = drive.omega0_ev;
         let cut = 2_isize;
-        let effective = model
-            .floquet_effective_model(&drive, Some(&options(cut)))
-            .unwrap();
+        let effective = model.driven(&drive).effective(Some(&options(cut))).unwrap();
         let sambe = model
-            .floquet_model(&drive, &FloquetTruncation::new(6))
+            .driven(&drive)
+            .sambe(&FloquetTruncation::new(6))
             .unwrap();
         let cache = model.floquet_harmonic_cache(&drive, -2 * cut, 2 * cut, &BESSEL);
         let comm = |a: &Array2<Complex<f64>>, b: &Array2<Complex<f64>>| a.dot(b) - b.dot(a);
@@ -6321,12 +6365,12 @@ mod order_two {
             let actual = effective.gen_ham(&k, Gauge::Lattice);
             assert_close(actual.as_slice().unwrap(), expected.as_slice().unwrap());
 
-            let sambe_energies = sambe.solve_band_onek(&k).unwrap();
+            let sambe_energies = sambe.energies(at(&k)).unwrap();
             let exact: Vec<_> = sambe_energies
                 .iter()
                 .filter(|e| e.abs() < w / 2.0)
                 .collect();
-            let energies = effective.solve_band_onek(&k).unwrap();
+            let energies = effective.energies(at(&k)).unwrap();
             assert_eq!(exact.len(), energies.len());
             for (&energy, &exact) in energies.iter().zip(exact) {
                 assert!(
@@ -6344,17 +6388,17 @@ mod order_two {
     #[test]
     fn fft_matches_direct_bloch_assembly_in_three_dimensions() {
         type C = Complex<f64>;
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             array![[1.0, 0.0, 0.0], [0.0, 1.2, 0.0], [0.0, 0.0, 0.8]],
             array![[0.0, 0.0, 0.0], [0.41, 0.13, 0.07]],
             None,
         )
         .unwrap();
-        model.set_onsite(&array![0.24, -0.31], None);
-        model.set_hop(0.42, 0, 1, &array![0, 0, 0], None);
-        model.set_hop(-0.27, 0, 1, &array![1, 0, 0], None);
-        model.set_hop(0.19, 1, 0, &array![0, 1, 0], None);
-        model.set_hop(0.13, 0, 1, &array![0, 0, 1], None);
+        model.set_onsite(&array![0.24, -0.31], None).unwrap();
+        model.set_hop(0.42, 0, 1, &array![0, 0, 0], None).unwrap();
+        model.set_hop(-0.27, 0, 1, &array![1, 0, 0], None).unwrap();
+        model.set_hop(0.19, 1, 0, &array![0, 1, 0], None).unwrap();
+        model.set_hop(0.13, 0, 1, &array![0, 0, 1], None).unwrap();
         let drive = FloquetDrive::with_modes(
             5.0,
             vec![LightMode::new(
@@ -6365,9 +6409,7 @@ mod order_two {
         let options = FloquetEffectiveOptions::new()
             .with_order(2)
             .with_harmonic_max(2);
-        let effective = model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
+        let effective = model.driven(&drive).effective(Some(&options)).unwrap();
         let n = options.harmonic_max;
         let cache = model.floquet_harmonic_cache(&drive, -2 * n, 2 * n, &BESSEL);
         for k in [array![0.0, 0.0, 0.0], array![0.13, 0.27, 0.39]] {
@@ -6382,8 +6424,8 @@ mod order_two {
 
 #[test]
 fn validated_harmonic_cache_checks_budget_range_and_coherent_coefficients() {
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-    model.set_hop(1.0, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+    model.set_hop(1.0, 0, 0, &array![1], None).unwrap();
     let static_cache = model
         .validated_harmonic_cache(&FloquetDrive::new(1.0), 1, 1 << 20)
         .unwrap();
@@ -6428,8 +6470,8 @@ fn validated_harmonic_cache_checks_budget_range_and_coherent_coefficients() {
 
 #[test]
 fn validated_harmonic_cache_rejects_unresolvable_fallback_link() {
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-    model.set_hop(1.0, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+    model.set_hop(1.0, 0, 0, &array![1], None).unwrap();
     let drive = FloquetDrive::with_modes(
         1.0,
         vec![LightMode::new(1, array![Complex::new(1.0e8, 0.0)])],

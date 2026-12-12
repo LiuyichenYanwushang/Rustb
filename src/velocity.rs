@@ -1,6 +1,6 @@
 //! Velocity operator $\mathbf{v}(\mathbf{k}) = \nabla\_{\mathbf{k}} H(\mathbf{k})$ for tight-binding models.
 //!
-//! Provides the [`Velocity`] trait and its implementation for [`Model`]<SPIN, DIM, R>,
+//! [`Model::velocity`] and [`Model::velocity_projected`] return Bloch-basis operators,
 //! computing matrix elements $\bra{m\mathbf{k}} \partial\_\alpha H\_{\mathbf{k}} \ket{n\mathbf{k}}$
 //! at a given k-point. Essential for Berry curvature, optical conductivity,
 //! and other transport calculations.
@@ -33,7 +33,7 @@
 //! ```
 //!
 //! **Note**: In the code, $\hbar$ is absorbed into the unit system (effectively $\hbar = 1$),
-//! so `gen_v` returns $\nabla\_{\mathbf{k}} H\_{\mathbf{k}}$ rather than $\frac{1}{\hbar}\nabla\_{\mathbf{k}} H\_{\mathbf{k}}$.
+//! so [`Model::velocity`] returns $\nabla\_{\mathbf{k}} H\_{\mathbf{k}}$ rather than $\frac{1}{\hbar}\nabla\_{\mathbf{k}} H\_{\mathbf{k}}$.
 //! Physical constants are applied at the level of transport coefficients (e.g. the $e^2/\hbar$ prefactor
 //! in the Hall conductivity).
 //!
@@ -57,9 +57,13 @@
 //! \ket{e_{\alpha\mathbf{k}}} = e^{-i\mathbf{k}\cdot\hat{\mathbf{r}}} \ket{\alpha\mathbf{k}} .
 //! ```
 //!
-//! Both bases satisfy $\ket{\alpha\mathbf{k} + \mathbf{G}} = \ket{\alpha\mathbf{k}}$ for reciprocal lattice
-//! vectors $\mathbf{G}$, and are orthonormal: $\braket{e\_{\alpha\mathbf{k}}}{e\_{\beta\mathbf{k}}} = \delta\_{\alpha\beta}$.
-//! The two are related by $\ket{\alpha\mathbf{k}} = e^{i\mathbf{k}\cdot\boldsymbol{\tau}\_\alpha} \ket{\psi^W\_{\alpha\mathbf{k}}}$.
+//! Only the lattice-gauge basis is periodic under reciprocal lattice translations.
+//! The atom-gauge basis acquires a centre-dependent phase:
+//!
+//! ```math
+//! \ket{\alpha,\mathbf{k}+\mathbf{G}} = e^{i\mathbf{G}\cdot\boldsymbol{\tau}_\alpha}\ket{\alpha,\mathbf{k}},
+//! \qquad \ket{\alpha,\mathbf{k}} = e^{i\mathbf{k}\cdot\boldsymbol{\tau}_\alpha} \ket{\psi^W_{\alpha\mathbf{k}}}.
+//! ```
 //!
 //! ### Lattice gauge velocity formula
 //!
@@ -135,12 +139,13 @@
 //! $\bra{e\_{\alpha\mathbf{k}}} \nabla\_{\mathbf{k}} H\_{\mathbf{k}} \ket{e\_{\beta\mathbf{k}}}
 //! = \nabla\_{\mathbf{k}} \bar{H}\_{\alpha\beta}(\mathbf{k}) + i\bigl[ \bar{H}(\mathbf{k}), \bar{\mathbf{r}} \bigr]\_{\alpha\beta}$.
 //!
-//! A useful identity: the $\boldsymbol{\tau}$-dependent diagonal part of $\bar{\mathbf{r}}$ generates,
-//! through the commutator $i[\bar{H}, \bar{\mathbf{r}}]$, a term $-i(\tau\_n - \tau\_m) \bar{H}\_{mn}$
-//! that **exactly cancels** the $\boldsymbol{\tau}$-difference piece in $\nabla\_{\mathbf{k}} \bar{H}$.
-//! Therefore one may drop the $-\boldsymbol{\tau}\_\alpha \delta\_{\alpha\beta}$ from $\bar{\mathbf{r}}$
-//! (i.e. set its diagonal to zero) *provided* the $i(\boldsymbol{\tau}\_n - \boldsymbol{\tau}\_m) \bar{H}\_{mn}$ term
-//! is also omitted from $\nabla\_{\mathbf{k}} \bar{H}$. This is how the code is implemented.
+//! The diagonal subtraction in the atom-gauge connection contributes
+//! $-i(\tau\_n - \tau\_m) \bar{H}\_{mn}$ through the commutator. This cancels
+//! the centre term in the derivative if the full transformed position is used.
+//! Rustb instead keeps the explicit centre term and uses only the off-diagonal
+//! part of the transformed position in the atom-gauge commutator. This matches
+//! the full formula when its position diagonal equals the centres; any further
+//! k-dependent diagonal contributions are omitted in this gauge.
 //!
 //! The net Atom-gauge velocity, in component form (direction $\alpha$, Cartesian coordinates), is:
 //!
@@ -175,11 +180,11 @@
 //!    then applies the gauge transform $e^{2\pi i\mathbf{k}\cdot(\boldsymbol{\tau}\_n - \boldsymbol{\tau}\_m)}$
 //!    to convert Lattice-gauge phases to Atom-gauge phases ($\mathbf{R} \to \mathbf{R} - \boldsymbol{\tau}\_m + \boldsymbol{\tau}\_n$).
 //! 2. Adds the $\boldsymbol{\tau}$-difference term $i(\tau\_{n\alpha} - \tau\_{m\alpha}) H\_{mn}(\mathbf{k})$.
-//! 3. Computes the Berry connection $A^W$ in the Lattice gauge, applies the same gauge transform,
-//!    sets the diagonal to zero (exploiting the $\boldsymbol{\tau}$-cancellation identity),
-//!    and adds $-i[H(\mathbf{k}), A]$.
+//! 3. For a stored position matrix, transforms $A^W$ to the Atom gauge,
+//!    zeros its diagonal as described above, and adds $+i[H(\mathbf{k}), A]$.
 //!
-//! For [`Gauge::Lattice`], the $\boldsymbol{\tau}$-dependent steps are skipped.
+//! For [`Gauge::Lattice`], the $\boldsymbol{\tau}$-dependent steps are skipped
+//! and the full $A^W$ is retained when available.
 //!
 //! # Conventions
 //!
@@ -200,13 +205,13 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
-//! model.set_onsite(&arr1(&[0.2, -0.2]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+//! model.set_onsite(&arr1(&[0.2, -0.2]), None)?;
 //! let k = arr1(&[0.2, 0.3]);
 //!
 //! // Shape (DIM, nsta, nsta); each block is Hermitian in the Atom gauge.
-//! let (velocity, h_k) = model.gen_v(&k, Gauge::Atom);
+//! let (velocity, h_k) = model.velocity(at(&k), Gauge::Atom)?;
 //! assert_eq!(velocity.dim(), (2, model.nsta(), model.nsta()));
 //! for block in velocity.outer_iter() {
 //!     let adjoint = block.t().mapv(|z| z.conj());
@@ -216,12 +221,12 @@
 //!
 //! // One operator per projection row, without materializing all directions.
 //! let directions = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
-//! let (projected, _) = model.gen_v_projected(&k, Gauge::Atom, &directions);
+//! let (projected, _) = model.velocity_projected(at(&k), Gauge::Atom, &directions)?;
 //! assert_eq!(projected.dim(), (2, model.nsta(), model.nsta()));
 //!
-//! // Batches share the Fourier preparation and create no Rayon jobs.
-//! let points = gen_kmesh::<f64>(&arr1(&[5usize, 5]))?;
-//! let (batch_v, batch_h) = model.gen_v_batch(&points, Gauge::Lattice);
+//! // A serial batch shares Fourier preparation; use on(&mesh).parallel() for parallel chunks.
+//! let mesh = KMesh::new([5, 5])?;
+//! let (batch_v, batch_h) = model.velocity(on(&mesh), Gauge::Lattice)?;
 //! assert_eq!(batch_v.dim(), (25, 2, model.nsta(), model.nsta()));
 //! assert_eq!(batch_h.dim(), (25, model.nsta(), model.nsta()));
 //! # Ok(())
@@ -232,55 +237,49 @@ use crate::Gauge;
 use crate::Model;
 use crate::RMatrixData;
 use crate::comm;
-use crate::model::physics::{apply_atom_gauge, fourier_sum};
+use crate::error::Result;
+use crate::model::physics::{BlochQuery, apply_atom_gauge, fourier_sum};
 use ndarray::prelude::*;
 use ndarray::*;
 use num_complex::Complex;
 
-/// Trait for computing the velocity operator $\mathbf{v}(\mathbf{k})$.
-///
-/// The velocity operator is defined as the k-derivative of the Bloch Hamiltonian:
-///
-/// ```math
-/// \mathbf{v}(\mathbf{k}) = \nabla_{\mathbf{k}} H(\mathbf{k})
-/// ```
-///
-/// Note this is the **full velocity operator matrix** in the Bloch basis,
-/// not just the band-diagonal group velocity $\partial E\_n/\partial\mathbf{k}$.
-///
-/// In the [`Model`]<SPIN, DIM, R> implementation, the position-matrix
-/// commutator term $i[H, \mathcal{A}]$ is included only when
-/// `<R as RMatrixData>::HAS_RMATRIX` is `true`, checked at compile time.
-///
-/// # Returns
-///
-/// `(v, hamk)` where:
-/// - `v` is a $d \times N\_{\rm sta} \times N\_{\rm sta}$ array giving
-///   $v\_{\alpha,mn}$ for each direction $\alpha$
-/// - `hamk` is the $N\_{\rm sta} \times N\_{\rm sta}$ Bloch Hamiltonian $H(\mathbf{k})$
-pub trait Velocity {
-    /// Compute the velocity operator at a single k-point.
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Compute the full Cartesian velocity operator in the Bloch basis, in
+    /// units with ℏ = 1. The position-matrix commutator is included when
+    /// `R::HAS_RMATRIX` is true. See [`crate::velocity`] for gauge conventions.
     ///
-    /// # Arguments
-    ///
-    /// * `kvec` — k-point in fractional reciprocal coordinates (length = `dim_r()`).
-    /// * `gauge` — [`Gauge::Lattice`] or [`Gauge::Atom`]. Physical observables are
-    ///   gauge-invariant.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `kvec.len() != self.dim_r()`.
-    fn gen_v<S: Data<Elem = f64>>(
+    /// Returns `(v, H)` at fractional reciprocal coordinates. At a single
+    /// point ([`crate::at`]) these have shapes `(DIM, nsta, nsta)` and
+    /// `(nsta, nsta)`. For [`crate::on`], both gain a leading `nk` axis.
+    /// By default all points and derivatives share one hopping Fourier sum;
+    /// [`crate::Batch::parallel`] splits this into ordered ranges of points.
+    /// Invalid models, incorrectly sized or nonfinite k-points, and nonfinite
+    /// output matrix elements are errors.
+    pub fn velocity<Q: BlochQuery<Self>>(
         &self,
-        kvec: &ArrayBase<S, Ix1>,
+        query: Q,
         gauge: Gauge,
-    ) -> (Array3<Complex<f64>>, Array2<Complex<f64>>);
-}
+    ) -> Result<(Q::Velocity, Q::Hamiltonian)> {
+        self.velocity_projected(query, gauge, &Array2::eye(DIM))
+    }
 
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Velocity for Model<SPIN, DIM, R> {
-    #[allow(non_snake_case)]
+    /// Like [`Self::velocity`], but return one linear combination of the
+    /// Cartesian components for each row of `directions`, a finite
+    /// `(n_proj, DIM)` matrix. Weights are **not** normalized. The projection
+    /// replaces the `DIM` axis by `n_proj`; zero rows are permitted and an
+    /// empty projection still returns the Hamiltonian. Projection is fused
+    /// into the derivative sum without materializing the full velocity.
+    pub fn velocity_projected<Q: BlochQuery<Self>>(
+        &self,
+        query: Q,
+        gauge: Gauge,
+        directions: &ArrayRef2<f64>,
+    ) -> Result<(Q::Velocity, Q::Hamiltonian)> {
+        query.eval_velocity(self, gauge, directions)
+    }
+
     #[inline(always)]
-    fn gen_v<S: Data<Elem = f64>>(
+    pub(crate) fn gen_v<S: Data<Elem = f64>>(
         &self,
         kvec: &ArrayBase<S, Ix1>,
         gauge: Gauge,
@@ -363,11 +362,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// `(v_proj, hamk)` where `v_proj` has shape `(n_proj, nsta, nsta)` and
     /// `hamk` is the Bloch Hamiltonian `H(k)`.
     #[allow(non_snake_case)]
-    pub fn gen_v_projected<S: Data<Elem = f64>>(
+    pub(crate) fn gen_v_projected<S: Data<Elem = f64>>(
         &self,
         kvec: &ArrayBase<S, Ix1>,
         gauge: Gauge,
-        directions: &Array2<f64>,
+        directions: &ArrayRef2<f64>,
     ) -> (Array3<Complex<f64>>, Array2<Complex<f64>>) {
         let (velocity, hams) =
             self.gen_v_projected_batch(&kvec.view().insert_axis(Axis(0)), gauge, directions);
@@ -382,8 +381,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Returns arrays shaped `(nk, DIM, nsta, nsta)` and `(nk, nsta, nsta)`.
     /// H and all derivative sums share one GEMM. No Rayon tasks are created;
     /// callers control batch size and the selected BLAS backend's threads.
-    /// The gauge and position-matrix corrections agree with [`Velocity::gen_v`].
-    pub fn gen_v_batch<S: Data<Elem = f64>>(
+    /// The gauge and position-matrix corrections agree with [`Self::velocity`].
+    pub(crate) fn gen_v_batch<S: Data<Elem = f64>>(
         &self,
         points: &ArrayBase<S, Ix2>,
         gauge: Gauge,
@@ -402,11 +401,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Panics for incompatible dimensions. A stored position matrix must have
     /// one block per `hamR` row, as required by [`Model::validate`]; pad absent
     /// position blocks with zeros.
-    pub fn gen_v_projected_batch<S: Data<Elem = f64>>(
+    pub(crate) fn gen_v_projected_batch<S: Data<Elem = f64>>(
         &self,
         points: &ArrayBase<S, Ix2>,
         gauge: Gauge,
-        directions: &Array2<f64>,
+        directions: &ArrayRef2<f64>,
     ) -> (Array4<Complex<f64>>, Array3<Complex<f64>>) {
         assert_eq!(
             directions.ncols(),
@@ -516,6 +515,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{at, on};
 
     /// Elementwise oracle for the atom-gauge orbital-position term: the original
     /// per-element formulation that [`add_projected_tau_term`] rewrites.
@@ -569,18 +569,22 @@ mod tests {
     fn zero_direction_projection_keeps_atom_gauge_hamiltonian() {
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
         for r in arr2(&[[0, 0], [-1, 0], [0, -1]]).axis_iter(Axis(0)) {
-            model.add_hop(Complex::new(-1.0, 0.0), 0, 1, &r.to_owned(), None);
+            model
+                .add_hop(Complex::new(-1.0, 0.0), 0, 1, &r.to_owned(), None)
+                .unwrap();
         }
         let points = arr2(&[[0.21, 0.13], [0.37, -0.19]]);
         let empty = Array2::<f64>::zeros((0, 2));
-        let (velocity, ham) = model.gen_v_projected_batch(&points, Gauge::Atom, &empty);
+        let (velocity, ham) = model
+            .velocity_projected(on(&points), Gauge::Atom, &empty)
+            .unwrap();
         assert_eq!(velocity.dim(), (2, 0, 2, 2));
         for ik in 0..2 {
             assert_eq!(
                 ham.index_axis(Axis(0), ik),
-                model.gen_ham(&points.row(ik).to_owned(), Gauge::Atom),
+                model.hamiltonian(at(&points.row(ik)), Gauge::Atom).unwrap(),
                 "k point {ik}"
             );
         }
@@ -590,23 +594,32 @@ mod tests {
     fn unequal_spin_centres_match_analytic_velocity_and_cartesian_finite_difference() {
         fn check<R: RMatrixData>() {
             let lat = array![[1.3, 0.4], [-0.2, 1.7]];
-            let mut model = Model::<true, 2, R>::tb_model_with_state_centres(
+            let mut model = Model::<true, 2, R>::from_state_centres(
                 lat.clone(),
                 array![[0.13, 0.21], [0.60, -0.14]],
                 None,
             )
             .unwrap();
-            model.set_onsite(&array![0.4], crate::SpinDirection::Z);
-            model.add_onsite(&array![0.6], crate::SpinDirection::X);
+            model
+                .set_onsite(&array![0.4], crate::SpinDirection::Z)
+                .unwrap();
+            model
+                .add_onsite(&array![0.6], crate::SpinDirection::X)
+                .unwrap();
             let hopping = Complex::new(-0.3, 0.4);
-            model.add_hop(hopping, 0, 0, &array![1, -1], crate::SpinDirection::X);
+            model
+                .add_hop(hopping, 0, 0, &array![1, -1], crate::SpinDirection::X)
+                .unwrap();
             model.validate().unwrap();
             let points = array![[0.17, -0.23], [-0.29, 0.31]];
             let directions = array![[0.3, -0.8], [-0.5, 0.2]];
-            let (batch, _) = model.gen_v_batch(&points, Gauge::Atom);
-            let (projected, _) = model.gen_v_projected_batch(&points, Gauge::Atom, &directions);
-            let (empty, empty_ham) =
-                model.gen_v_projected_batch(&points, Gauge::Atom, &Array2::zeros((0, 2)));
+            let (batch, _) = model.velocity(on(&points).parallel(), Gauge::Atom).unwrap();
+            let (projected, _) = model
+                .velocity_projected(on(&points), Gauge::Atom, &directions)
+                .unwrap();
+            let (empty, empty_ham) = model
+                .velocity_projected(on(&points).parallel(), Gauge::Atom, &Array2::zeros((0, 2)))
+                .unwrap();
             assert_eq!(empty.dim(), (2, 0, 2, 2));
             for (ik, k) in points.outer_iter().enumerate() {
                 let translated =
@@ -614,9 +627,11 @@ mod tests {
                 let amplitude = 0.6 + 2.0 * translated.re;
                 let embedding =
                     Complex::from_polar(1.0, std::f64::consts::TAU * (0.47 * k[0] - 0.35 * k[1]));
-                let (velocity, ham) = model.gen_v(&k, Gauge::Atom);
-                let (lattice_velocity, _) = model.gen_v(&k, Gauge::Lattice);
-                let (single_projected, _) = model.gen_v_projected(&k, Gauge::Atom, &directions);
+                let (velocity, ham) = model.velocity(at(&k), Gauge::Atom).unwrap();
+                let (lattice_velocity, _) = model.velocity(at(&k), Gauge::Lattice).unwrap();
+                let (single_projected, _) = model
+                    .velocity_projected(at(&k), Gauge::Atom, &directions)
+                    .unwrap();
                 assert!((ham[[0, 1]] - amplitude * embedding).norm() < 1e-12);
                 assert!((empty_ham[[ik, 0, 1]] - amplitude * embedding).norm() < 1e-12);
                 let mut expected = Array3::<Complex<f64>>::zeros((2, 2, 2));
@@ -641,8 +656,8 @@ mod tests {
                     let step = 1e-6;
                     // k_frac = k_cart * lat^T / (2 pi), including a skew lattice.
                     let shift = lat.column(d).to_owned() * (step / std::f64::consts::TAU);
-                    let plus = model.gen_ham(&(&k + &shift), Gauge::Atom);
-                    let minus = model.gen_ham(&(&k - &shift), Gauge::Atom);
+                    let plus = model.hamiltonian(at(&(&k + &shift)), Gauge::Atom).unwrap();
+                    let minus = model.hamiltonian(at(&(&k - &shift)), Gauge::Atom).unwrap();
                     let finite_difference = (plus - minus) / (2.0 * step);
                     for ((i, j), &value) in finite_difference.indexed_iter() {
                         assert!((value - expected[[d, i, j]]).norm() < 1e-9);
@@ -670,6 +685,48 @@ mod tests {
         }
         check::<crate::NoRMatrix>();
         check::<crate::HasRMatrix>();
+    }
+
+    #[test]
+    fn parallel_strided_query_preserves_projection_rows_and_point_order() {
+        let mut model = Model::<false, 2, crate::HasRMatrix>::new(
+            array![[1.4, 0.3], [0.0, 2.0]],
+            array![[0.0, 0.4], [0.5, 0.2]],
+            None,
+        )
+        .unwrap();
+        model
+            .add_hop(Complex::new(0.25, -0.7), 0, 1, &array![1, -1], None)
+            .unwrap();
+        let points = Array2::from_shape_fn((11, 4), |(i, j)| ((1 + j * i) as f64) * 0.047);
+        let points = points.slice(s![..;-1, ..;2]);
+        let weights = array![[1., 2., 0.], [-3., 0.5, 0.]];
+        let directions = weights.t();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        for gauge in [Gauge::Atom, Gauge::Lattice] {
+            let (v, h) = pool
+                .install(|| model.velocity_projected(on(&points).parallel(), gauge, &directions))
+                .unwrap();
+            assert_eq!(v.dim(), (11, 3, 2, 2));
+            for (i, k) in points.outer_iter().enumerate() {
+                let (single, ham) = model
+                    .velocity_projected(at(&k), gauge, &directions)
+                    .unwrap();
+                assert!(
+                    (&single - &v.index_axis(Axis(0), i))
+                        .iter()
+                        .all(|z| z.norm() < 1e-12)
+                );
+                assert!(
+                    (&ham - &h.index_axis(Axis(0), i))
+                        .iter()
+                        .all(|z| z.norm() < 1e-12)
+                );
+            }
+        }
     }
 
     #[test]

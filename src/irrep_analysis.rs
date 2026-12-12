@@ -34,7 +34,7 @@
 //!     AtomType::Si,
 //!     [OrbitalId::new(0)],
 //! )];
-//! let model = Model::<false, 3>::tb_model(
+//! let model = Model::<false, 3>::new(
 //!     Array2::eye(3),
 //!     array![[0.0, 0.0, 0.0]],
 //!     Some(atoms),
@@ -56,9 +56,7 @@
 //! # }
 //! ```
 
-use crate::crystal_symmetry::{
-    CrystalSymmetry, CrystalSymmetryOperation, MagneticCrystalSymmetry, cry_lattice,
-};
+use crate::crystal_symmetry::{CrystalSymmetryOperation, MagneticCrystalSymmetry, cry_lattice};
 use crate::error::{Result, TbError};
 use crate::hamiltonian_symmetry::{
     BasisActionContext, BasisSymmetryRepresentation, HamiltonianSymmetrizationParameters,
@@ -392,12 +390,12 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     ///     Atom::with_orbitals(positions.row(0).to_owned(), AtomType::C, [OrbitalId::new(0)]),
     ///     Atom::with_orbitals(positions.row(1).to_owned(), AtomType::C, [OrbitalId::new(1)]),
     /// ];
-    /// let mut model = Model::<false, 3>::tb_model(lattice, positions, Some(atoms))?;
-    /// model.set_projection(&vec![OrbProj::pz, OrbProj::pz]);
+    /// let mut model = Model::<false, 3>::new(lattice, positions, Some(atoms))?;
+    /// model.set_projection(&[OrbProj::pz, OrbProj::pz])?;
     ///
     /// let hopping = Complex64::new(-2.7, 0.0);
     /// for cell in [array![0, 0, 0], array![-1, 0, 0], array![0, -1, 0]] {
-    ///     model.add_hop(hopping, 0, 1, &cell, None);
+    ///     model.add_hop(hopping, 0, 1, &cell, None)?;
     /// }
     ///
     /// let report = model.calculate_irrep(None)?;
@@ -433,7 +431,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     ///     Atom::with_orbitals(positions.row(0).to_owned(), AtomType::Fe, [OrbitalId::new(0)]),
     ///     Atom::with_orbitals(positions.row(1).to_owned(), AtomType::Fe, [OrbitalId::new(1)]),
     /// ];
-    /// let mut model = Model::<false, 3>::tb_model(lattice, positions, Some(atoms))?;
+    /// let mut model = Model::<false, 3>::new(lattice, positions, Some(atoms))?;
     /// let hopping = Complex64::new(-1.0, 0.0);
     /// for cell in [
     ///     array![ 0,  0,  0],
@@ -445,7 +443,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     ///     array![ 0, -1, -1],
     ///     array![-1, -1, -1],
     /// ] {
-    ///     model.add_hop(hopping, 0, 1, &cell, None);
+    ///     model.add_hop(hopping, 0, 1, &cell, None)?;
     /// }
     ///
     /// let report = model.calculate_irrep(None)?;
@@ -1438,8 +1436,8 @@ fn frobenius_vector_norm(vector: &Array1<Complex64>) -> f64 {
 mod tests {
     use super::*;
     use crate::{
-        Atom, AtomType, AtomicOrbitalBasis, CellShiftAction, CrystalSymmetry, NoRMatrix, OrbProj,
-        OrbitalId, ScalarSiteBasis,
+        Atom, AtomType, AtomicOrbitalBasis, CellShiftAction, NoRMatrix, OrbProj, OrbitalId,
+        ScalarSiteBasis, at,
     };
     use ndarray::{Array2, array};
 
@@ -1447,7 +1445,7 @@ mod tests {
         let orbital_ids = (0..projections.len())
             .map(OrbitalId::new)
             .collect::<Vec<_>>();
-        let mut model = Model::tb_model(
+        let mut model = Model::new(
             Array2::eye(3),
             Array2::zeros((projections.len(), 3)),
             Some(vec![Atom::with_orbitals(
@@ -1462,7 +1460,7 @@ mod tests {
     }
 
     fn permuted_orthorhombic_scalar_model() -> Model<false, 3, NoRMatrix> {
-        Model::tb_model(
+        Model::new(
             array![[3.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -1476,7 +1474,7 @@ mod tests {
 
     fn shifted_cubic_scalar_model() -> Model<false, 3, NoRMatrix> {
         let position = array![0.173, 0.271, 0.337];
-        Model::tb_model(
+        Model::new(
             Array2::eye(3),
             position.clone().insert_axis(ndarray::Axis(0)),
             Some(vec![Atom::with_orbitals(
@@ -1489,7 +1487,7 @@ mod tests {
     }
 
     fn binary_hexagonal_scalar_model<const SPIN: bool>() -> Model<SPIN, 3, NoRMatrix> {
-        let mut model = Model::tb_model(
+        let mut model = Model::new(
             array![
                 [1.0, 0.0, 0.0],
                 [-0.5, 3.0_f64.sqrt() / 2.0, 0.0],
@@ -1506,7 +1504,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        model.set_onsite(&array![-1.0, 1.0], None);
+        model.set_onsite(&array![-1.0, 1.0], None).unwrap();
         model
     }
 
@@ -1562,7 +1560,7 @@ mod tests {
 
     #[test]
     fn spinful_time_reversal_with_positive_square_is_rejected() {
-        let model: Model<true, 3, NoRMatrix> = Model::tb_model(
+        let model: Model<true, 3, NoRMatrix> = Model::new(
             array![[1.0, 0.1, 0.2], [0.2, 1.3, 0.1], [0.1, 0.3, 1.7]],
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -1582,10 +1580,16 @@ mod tests {
     #[test]
     fn anisotropic_scalar_hopping_invalidates_all_target_labels() {
         let mut model = orbital_cubic::<false>(&[OrbProj::s]);
-        model.set_hop(1.0, 0, 0, &array![1_isize, 0, 0], None);
-        model.set_hop(2.0, 0, 0, &array![0_isize, 1, 0], None);
-        model.set_hop(3.0, 0, 0, &array![0_isize, 0, 1], None);
-        model.set_onsite(&array![1e12], None);
+        model
+            .set_hop(1.0, 0, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(2.0, 0, 0, &array![0_isize, 1, 0], None)
+            .unwrap();
+        model
+            .set_hop(3.0, 0, 0, &array![0_isize, 0, 1], None)
+            .unwrap();
+        model.set_onsite(&array![1e12], None).unwrap();
 
         let report = model.calculate_irrep(None).unwrap();
         assert!(!report.target_hamiltonian_compatible);
@@ -1667,7 +1671,7 @@ mod tests {
     #[test]
     fn broken_cubic_hamiltonian_reports_unknown_then_projection_restores_labels() {
         let mut model = orbital_cubic::<false>(&[OrbProj::px, OrbProj::py, OrbProj::pz]);
-        model.set_onsite(&array![0.0, 1.0, 2.0], None);
+        model.set_onsite(&array![0.0, 1.0, 2.0], None).unwrap();
         let target = model
             .magnetic_crystal_symmetry_from_atoms(
                 &crate::crystal_symmetry::SymmetryParameters::default(),
@@ -1894,7 +1898,7 @@ mod tests {
         // s orbital, H = delta sigma_y and U(C2y) = -i sigma_y, hence the
         // E = -delta/+delta bands have characters +i/-i respectively.
         // Conjugating the ket coefficients exchanges these two characters.
-        let mut model = Model::<true, 3>::tb_model(
+        let mut model = Model::<true, 3>::new(
             array![[1.0, 0.0, 0.0], [0.0, 1.3, 0.0], [0.2, 0.0, 1.7]],
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -1905,8 +1909,12 @@ mod tests {
         )
         .unwrap();
         model.atoms[0].set_magnetic_moment([0.0, 1.0, 0.0]).unwrap();
-        model.set_onsite(&array![0.4], Some(crate::SpinDirection::Y));
-        let h = model.gen_ham(&array![0.0, 0.0, 0.0], Gauge::Lattice);
+        model
+            .set_onsite(&array![0.4], Some(crate::SpinDirection::Y))
+            .unwrap();
+        let h = model
+            .hamiltonian(at(&array![0.0, 0.0, 0.0]), Gauge::Lattice)
+            .unwrap();
         assert_eq!(h[[0, 1]], Complex64::new(0.0, -0.4));
         assert_eq!(h[[1, 0]], Complex64::new(0.0, 0.4));
 

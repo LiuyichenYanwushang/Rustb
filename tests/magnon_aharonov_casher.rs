@@ -1,6 +1,6 @@
 use Rustb::floquet::{FloquetDrive, FloquetTruncation, LightMode, fold_quasienergy};
 use Rustb::magnon::{Magnon, MagnonSambe};
-use Rustb::{Solve, TbError};
+use Rustb::{Solve, TbError, at};
 use ndarray::{Array1, Array2, Array3, array};
 use num_complex::Complex;
 
@@ -183,7 +183,7 @@ fn ac_dark_propagation_recovers_both_spin_sectors() -> Rustb::Result<()> {
     let mut actual = [sectors[0][0], sectors[1][0]];
     actual.sort_by(f64::total_cmp);
     let mut expected = dark
-        .solve_band_onek(&q)?
+        .energies(at(&q))?
         .mapv(|energy| fold_quasienergy(energy, W))
         .to_vec();
     expected.sort_by(f64::total_cmp);
@@ -359,9 +359,9 @@ fn probe_mgfe6ge6_ac() -> Rustb::Result<()> {
     let q = array![0.13, 0.29, 0.09];
     println!(
         "static Gamma: {:?}",
-        dark.solve_band_onek(&array![0.0, 0.0, 0.0])
+        dark.energies(at(&array![0.0, 0.0, 0.0]))
     );
-    println!("static q={q:?} in eV: {:?}", dark.solve_band_onek(&q)?);
+    println!("static q={q:?} in eV: {:?}", dark.energies(at(&q))?);
     let dark_ac = MagnonSambe::new_aharonov_casher(
         &dark,
         &FloquetDrive::new(PHOTON_EV),
@@ -437,7 +437,7 @@ fn scan_mgfe6ge6_ac_helicity() -> Rustb::Result<()> {
     let values = points
         .par_iter()
         .map(|(qz, i, phi, q)| -> Rustb::Result<_> {
-            dark.solve_band_onek(q)?;
+            dark.energies(at(q))?;
             let value = helicity_odd(&primary, q)?;
             // Include the extremes of the measured C6 residual (3 and 9).
             let refinement = if matches!(i, 0 | 3 | 9) {

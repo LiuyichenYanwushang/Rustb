@@ -1,6 +1,6 @@
 //! Wannier90 file import.
 //!
-//! [`Wannier90::from_hr`] reads a `seedname_hr.dat` hopping file and, when
+//! [`Model::from_hr`] reads a `seedname_hr.dat` hopping file and, when
 //! present, `seedname_centres.xyz` centres and `seedname_wsvec.dat` weights.
 //! Position matrices are read from `seedname_r.dat` only for a
 //! `Model<SPIN, 3, HasRMatrix>` target, and are then required;
@@ -1000,22 +1000,18 @@ fn assemble_model<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     Ok(model)
 }
 
-/// Trait for loading a tight-binding model from Wannier90 output files.
-///
-/// `DIM` must be 3. `HasRMatrix` requires `_r.dat` (`write_rmn=true`) with
-/// exactly the same translations as `_hr.dat`, in any block order. `NoRMatrix`
-/// skips `_r.dat`. `_centres.xyz` and `_wsvec.dat` are optional; without
-/// centres, the atomic positions from `.win` supply the orbital positions
-/// (duplicated in spin-major order for spinors). Present centre files supply
-/// every state centre exactly; the down half is never truncated or averaged.
-pub trait Wannier90 {
-    fn from_hr(path: &str, file_name: &str, zero_energy: f64) -> Result<Self>
-    where
-        Self: Sized;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Wannier90 for Model<SPIN, DIM, R> {
-    fn from_hr(path: &str, file_name: &str, zero_energy: f64) -> Result<Self> {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Load Wannier90 files with prefix `{path}{file_name}` and subtract
+    /// `zero_energy` (eV) from the onsite diagonal. Include a trailing separator
+    /// in `path` when reading from a directory.
+    ///
+    /// `DIM` must be 3. `HasRMatrix` requires `_r.dat` (`write_rmn=true`) with
+    /// exactly the same translations as `_hr.dat`, in any block order. `NoRMatrix`
+    /// skips `_r.dat`. `_centres.xyz` and `_wsvec.dat` are optional; without
+    /// centres, the atomic positions from `.win` supply the orbital positions
+    /// (duplicated in spin-major order for spinors). Present centre files supply
+    /// every state centre exactly; the down half is never truncated or averaged.
+    pub fn from_hr(path: &str, file_name: &str, zero_energy: f64) -> Result<Self> {
         if DIM != 3 {
             return Err(TbError::InvalidDimension {
                 dim: DIM,
@@ -1082,7 +1078,7 @@ mod tests {
     fn from_hr_loads_minimal_dataset() {
         let dir = "tests/tmp_w90_ok/";
         write_minimal_dataset(dir, "C");
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 1);
         assert_eq!(model.natom(), 1);
         fs::remove_dir_all(dir).ok();
@@ -1144,7 +1140,7 @@ mod tests {
             fs::write(format!("{dir}seedname{suffix}"), content).unwrap();
         }
         fs::write(format!("{dir}seedname.win"), win).unwrap();
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 2);
         assert_eq!(model.natom(), 2);
         let first: Vec<usize> = model.atoms[0]
@@ -1175,7 +1171,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
         fs::write(format!("{dir}seedname.win"), win).unwrap();
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.atoms[0].orbitals().len(), 1);
         assert_eq!(model.atoms[0].orbitals()[0].index(), 0);
         assert_eq!(model.atoms[1].orbitals()[0].index(), 1);
@@ -1193,7 +1189,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
         fs::write(format!("{dir}seedname.win"), win).unwrap();
-        let error = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap_err();
+        let error = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap_err();
         assert!(error.to_string().contains("nearest atom"), "{error}");
         fs::remove_dir_all(dir).ok();
     }
@@ -1213,7 +1209,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 2);
         assert_eq!(model.natom(), 2);
         assert_eq!(model.atoms[0].atom_type(), AtomType::V);
@@ -1241,7 +1237,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 11);
         assert_eq!(model.natom(), 3);
         assert_eq!(model.atoms[0].atom_type(), AtomType::Fe);
@@ -1302,7 +1298,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 62);
         assert_eq!(model.natom(), 18);
         let ids = |atom: usize| {
@@ -1353,7 +1349,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         let ids = |atom: usize| {
             model.atoms[atom]
                 .orbitals()
@@ -1390,7 +1386,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         let ids = |atom: usize| {
             model.atoms[atom]
                 .orbitals()
@@ -1424,7 +1420,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         let ids = |atom: usize| {
             model.atoms[atom]
                 .orbitals()
@@ -1469,7 +1465,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         let ids = |atom: usize| {
             model.atoms[atom]
                 .orbitals()
@@ -1501,7 +1497,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 1);
         assert_eq!(
             model.natom(),
@@ -1527,7 +1523,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 1);
         assert_eq!(model.natom(), 1, "both Cs atoms must be dropped");
         fs::remove_dir_all(dir).ok();
@@ -1545,7 +1541,7 @@ mod tests {
         fs::write(format!("{dir}seedname.win"), win).unwrap();
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
 
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 1);
         assert_eq!(model.natom(), 1, "Cs atom must be dropped");
         fs::remove_dir_all(dir).ok();
@@ -1558,7 +1554,7 @@ mod tests {
         // can never be assigned, so this must remain a hard error.
         let dir = "tests/tmp_w90_proj_missing/";
         write_minimal_dataset(dir, "Fe");
-        let err = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap_err();
+        let err = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap_err();
         assert!(matches!(err, TbError::FileParse { .. }));
         assert!(
             err.to_string().contains("species mismatch"),
@@ -1581,7 +1577,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let err = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap_err();
+        let err = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap_err();
         assert!(matches!(err, TbError::FileParse { .. }));
         assert!(
             err.to_string()
@@ -1616,7 +1612,7 @@ mod tests {
         f.write_all(win.as_bytes()).unwrap();
         let mut f = fs::File::create(format!("{dir}seedname_hr.dat")).unwrap();
         f.write_all(hr.as_bytes()).unwrap();
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 1);
         assert_eq!(model.natom(), 1);
         fs::remove_dir_all(dir).ok();
@@ -1645,7 +1641,7 @@ mod tests {
         f.write_all(win.as_bytes()).unwrap();
         let mut f = fs::File::create(format!("{dir}seedname_hr.dat")).unwrap();
         f.write_all(hr.as_bytes()).unwrap();
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 8);
         assert_eq!(model.natom(), 2);
         assert_eq!(model.atoms[0].norb(), 4);
@@ -1683,7 +1679,7 @@ mod tests {
             f.write_all(win.as_bytes()).unwrap();
             let mut f = fs::File::create(format!("{dir}seedname_hr.dat")).unwrap();
             f.write_all(hr.as_bytes()).unwrap();
-            let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+            let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
             assert_eq!(model.norb(), 1);
             assert_eq!(model.natom(), 1);
             assert!((model.lat[[0, 0]] - expected_lattice).abs() < 1e-12);
@@ -1703,7 +1699,7 @@ mod tests {
         fs::write(format!("{dir}seedname.win"), win).unwrap();
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
 
-        let result = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0);
+        let result = Model::<false, 3>::from_hr(dir, "seedname", 0.0);
         assert!(matches!(result, Err(TbError::FileParse { .. })));
         fs::remove_dir_all(dir).ok();
     }
@@ -1727,7 +1723,7 @@ mod tests {
         fs::write(format!("{dir}seedname_hr.dat"), hr).unwrap();
         fs::write(format!("{dir}seedname_centres.xyz"), xyz).unwrap();
 
-        let error = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap_err();
+        let error = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap_err();
         assert!(matches!(&error, TbError::FileParse { .. }));
         assert!(error.to_string().contains("Truncated"));
         fs::remove_dir_all(dir).ok();
@@ -1746,7 +1742,7 @@ mod tests {
         f.write_all(win.as_bytes()).unwrap();
         let mut f = fs::File::create(format!("{dir}seedname_hr.dat")).unwrap();
         f.write_all(hr.as_bytes()).unwrap();
-        let model = <Model<false, 3> as Wannier90>::from_hr(dir, "seedname", 0.0).unwrap();
+        let model = Model::<false, 3>::from_hr(dir, "seedname", 0.0).unwrap();
         assert_eq!(model.norb(), 4);
         assert_eq!(
             model.natom(),

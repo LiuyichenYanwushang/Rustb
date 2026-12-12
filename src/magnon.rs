@@ -32,7 +32,7 @@
 //! $$
 //!
 //! (TB2J's sign convention, the opposite
-//! of [`Model::gen_ham`](crate::model::Model::gen_ham)). Reversing the Fourier
+//! of [`Model::hamiltonian`](crate::Model::hamiltonian)). Reversing the Fourier
 //! sign relabels $\mathbf q$ as $-\mathbf q$; a nonreciprocal spectrum need not
 //! have the same frequencies at the same numerical momentum.
 //!
@@ -260,7 +260,7 @@ pub struct Magnon<const DIM: usize = 3> {
 impl<const DIM: usize> Magnon<DIM> {
     /// Create an empty magnon model with only the zero translation `R = 0` and
     /// all exchange tensors initialized to zero, mirroring
-    /// [`Model::tb_model`](crate::Model::tb_model).
+    /// [`Model::new`](crate::Model::new).
     ///
     /// Populate bonds and single-ion anisotropy with
     /// [`Self::set_exchange`], [`Self::add_exchange`],
@@ -755,11 +755,7 @@ impl<const DIM: usize> Magnon<DIM> {
 /// Distances are reciprocal-lattice units without a $2\pi$ factor, and the
 /// path is sampled with `nk` points including every node.
 impl<const DIM: usize> Kpath for Magnon<DIM> {
-    fn k_path(
-        &self,
-        path: &Array2<f64>,
-        nk: usize,
-    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
+    fn kpath(&self, path: &Array2<f64>, nk: usize) -> Result<crate::KPath> {
         crate::kpath::interpolate_k_path(&self.lat, DIM, path, nk)
     }
 }

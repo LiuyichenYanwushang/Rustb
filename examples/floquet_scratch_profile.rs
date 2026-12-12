@@ -28,7 +28,7 @@ fn sites() -> Array2<f64> {
 }
 
 fn build_channel(lat: &Array2<f64>, orb: &Array2<f64>, moment: f64) -> Result<Model<false, 2>> {
-    let mut model = Model::<false, 2>::tb_model(lat.clone(), orb.clone(), None)?;
+    let mut model = Model::<false, 2>::new(lat.clone(), orb.clone(), None)?;
     let n = orb.nrows();
     let distance = |i: usize, j: usize, r: [isize; 2]| -> f64 {
         let mut d: Array1<f64> = orb.row(j).to_owned();
@@ -58,13 +58,13 @@ fn build_channel(lat: &Array2<f64>, orb: &Array2<f64>, moment: f64) -> Result<Mo
                         None
                     };
                     if let Some(amplitude) = amplitude {
-                        model.add_hop(amplitude, i, j, &ndarray::arr1(&[rx, ry]), None);
+                        model.add_hop(amplitude, i, j, &ndarray::arr1(&[rx, ry]), None)?;
                     }
                 }
             }
         }
     }
-    model.add_onsite(&array![moment, -moment, 0.0, 0.0, 0.0], None);
+    model.add_onsite(&array![moment, -moment, 0.0, 0.0, 0.0], None)?;
     Ok(model)
 }
 
@@ -101,13 +101,10 @@ fn main() -> Result<()> {
 
     if std::env::var("MODE").as_deref() == Ok("diff") {
         let run = |h: isize| -> Result<CollinearModel<2>> {
-            pair.floquet_effective_model(
-                &drive,
-                Some(
-                    &FloquetEffectiveOptions::new()
-                        .with_order(2)
-                        .with_harmonic_max(h),
-                ),
+            pair.driven(&drive).effective(
+                &FloquetEffectiveOptions::new()
+                    .with_order(2)
+                    .with_harmonic_max(h),
             )
         };
         let low = run(2)?;
@@ -126,7 +123,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let assemble = || pair.floquet_effective_model(&drive, Some(&options));
+    let assemble = || pair.driven(&drive).effective(&options);
     let _ = assemble()?;
     let mut sink = 0.0;
     let start = Instant::now();

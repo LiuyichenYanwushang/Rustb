@@ -10,7 +10,7 @@
 //!
 //! ```no_run
 //! use ndarray::{array, Array2};
-//! use Rustb::*;
+//! use Rustb::{Atom, AtomType, ExternalFields, Model, OrbitalId, Result, SymmetryParameters};
 //!
 //! # fn main() -> Result<()> {
 //! let atoms = vec![Atom::with_orbitals(
@@ -18,7 +18,7 @@
 //!     AtomType::Si,
 //!     [OrbitalId::new(0)],
 //! )];
-//! let mut model = Model::<false, 3>::tb_model(
+//! let mut model = Model::<false, 3>::new(
 //!     Array2::eye(3),
 //!     array![[0.0, 0.0, 0.0]],
 //!     Some(atoms),
@@ -476,64 +476,13 @@ pub struct IrreducibleKMesh {
 }
 
 /// Structure-level symmetry services for a three-dimensional Rustb model.
-pub trait CrystalSymmetry {
-    fn crystal_symmetry(&self, parameters: &SymmetryParameters) -> Result<CrystalSymmetryDataset>;
-
-    /// Detect magnetic symmetry from the optional moments stored on [`crate::Atom`].
-    ///
-    /// An Atom with `magnetic_moment() == None` contributes an explicit zero
-    /// vector to the magnetic-structure analysis. Thus a default structure is
-    /// nonmagnetic and yields its grey magnetic group, while callers can add
-    /// magnetic sites through [`crate::Atom::set_magnetic_moment`].
-    fn magnetic_crystal_symmetry_from_atoms(
+impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
+    /// Detect structural symmetry from the atomic sites and report which
+    /// operations preserve the specified external fields.
+    pub fn crystal_symmetry(
         &self,
         parameters: &SymmetryParameters,
-    ) -> Result<MagneticCrystalSymmetry>;
-
-    /// Detect magnetic symmetry from a temporary per-call moment override.
-    fn magnetic_crystal_symmetry(
-        &self,
-        moments: &[[f64; 3]],
-        parameters: &SymmetryParameters,
-    ) -> Result<MagneticCrystalSymmetry>;
-
-    /// Reduce a structural/non-magnetic mesh.
-    ///
-    /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`]; use
-    /// `cryspglib::stabilized_reciprocal_mesh` directly for a shifted
-    /// (Monkhorst-Pack) mesh. `time_reversal=true` is an explicit assertion
-    /// about the Hamiltonian; for magnetic order use
-    /// [`Self::magnetic_irreducible_kmesh`] with site moments.
-    fn irreducible_kmesh(
-        &self,
-        mesh: [i32; 3],
-        time_reversal: bool,
-        parameters: &SymmetryParameters,
-    ) -> Result<IrreducibleKMesh>;
-
-    /// Mesh reduced by the magnetic operations detected from explicit site
-    /// moments, including anti-unitary operations and external-field context.
-    ///
-    /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`].
-    fn magnetic_irreducible_kmesh(
-        &self,
-        moments: &[[f64; 3]],
-        mesh: [i32; 3],
-        parameters: &SymmetryParameters,
-    ) -> Result<IrreducibleKMesh>;
-
-    /// Reduce a mesh by magnetic moments stored directly on the Atoms.
-    ///
-    /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`].
-    fn magnetic_irreducible_kmesh_from_atoms(
-        &self,
-        mesh: [i32; 3],
-        parameters: &SymmetryParameters,
-    ) -> Result<IrreducibleKMesh>;
-}
-
-impl<const SPIN: bool, R: RMatrixData> CrystalSymmetry for Model<SPIN, 3, R> {
-    fn crystal_symmetry(&self, parameters: &SymmetryParameters) -> Result<CrystalSymmetryDataset> {
+    ) -> Result<CrystalSymmetryDataset> {
         parameters.validate()?;
         let crystal = model_crystal(self, None)?;
         let analysis = crystal
@@ -547,7 +496,13 @@ impl<const SPIN: bool, R: RMatrixData> CrystalSymmetry for Model<SPIN, 3, R> {
         convert_dataset(dataset, effective_operations, parameters.external_fields)
     }
 
-    fn magnetic_crystal_symmetry_from_atoms(
+    /// Detect magnetic symmetry from the optional moments stored on [`crate::Atom`].
+    ///
+    /// An Atom with `magnetic_moment() == None` contributes an explicit zero
+    /// vector to the magnetic-structure analysis. Thus a default structure is
+    /// nonmagnetic and yields its grey magnetic group, while callers can add
+    /// magnetic sites through [`crate::Atom::set_magnetic_moment`].
+    pub fn magnetic_crystal_symmetry_from_atoms(
         &self,
         parameters: &SymmetryParameters,
     ) -> Result<MagneticCrystalSymmetry> {
@@ -555,7 +510,8 @@ impl<const SPIN: bool, R: RMatrixData> CrystalSymmetry for Model<SPIN, 3, R> {
         self.magnetic_crystal_symmetry(&moments, parameters)
     }
 
-    fn magnetic_crystal_symmetry(
+    /// Detect magnetic symmetry from a temporary per-call moment override.
+    pub fn magnetic_crystal_symmetry(
         &self,
         moments: &[[f64; 3]],
         parameters: &SymmetryParameters,
@@ -593,7 +549,14 @@ impl<const SPIN: bool, R: RMatrixData> CrystalSymmetry for Model<SPIN, 3, R> {
         convert_magnetic(result, effective_operations, parameters.external_fields)
     }
 
-    fn irreducible_kmesh(
+    /// Reduce a structural/non-magnetic mesh.
+    ///
+    /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`]; use
+    /// `cryspglib::stabilized_reciprocal_mesh` directly for a shifted
+    /// (Monkhorst-Pack) mesh. `time_reversal=true` is an explicit assertion
+    /// about the Hamiltonian; for magnetic order use
+    /// [`Self::magnetic_irreducible_kmesh`] with site moments.
+    pub fn irreducible_kmesh(
         &self,
         mesh: [i32; 3],
         time_reversal: bool,
@@ -639,7 +602,11 @@ impl<const SPIN: bool, R: RMatrixData> CrystalSymmetry for Model<SPIN, 3, R> {
         convert_mesh(raw, mesh)
     }
 
-    fn magnetic_irreducible_kmesh(
+    /// Mesh reduced by the magnetic operations detected from explicit site
+    /// moments, including anti-unitary operations and external-field context.
+    ///
+    /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`].
+    pub fn magnetic_irreducible_kmesh(
         &self,
         moments: &[[f64; 3]],
         mesh: [i32; 3],
@@ -702,7 +669,10 @@ impl<const SPIN: bool, R: RMatrixData> CrystalSymmetry for Model<SPIN, 3, R> {
         )
     }
 
-    fn magnetic_irreducible_kmesh_from_atoms(
+    /// Reduce a mesh by magnetic moments stored directly on the Atoms.
+    ///
+    /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`].
+    pub fn magnetic_irreducible_kmesh_from_atoms(
         &self,
         mesh: [i32; 3],
         parameters: &SymmetryParameters,
@@ -1026,7 +996,7 @@ mod tests {
     fn simple_cubic() -> Model<false, 3> {
         // Symmetry acts on the atom; orbital centres may be displaced and are
         // only a soft validate() warning now.
-        Model::tb_model(
+        Model::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -1346,7 +1316,7 @@ mod tests {
     #[test]
     fn missing_atoms_and_bad_moments_are_errors() {
         let orbital_only =
-            Model::<false, 3>::tb_model(Array2::eye(3), array![[0.0, 0.0, 0.0]], Some(Vec::new()))
+            Model::<false, 3>::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], Some(Vec::new()))
                 .unwrap();
         assert!(matches!(
             orbital_only.crystal_symmetry(&SymmetryParameters::default()),

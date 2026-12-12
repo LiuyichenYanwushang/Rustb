@@ -801,7 +801,7 @@ fn invert3(matrix: &Array2<f64>) -> Option<Array2<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Solve;
+    use crate::{Solve, at};
     use ndarray::array;
     use std::path::PathBuf;
 
@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(model.atoms[0].position().to_vec(), vec![0.25, 0.25, 0.0]);
         assert_eq!(model.hamR.row(0).to_vec(), vec![0, 0, 0]);
         for q in [0.125, 0.25, 0.37] {
-            let actual = model.solve_band_onek(&array![q, 0.0, 0.0]).unwrap();
+            let actual = model.energies(at(&array![q, 0.0, 0.0])).unwrap();
             let expected = 4.0 * 0.01 / 2.0 * (1.0 - (std::f64::consts::TAU * q).cos());
             assert!((actual[0] - expected).abs() < 1e-12);
         }
@@ -1064,7 +1064,7 @@ mod tests {
             assert!((magnon.ham[[0, 3 + component, component]] + 0.01).abs() < 1e-12);
         }
         let bands = magnon
-            .solve_band_onek(&array![0.0, 0.0, 0.0])
+            .energies(at(&array![0.0, 0.0, 0.0]))
             .expect("dimer should be a stable antiferromagnetic reference");
         println!("dimer bands (eV) = {bands:?}");
         assert_eq!(bands.len(), 2);

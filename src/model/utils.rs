@@ -9,8 +9,8 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 0, &array![1, 0], None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 0, &array![1, 0], None)?;
 //!
 //! // Index of the R = (0, 0) block; unknown vectors return None.
 //! let origin = find_R(&model.hamR, &array![0, 0]);

@@ -1,13 +1,9 @@
 //! Piecewise-linear high-symmetry paths.
 //!
 //! [`Kpath`] is implemented by [`crate::Model`], [`crate::CollinearModel`],
-//! [`crate::Magnon`] and [`crate::SurfGreen`]. The sampler validates the node
-//! coordinates, retains every node exactly (including
-//! nodes that border very short segments) and returns
-//!
-//! - the sampled k-points, shape `(nk, DIM)`,
-//! - the cumulative Cartesian reciprocal distance, shape `(nk,)`,
-//! - the distance at each requested node, shape `(path.nrows(),)`.
+//! [`crate::Magnon`], [`crate::MagnonSambe`] and [`crate::SurfGreen`]. The
+//! sampler validates the node coordinates and retains every node exactly in
+//! the returned [`KPath`], including nodes that border very short segments.
 //!
 //! Distances omit the `2*pi` factor and use the object's reciprocal-lattice
 //! metric. Invalid coordinates, fewer samples than nodes and singular lattices
@@ -20,18 +16,17 @@
 //! use Rustb::*;
 //!
 //! # fn main() -> Result<()> {
-//! let model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None)?;
-//! let path = arr2(&[[0.0], [0.5], [0.0]]);
-//!
-//! let (k_points, distance, node_distance) = model.k_path(&path, 101)?;
-//! assert_eq!(k_points.nrows(), 101);
-//! assert_eq!(distance.len(), 101);
-//! assert_eq!(node_distance.len(), 3);
-//! assert_eq!(distance[0], 0.0);
-//! assert!(distance.iter().zip(distance.iter().skip(1)).all(|(a, b)| a <= b));
+//! let model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None)?;
+//! let nodes = arr2(&[[0.0], [0.5], [0.0]]);
+//! let path = model.kpath(&nodes, 101)?;
+//! assert_eq!(path.points.nrows(), 101);
+//! assert_eq!(path.distance.len(), 101);
+//! assert_eq!(path.nodes, array![0.0, 0.5, 1.0]);
+//! assert_eq!(path.distance[0], 0.0);
+//! assert!(path.distance.windows(2).into_iter().all(|w| w[0] <= w[1]));
 //!
 //! // The sampled path feeds the ordinary solvers.
-//! let bands = model.solve_band_all_parallel(&k_points)?;
+//! let bands = model.energies(on(&path).parallel())?;
 //! assert_eq!(bands.dim(), (101, model.nsta()));
 //! # Ok(())
 //! # }
@@ -43,35 +38,81 @@ use crate::error::{Result, TbError};
 use ndarray::prelude::*;
 use ndarray_linalg::Inverse;
 
+/// A sampled path and the horizontal coordinates for a band plot.
+/// Pass `&path` directly to [`crate::on`] to borrow the sampled points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KPath {
+    /// Fractional reciprocal coordinates, shape `(nk, DIM)`.
+    pub points: Array2<f64>,
+    /// Cumulative Cartesian reciprocal distance at each sample, omitting `2π`.
+    pub distance: Array1<f64>,
+    /// Distances at the requested nodes, in input order (not row indices).
+    pub nodes: Array1<f64>,
+    // Retain the exact node rows for resampling in the primitive metric during unfolding.
+    pub(crate) node_indices: Vec<usize>,
+    // Preserve the original metric through a forward supercell transformation.
+    pub(crate) lattice: Array2<f64>,
+}
+
+impl std::ops::Deref for KPath {
+    type Target = Array2<f64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.points
+    }
+}
+
+impl KPath {
+    // Public arrays may have been replaced since construction. The private
+    // indices are strictly increasing, so checking the last one bounds all.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.node_indices.last().copied() != self.points.nrows().checked_sub(1)
+            || self.distance.len() != self.points.nrows()
+            || self.nodes.len() != self.node_indices.len()
+            || self.points.ncols() != self.lattice.nrows()
+            || self
+                .points
+                .iter()
+                .chain(&self.distance)
+                .chain(&self.nodes)
+                .any(|x| !x.is_finite())
+            || self.distance[0] != 0.0
+            || self.distance.windows(2).into_iter().any(|w| w[0] > w[1])
+            || self
+                .node_indices
+                .iter()
+                .zip(&self.nodes)
+                .any(|(&i, &x)| self.distance[i] != x)
+        {
+            return Err(TbError::Other(
+                "inconsistent or nonfinite sampled k-path".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn node_coordinates(&self) -> Result<Array2<f64>> {
+        self.validate()?;
+        Ok(self.points.select(Axis(0), &self.node_indices))
+    }
+}
+
+/// Sample paths using a model's reciprocal-lattice metric.
 pub trait Kpath {
-    //! Generate high symmetry path from high symmetry points, plot band structure
-    /// Sample a piecewise-linear path, including every node exactly.
-    /// Distances use reciprocal-lattice units without a `2*pi` factor.
-    /// Requires at least two distinct consecutive nodes and `nk >= path.nrows()`.
+    /// Include every node exactly, with distances omitting the `2π` factor.
+    /// Requires at least two nodes, distinct consecutive nodes, and `nk >= path.nrows()`.
     /// Returns an error for invalid coordinates, lattice geometry, or output sizes.
-    fn k_path(
-        &self,
-        path: &Array2<f64>,
-        nk: usize,
-    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)>;
+    fn kpath(&self, path: &Array2<f64>, nk: usize) -> Result<KPath>;
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Kpath for Model<SPIN, DIM, R> {
-    fn k_path(
-        &self,
-        path: &Array2<f64>,
-        nk: usize,
-    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
+    fn kpath(&self, path: &Array2<f64>, nk: usize) -> Result<KPath> {
         interpolate_k_path(&self.lat, DIM, path, nk)
     }
 }
 
 impl<const DIM: usize, R: RMatrixData> Kpath for crate::CollinearModel<DIM, R> {
-    fn k_path(
-        &self,
-        path: &Array2<f64>,
-        nk: usize,
-    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
+    fn kpath(&self, path: &Array2<f64>, nk: usize) -> Result<KPath> {
         interpolate_k_path(self.lat(), DIM, path, nk)
     }
 }
@@ -83,7 +124,7 @@ pub(crate) fn interpolate_k_path(
     dim: usize,
     path: &Array2<f64>,
     nk: usize,
-) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
+) -> Result<KPath> {
     if dim == 0 {
         return Err(TbError::ZeroDimKPathError);
     }
@@ -96,21 +137,21 @@ pub(crate) fn interpolate_k_path(
     }
     if n_node < 2 || nk < n_node {
         return Err(TbError::Other(
-            "k_path requires at least two nodes and at least one sample per node".into(),
+            "kpath requires at least two nodes and at least one sample per node".into(),
         ));
     }
     if path.iter().any(|x| !x.is_finite()) {
-        return Err(TbError::Other("k_path requires finite coordinates".into()));
+        return Err(TbError::Other("kpath requires finite coordinates".into()));
     }
     nk.checked_mul(dim)
         .and_then(|n| n.checked_mul(size_of::<f64>()))
         .filter(|&bytes| bytes <= isize::MAX as usize)
         .ok_or_else(|| {
-            TbError::Other("k_path output size exceeds the addressable array size".into())
+            TbError::Other("kpath output size exceeds the addressable array size".into())
         })?;
     if lat.dim() != (dim, dim) || lat.iter().any(|x| !x.is_finite()) {
         return Err(TbError::Other(
-            "k_path requires a finite square lattice matching the model dimension".into(),
+            "kpath requires a finite square lattice matching the model dimension".into(),
         ));
     }
     let k_metric = (lat.dot(&lat.t())).inv().map_err(TbError::Linalg)?;
@@ -121,13 +162,13 @@ pub(crate) fn interpolate_k_path(
         let dklen: f64 = dk.dot(&a).sqrt();
         if !dklen.is_finite() || dklen <= 0.0 {
             return Err(TbError::Other(
-                "k_path requires distinct consecutive nodes and a finite reciprocal metric".into(),
+                "kpath requires distinct consecutive nodes and a finite reciprocal metric".into(),
             ));
         }
         k_node[[n]] = k_node[[n - 1]] + dklen;
     }
     if !k_node[n_node - 1].is_finite() {
-        return Err(TbError::Other("k_path length is not finite".into()));
+        return Err(TbError::Other("kpath length is not finite".into()));
     }
     let mut node_index: Vec<usize> = vec![0];
     for n in 1..n_node - 1 {
@@ -149,15 +190,24 @@ pub(crate) fn interpolate_k_path(
         let kd_f = k_node[[n]];
         let k_i = path.row(n - 1);
         let k_f = path.row(n);
-        for j in n_i..n_f + 1 {
-            let frac: f64 = ((j - n_i) as f64) / ((n_f - n_i) as f64);
-            k_dist[[j]] = kd_i + frac * (kd_f - kd_i);
-            k_vec
-                .row_mut(j)
-                .assign(&((1.0 - frac) * k_i.to_owned() + frac * k_f.to_owned()));
+        for j in n_i + 1..n_f {
+            let frac = (j - n_i) as f64 / (n_f - n_i) as f64;
+            k_dist[j] = kd_i + frac * (kd_f - kd_i);
+            ndarray::Zip::from(k_vec.row_mut(j))
+                .and(k_i)
+                .and(k_f)
+                .for_each(|x, &start, &end| *x = (1.0 - frac) * start + frac * end);
         }
+        k_dist[n_f] = kd_f;
+        k_vec.row_mut(n_f).assign(&k_f);
     }
-    Ok((k_vec, k_dist, k_node))
+    Ok(KPath {
+        points: k_vec,
+        distance: k_dist,
+        nodes: k_node,
+        node_indices: node_index,
+        lattice: lat.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -166,20 +216,20 @@ mod tests {
 
     #[test]
     fn k_path_rejects_invalid_sampling_and_coordinates() {
-        let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
         for path in [
             Array2::zeros((0, 1)),
             array![[0.0]],
             array![[0.0], [0.0]],
             array![[0.0], [f64::NAN]],
         ] {
-            assert!(model.k_path(&path, 10).is_err());
+            assert!(model.kpath(&path, 10).is_err());
         }
         for nk in [0, 1, usize::MAX] {
-            assert!(model.k_path(&array![[0.0], [1.0]], nk).is_err());
+            assert!(model.kpath(&array![[0.0], [1.0]], nk).is_err());
         }
         assert!(matches!(
-            model.k_path(&array![[0.0, 0.0], [1.0, 0.0]], 2),
+            model.kpath(&array![[0.0, 0.0], [1.0, 0.0]], 2),
             Err(TbError::PathLengthMismatch {
                 expected: 1,
                 actual: 2
@@ -193,16 +243,24 @@ mod tests {
             Array2::eye(2),
         ] {
             model.lat = lat;
-            assert!(model.k_path(&array![[0.0], [1.0]], 2).is_err());
+            assert!(model.kpath(&array![[0.0], [1.0]], 2).is_err());
         }
     }
 
     #[test]
     fn k_path_keeps_short_segments_and_reciprocal_distance_convention() {
-        let model = Model::<false, 1>::tb_model(array![[2.0]], array![[0.0]], None).unwrap();
+        let model = Model::<false, 1>::new(array![[2.0]], array![[0.0]], None).unwrap();
         let path = array![[0.0], [1e-9], [1.0], [0.0]];
         for nk in [4, 11] {
-            let (points, distances, nodes) = model.k_path(&path, nk).unwrap();
+            let sampled = model.kpath(&path, nk).unwrap();
+            assert_eq!(sampled.node_coordinates().unwrap(), path);
+            assert_eq!(crate::on(&sampled).points.as_ptr(), sampled.points.as_ptr());
+            let KPath {
+                points,
+                distance: distances,
+                nodes,
+                ..
+            } = sampled;
             assert_eq!(points.dim(), (nk, 1));
             assert!(points.iter().chain(distances.iter()).all(|x| x.is_finite()));
             for p in path.column(0) {
@@ -234,12 +292,17 @@ mod tests {
             array![[2.0, 0.0], [1.0, 3.0]],
             Array2::from_shape_vec((2, 2).f(), vec![2.0, 1.0, 0.0, 3.0]).unwrap(),
         ] {
-            let model = Model::<false, 2>::tb_model(lat, array![[0.0, 0.0]], None).unwrap();
+            let model = Model::<false, 2>::new(lat, array![[0.0, 0.0]], None).unwrap();
             for path in [
                 array![[0.0, 0.0], [0.0, 3.0], [4.0, 5.0]],
                 Array2::from_shape_vec((3, 2).f(), vec![0.0, 0.0, 4.0, 0.0, 3.0, 5.0]).unwrap(),
             ] {
-                let (points, distances, nodes) = model.k_path(&path, 8).unwrap();
+                let KPath {
+                    points,
+                    distance: distances,
+                    nodes,
+                    ..
+                } = model.kpath(&path, 8).unwrap();
                 assert!((&points - &expected_points).iter().all(|x| x.abs() < 1e-14));
                 assert!(
                     (&distances - &expected_distances)

@@ -70,7 +70,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// stores the `n`-th Fourier coefficient of the Peierls-dressed hopping from
     /// state `j` at cell `R = hamR[i_r]` to state `i` at the origin. The
     /// cache is consumed by the real-space constructors. For a k-mesh, build
-    /// `floquet_model` once and reuse its ordinary Hamiltonian and band solvers.
+    /// `model.driven(drive).sambe(trunc)?` once and reuse its ordinary solvers.
     ///
     /// When `drive.modes` is empty (static limit), the zero-frequency block is
     /// set to the original `ham` directly.

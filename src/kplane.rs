@@ -1,35 +1,84 @@
 //! k-plane generation for Fermi surface calculations.
 //!
-//! Provides [`gen_kplane`] for generating a uniform 2D grid of k-points spanning
-//! a plane in reciprocal space, defined by an origin and two spanning vectors.
+//! [`KPlane`] and [`gen_kplane`] sample a uniform 2D grid defined by a
+//! fractional reciprocal origin and two spanning vectors.
 //!
 //! # Examples
 //!
 //! ```rust
-//! use ndarray::{arr1, array, Array2};
+//! use ndarray::{array, Array2};
 //! use Rustb::*;
 //!
 //! # fn main() -> Result<()> {
-//! let origin = arr1(&[0.0, 0.0, 0.0]);
-//! let v1 = arr1(&[0.5, 0.0, 0.0]);
-//! let v2 = arr1(&[0.0, 0.5, 0.0]);
-//! let plane = gen_kplane(&origin, &v1, &v2, 11, 11)?;
+//! let origin = [0.0, 0.0, 0.0];
+//! let v1 = [0.5, 0.0, 0.0];
+//! let v2 = [0.0, 0.5, 0.0];
+//! let plane = KPlane::new(origin, v1, v2, [11, 11])?;
 //! assert_eq!(plane.dim(), (121, 3));
 //!
-//! // The same grid can feed a 3D model or a Fermi-surface plane plot.
-//! let model = Model::<false, 3>::tb_model(
-//!     Array2::eye(3),
-//!     array![[0.0, 0.0, 0.0]],
-//!     None,
-//! )?;
-//! let bands = model.solve_band_all_parallel(&plane)?;
+//! let model = Model::<false, 3>::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], None)?;
+//! let bands = model.energies(on(&plane).parallel())?;
 //! assert_eq!(bands.dim(), (121, 1));
 //! # Ok(())
 //! # }
 //! ```
 
 use crate::error::{Result, TbError};
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, arr1};
+
+/// Uniform sampling of a reciprocal-space plane in `DIM` dimensions.
+/// The **first** vector varies fastest, as in [`gen_kplane`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct KPlane<const DIM: usize> {
+    shape: [usize; 2],
+    points: Array2<f64>,
+    // Differences of samples can lose a narrow plane's orientation when
+    // the origin is large compared to its spans.
+    pub(crate) spans: [[f64; DIM]; 2],
+}
+
+impl<const DIM: usize> KPlane<DIM> {
+    /// Sample `origin + (i / n1) * vec1 + (j / n2) * vec2` for `shape = [n1, n2]`.
+    /// Upper edges are excluded. Dimensions and counts must be positive, and
+    /// coordinates must be finite.
+    pub fn new(
+        origin: [f64; DIM],
+        vec1: [f64; DIM],
+        vec2: [f64; DIM],
+        shape: [usize; 2],
+    ) -> Result<Self> {
+        let points = gen_kplane(
+            &arr1(&origin),
+            &arr1(&vec1),
+            &arr1(&vec2),
+            shape[0],
+            shape[1],
+        )?;
+        Ok(Self {
+            shape,
+            points,
+            spans: [vec1, vec2],
+        })
+    }
+
+    /// Point counts along the two spanning vectors.
+    pub fn shape(&self) -> &[usize; 2] {
+        &self.shape
+    }
+
+    /// Borrow the `(n1 * n2, DIM)` matrix, also accepted by [`crate::on`].
+    pub fn points(&self) -> &Array2<f64> {
+        &self.points
+    }
+}
+
+impl<const DIM: usize> std::ops::Deref for KPlane<DIM> {
+    type Target = Array2<f64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.points
+    }
+}
 
 /// Generate k-points on a plane in reciprocal space.
 ///
@@ -107,7 +156,11 @@ pub fn gen_kplane(
             let ti = i as f64 / n1_f;
             let tj = j as f64 / n2_f;
             for d in 0..dim {
-                kvec[[idx, d]] = origin[d] + ti * vec1[d] + tj * vec2[d];
+                let x = origin[d] + ti * vec1[d] + tj * vec2[d];
+                if !x.is_finite() {
+                    return Err(TbError::Other("k-plane coordinate overflow".into()));
+                }
+                kvec[[idx, d]] = x;
             }
         }
     }
@@ -118,7 +171,32 @@ pub fn gen_kplane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::arr1;
+    use ndarray::array;
+
+    #[test]
+    fn typed_plane_borrows_points_in_first_vector_fastest_order() {
+        let plane = KPlane::new([1.0, 2.0], [2.0, 0.0], [0.0, -3.0], [2, 3]).unwrap();
+        assert_eq!(plane.shape(), &[2, 3]);
+        assert_eq!(
+            plane.points(),
+            &array![
+                [1.0, 2.0],
+                [2.0, 2.0],
+                [1.0, 1.0],
+                [2.0, 1.0],
+                [1.0, 0.0],
+                [2.0, 0.0]
+            ]
+        );
+        assert_eq!(crate::on(&plane).points.as_ptr(), plane.points().as_ptr());
+        assert!(KPlane::new([], [], [], [1, 2]).is_err());
+        for shape in [[2, 0], [usize::MAX, 2]] {
+            assert!(KPlane::new([0.; 2], [1., 0.], [0., 1.], shape).is_err());
+        }
+        for x in [f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(KPlane::new([x, 0.], [x, 0.], [0., 1.], [2, 2]).is_err());
+        }
+    }
 
     #[test]
     fn test_gen_kplane_2d() {

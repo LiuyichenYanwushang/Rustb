@@ -1,7 +1,4 @@
-use crate::Solve;
-use crate::TbError;
-use crate::floquet::{FloquetDrive, LightMode};
-use crate::magnon::Magnon;
+use crate::{Floquet, FloquetDrive, LightMode, Magnon, Solve, TbError, at};
 use ndarray::{Array3, array};
 use num_complex::Complex;
 use std::f64::consts::TAU;
@@ -74,7 +71,7 @@ fn superexchange_projects_each_bond_and_is_even_under_time_reversal() {
                 .num_threads(threads)
                 .build()
                 .unwrap()
-                .install(|| magnon.floquet_superexchange(&drive, u, cut).unwrap())
+                .install(|| magnon.driven(&drive).superexchange(u, cut).unwrap())
         };
         let dressed = run(1);
         assert_eq!(dressed.ham, run(4).ham);
@@ -138,16 +135,16 @@ fn superexchange_chain_spectrum_and_active_resonance() {
     let drive = FloquetDrive::with_modes(omega, vec![LightMode::new(1, array![amp.into()])]);
     // U=W is allowed when the resonant sideband is outside the retained window.
     for (u, cut) in [(4.0, 3), (omega, 0)] {
-        let dressed = magnon.floquet_superexchange(&drive, u, cut).unwrap();
+        let dressed = magnon.driven(&drive).superexchange(u, cut).unwrap();
         let factor = oracle_factor(u, omega, cut, |theta| amp * theta.cos());
         for q in [0.0, 0.125, 0.37, 0.5] {
             let want = 4.0 * j * factor * (1.0 - (TAU * q).cos()) / spin;
-            let got = dressed.solve_band_onek(&array![q]).unwrap()[0];
+            let got = dressed.energies(at(&array![q])).unwrap()[0];
             assert!((got - want).abs() < 2e-12, "q={q}: {got} != {want}");
         }
     }
     assert!(matches!(
-        magnon.floquet_superexchange(&drive, omega, 1),
+        magnon.driven(&drive).superexchange(omega, 1),
         Err(TbError::InvalidMagnonInvariant {
             invariant: "nonresonant_charge_state",
             ..
@@ -161,7 +158,7 @@ fn superexchange_chain_spectrum_and_active_resonance() {
         vec![static_phase],
     ] {
         let drive = FloquetDrive::with_modes(omega, modes);
-        let dressed = magnon.floquet_superexchange(&drive, omega, 1).unwrap();
+        let dressed = magnon.driven(&drive).superexchange(omega, 1).unwrap();
         assert_eq!(dressed.ham, magnon.ham);
     }
 
@@ -180,12 +177,10 @@ fn superexchange_chain_spectrum_and_active_resonance() {
             ],
         );
         assert_eq!(
+            magnon.driven(&grouped).superexchange(omega, 4).unwrap().ham,
             magnon
-                .floquet_superexchange(&grouped, omega, 4)
-                .unwrap()
-                .ham,
-            magnon
-                .floquet_superexchange(&only_second, omega, 4)
+                .driven(&only_second)
+                .superexchange(omega, 4)
                 .unwrap()
                 .ham
         );
@@ -200,7 +195,7 @@ fn superexchange_chain_spectrum_and_active_resonance() {
             .collect(),
     );
     assert!(matches!(
-        magnon.floquet_superexchange(&residual_drive, omega, 1),
+        magnon.driven(&residual_drive).superexchange(omega, 1),
         Err(TbError::InvalidMagnonInvariant {
             invariant: "nonresonant_charge_state",
             ..
@@ -213,7 +208,7 @@ fn superexchange_chain_spectrum_and_active_resonance() {
             magnon.ham[[r, a, a]] = j;
         }
     }
-    let dressed_trace = magnon.floquet_superexchange(&drive, 4.0, 3).unwrap();
+    let dressed_trace = magnon.driven(&drive).superexchange(4.0, 3).unwrap();
     let factor = oracle_factor(4.0, omega, 3, |theta| amp * theta.cos());
     let want = small * (1.0 + (factor - 1.0) / 3.0);
     assert!((dressed_trace.ham[[1, 1, 1]] / want - 1.0).abs() < 2e-14);
@@ -227,7 +222,7 @@ fn superexchange_chain_spectrum_and_active_resonance() {
         10.0,
         vec![LightMode::new(1, array![2.404825557695773.into()])],
     );
-    let suppressed = magnon.floquet_superexchange(&suppress, 1.0, 12).unwrap();
+    let suppressed = magnon.driven(&suppress).superexchange(1.0, 12).unwrap();
     assert!((suppressed.ham[[1, 0, 0]] + 0.6472694781).abs() < 1e-8);
     assert_eq!(suppressed.ham[[1, 0, 0]], suppressed.ham[[2, 0, 0]]);
 
@@ -235,18 +230,18 @@ fn superexchange_chain_spectrum_and_active_resonance() {
         magnon.ham[[1, a, a]] = j;
         magnon.ham[[2, a, a]] = j + if a < 2 { 0.9e-6 } else { -0.9e-6 };
     }
-    let mixed = magnon.floquet_superexchange(&drive, 4.0, 3).unwrap();
+    let mixed = magnon.driven(&drive).superexchange(4.0, 3).unwrap();
     for a in 0..3 {
         assert_eq!(mixed.ham[[1, a, a]], mixed.ham[[2, a, a]]);
     }
     // Averaging removes a reciprocity residual, not the physical mean anisotropy.
     assert!((mixed.ham[[1, 0, 0]] - mixed.ham[[1, 2, 2]] - 0.9e-6).abs() < 1e-15);
 
-    let dressed = magnon.floquet_superexchange(&drive, 4.0, 3).unwrap();
+    let dressed = magnon.driven(&drive).superexchange(4.0, 3).unwrap();
     // Translating the only site by an integer cannot change its intercell bonds.
     magnon.orb[[0, 0]] = (1_u64 << 53) as f64;
     assert_eq!(
-        magnon.floquet_superexchange(&drive, 4.0, 3).unwrap().ham,
+        magnon.driven(&drive).superexchange(4.0, 3).unwrap().ham,
         dressed.ham
     );
 }

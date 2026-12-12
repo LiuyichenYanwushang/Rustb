@@ -3,7 +3,7 @@ use gnuplot::AxesCommon;
 use gnuplot::{Color, Figure, Fix, LineStyle, Major, Solid};
 use ndarray::linalg::kron;
 use ndarray::*;
-use ndarray_linalg::*;
+use ndarray_linalg::Determinant;
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -12,7 +12,7 @@ use std::fs::create_dir_all;
 use std::io::{BufWriter, Write};
 use std::ops::MulAssign;
 use std::str::FromStr;
-fn main() {
+fn main() -> Rustb::Result<()> {
     let li = Complex::i();
     let zero_energy: f64 = 0.;
     let lat = array![[3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 40.0]];
@@ -20,26 +20,24 @@ fn main() {
     let spin = false;
     let atom = orb.clone();
     let atom_list = vec![1];
-    let mut model_1 = Model::<false>::tb_model(lat, orb, None).unwrap();
+    let mut model_1 = Model::<false>::new(lat, orb, None)?;
     let t1 = -2.0 + 0.0 * li;
     let t2 = -1.5 + 0.0 * li;
-    let J = 1.0;
-    //model.set_onsite(&array![J],3);
-    model_1.add_hop(t1, 0, 0, &array![-1, 0, 0], None);
-    model_1.add_hop(t2, 0, 0, &array![0, -1, 0], None);
+    // Apply the spin splitting only after combining the two spinless layers.
+    model_1.add_hop(t1, 0, 0, &array![-1, 0, 0], None)?;
+    model_1.add_hop(t2, 0, 0, &array![0, -1, 0], None)?;
 
     let lat = array![[4.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 40.0]];
     let orb = array![[0.0, 0.0, 0.5]];
     let spin = false;
     let atom = orb.clone();
     let atom_list = vec![1];
-    let mut model_2 = Model::<false>::tb_model(lat, orb, None).unwrap();
+    let mut model_2 = Model::<false>::new(lat, orb, None)?;
     let t1 = -2.0 + 0.0 * li;
     let t2 = -1.5 + 0.0 * li;
     let J = 1.0;
-    //model.set_onsite(&array![J],3);
-    model_2.add_hop(t2, 0, 0, &array![-1, 0, 0], None);
-    model_2.add_hop(t1, 0, 0, &array![0, -1, 0], None);
+    model_2.add_hop(t2, 0, 0, &array![-1, 0, 0], None)?;
+    model_2.add_hop(t1, 0, 0, &array![0, -1, 0], None)?;
 
     let path = [
         [0.0, 0.0, 0.0],
@@ -56,8 +54,8 @@ fn main() {
 
     let U1 = array![[4.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 1.0]];
     let U2 = array![[3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 1.0]];
-    let model_1 = model_1.make_supercell(&U1).unwrap();
-    let model_2 = model_2.make_supercell(&U2).unwrap();
+    let model_1 = model_1.make_supercell(&U1)?;
+    let model_2 = model_2.make_supercell(&U2)?;
     let orb = concatenate![Axis(0), model_1.orb, model_2.orb];
     let mut atom = model_1.atoms.clone();
     let mut added_atom = model_2.atoms.clone();
@@ -69,14 +67,13 @@ fn main() {
         [0.0, 0.0, 1.0]
     ];
     let lat = U0.dot(&model_1.lat);
-    let mut new_model =
-        Model::<true>::tb_model(lat.clone(), orb.clone(), Some(atom.clone())).unwrap();
+    let mut new_model = Model::<true>::new(lat.clone(), orb.clone(), Some(atom.clone()))?;
     let mut onsite = Array1::zeros(new_model.norb());
     for i in 0..model_1.norb() {
         onsite[[i]] = J;
         onsite[[i + model_1.norb()]] = -J;
     }
-    new_model.set_onsite(&onsite, SpinDirection::Z);
+    new_model.set_onsite(&onsite, SpinDirection::Z)?;
     for i in 0..model_1.norb() {
         for j in 0..model_1.norb() {
             for (r1, R1) in model_1.hamR.axis_iter(Axis(0)).enumerate() {
@@ -84,7 +81,7 @@ fn main() {
                     continue;
                 }
                 let t1 = model_1.ham[[r1, i, j]];
-                new_model.add_hop(t1, i, j, &R1.to_owned(), None);
+                new_model.add_hop(t1, i, j, &R1.to_owned(), None)?;
             }
             for (r2, R2) in model_2.hamR.axis_iter(Axis(0)).enumerate() {
                 if r2 == 0 && i > j {
@@ -97,25 +94,24 @@ fn main() {
                     j + model_1.norb(),
                     &R2.to_owned(),
                     None,
-                );
+                )?;
             }
         }
     }
-    new_model
-        .show_band(&path, &label, nk, "target/example-output/alter_twist")
-        .expect("example output failed");
+    let kpath = new_model.kpath(&path, nk)?;
+    let bands = new_model.energies(on(&kpath).parallel())?;
+    plot::bands(&kpath, &bands, &label, "target/example-output/alter_twist")?;
 
-    let (evec, eval) = new_model.solve_onek(&array![0.0, 0.0, 0.0]).unwrap();
-    println!("{}", evec);
+    let states = new_model.eigenpairs(at(&array![0.0, 0.0, 0.0]))?;
+    println!("{}", states.energies);
 
-    let mut model_up =
-        Model::<false>::tb_model(lat.clone(), orb.clone(), Some(atom.clone())).unwrap();
+    let mut model_up = Model::<false>::new(lat.clone(), orb.clone(), Some(atom.clone()))?;
     let mut onsite = Array1::zeros(model_up.norb());
     for i in 0..model_1.norb() {
         onsite[[i]] = J;
         onsite[[i + model_1.norb()]] = -J;
     }
-    model_up.set_onsite(&onsite, None);
+    model_up.set_onsite(&onsite, None)?;
     for i in 0..model_1.norb() {
         for j in 0..model_1.norb() {
             for (r1, R1) in model_1.hamR.axis_iter(Axis(0)).enumerate() {
@@ -123,7 +119,7 @@ fn main() {
                     continue;
                 }
                 let t1 = model_1.ham[[r1, i, j]];
-                model_up.add_hop(t1, i, j, &R1.to_owned(), None);
+                model_up.add_hop(t1, i, j, &R1.to_owned(), None)?;
             }
             for (r2, R2) in model_2.hamR.axis_iter(Axis(0)).enumerate() {
                 if r2 == 0 && i > j {
@@ -136,17 +132,17 @@ fn main() {
                     j + model_1.norb(),
                     &R2.to_owned(),
                     None,
-                );
+                )?;
             }
         }
     }
-    let mut model_dn = Model::<false>::tb_model(lat, orb, Some(atom)).unwrap();
+    let mut model_dn = Model::<false>::new(lat, orb, Some(atom))?;
     let mut onsite = Array1::zeros(model_dn.norb());
     for i in 0..model_1.norb() {
         onsite[[i]] = J;
         onsite[[i + model_1.norb()]] = -J;
     }
-    model_dn.set_onsite(&(-onsite), None);
+    model_dn.set_onsite(&(-onsite), None)?;
     for i in 0..model_1.norb() {
         for j in 0..model_1.norb() {
             for (r1, R1) in model_1.hamR.axis_iter(Axis(0)).enumerate() {
@@ -154,7 +150,7 @@ fn main() {
                     continue;
                 }
                 let t1 = model_1.ham[[r1, i, j]];
-                model_dn.add_hop(t1, i, j, &R1.to_owned(), None);
+                model_dn.add_hop(t1, i, j, &R1.to_owned(), None)?;
             }
             for (r2, R2) in model_2.hamR.axis_iter(Axis(0)).enumerate() {
                 if r2 == 0 && i > j {
@@ -167,17 +163,18 @@ fn main() {
                     j + model_1.norb(),
                     &R2.to_owned(),
                     None,
-                );
+                )?;
             }
         }
     }
-    let (k_vec, k_dist, k_node) = model_up.k_path(&path, nk).unwrap();
-    let band_up = model_up.solve_band_all_parallel(&k_vec).unwrap();
-    let band_dn = model_dn.solve_band_all_parallel(&k_vec).unwrap();
+    let kpath = model_up.kpath(&path, nk)?;
+    let band_up = model_up.energies(on(&kpath).parallel())?;
+    let band_dn = model_dn.energies(on(&kpath).parallel())?;
+    let k_node = &kpath.nodes;
     let name = String::from_str("target/example-output/alter_twist/band_alter").unwrap();
     create_dir_all(name.clone()).expect("can't creat the file");
     let mut fg = Figure::new();
-    let x: Vec<f64> = k_dist.to_vec();
+    let x: Vec<f64> = kpath.distance.to_vec();
     let axes = fg.axes2d();
     for i in 0..model_up.nsta() {
         let y: Vec<f64> = band_up.slice(s![.., i]).to_owned().to_vec();
@@ -214,9 +211,9 @@ fn main() {
     //检测收敛性
     for i in (100..600).step_by(100) {
         let k_mesh = arr1(&[i, i, 1]);
-        let cond_xx = conductivity(&new_model, &k_mesh, &dir_1, &dir_1, mu, None, eta);
-        let cond_xy = conductivity(&new_model, &k_mesh, &dir_1, &dir_2, mu, None, eta);
-        let cond_xyz = conductivity(&new_model, &k_mesh, &dir_1, &dir_2, mu, spin, eta);
+        let cond_xx = conductivity(&new_model, &k_mesh, &dir_1, &dir_1, mu, None, eta)?;
+        let cond_xy = conductivity(&new_model, &k_mesh, &dir_1, &dir_2, mu, None, eta)?;
+        let cond_xyz = conductivity(&new_model, &k_mesh, &dir_1, &dir_2, mu, spin, eta)?;
         println!("{},{},{},{}", i, cond_xx, cond_xy, cond_xyz);
     }
     let nk = 100;
@@ -228,11 +225,11 @@ fn main() {
         .map(|x| {
             let dir_1 = arr1(&[x.cos(), x.sin(), 0.0]);
             let dir_2 = arr1(&[-x.sin(), x.cos(), 0.0]);
-            let cond_xx = conductivity(&new_model, &k_mesh, &dir_1, &dir_1, mu, None, eta);
-            let cond_xy = conductivity(&new_model, &k_mesh, &dir_1, &dir_2, mu, spin, eta);
-            (cond_xx, cond_xy)
+            let cond_xx = conductivity(&new_model, &k_mesh, &dir_1, &dir_1, mu, None, eta)?;
+            let cond_xy = conductivity(&new_model, &k_mesh, &dir_1, &dir_2, mu, spin, eta)?;
+            Ok((cond_xx, cond_xy))
         })
-        .unzip();
+        .collect::<Rustb::Result<_>>()?;
     //let result=Array1::from_vec(result);
     let mut fg = Figure::new();
     let x: Vec<f64> = theta
@@ -370,6 +367,7 @@ fn main() {
         writer.write_all(b"\n").unwrap();
     }
     let _ = file;
+    Ok(())
 }
 
 fn conductivity_onek<const SPIN: bool>(
@@ -380,13 +378,12 @@ fn conductivity_onek<const SPIN: bool>(
     mu: f64,
     spin: Option<SpinDirection>,
     eta: f64,
-) -> f64 {
+) -> Rustb::Result<f64> {
     //!给定一个k点, 返回 $\Omega_n(\bm k)$
     //返回 $Omega_{n,\ap\bt}, \ve_{n\bm k}$
     let li: Complex<f64> = 1.0 * Complex::i();
-    let (band, evec) = model.solve_onek(&k_vec).unwrap();
-    let (mut v, hamk): (Array3<Complex<f64>>, Array2<Complex<f64>>) =
-        model.gen_v(k_vec, Gauge::Atom);
+    let (band, evec) = model.eigenpairs(at(k_vec))?.into_parts();
+    let (mut v, _) = model.velocity(at(k_vec), Gauge::Atom)?;
     let mut J: Array3<Complex<f64>> = v.clone();
     if SPIN {
         let mut X: Array2<Complex<f64>> = Array2::eye(model.nsta());
@@ -457,7 +454,7 @@ fn conductivity_onek<const SPIN: bool>(
     let A1 = A1.axis_iter(Axis(0));
     let A2 = A2.axis_iter(Axis(1));
     let omega_one = A1.zip(A2).map(|(x, y)| eta0 * x.dot(&y).re).sum();
-    omega_one
+    Ok(omega_one)
 }
 fn conductivity<const SPIN: bool>(
     model: &Model<SPIN>,
@@ -467,18 +464,15 @@ fn conductivity<const SPIN: bool>(
     mu: f64,
     spin: Option<SpinDirection>,
     eta: f64,
-) -> f64 {
-    let k_vec = gen_kmesh(&k_mesh).expect("Failed to generate k-mesh");
+) -> Rustb::Result<f64> {
+    let k_vec = gen_kmesh(k_mesh)?;
     let nk = k_vec.len_of(Axis(0));
     let omega: Vec<f64> = k_vec
         .axis_iter(Axis(0))
         .into_par_iter()
-        .map(|x| {
-            let omega_one = conductivity_onek(model, &x.to_owned(), &dir_1, &dir_2, mu, spin, eta);
-            omega_one
-        })
-        .collect();
+        .map(|x| conductivity_onek(model, &x.to_owned(), dir_1, dir_2, mu, spin, eta))
+        .collect::<Rustb::Result<_>>()?;
     let omega = arr1(&omega);
     let V = model.lat.det().unwrap();
-    omega.sum() / (nk as f64) * (2.0 * PI).powi(3) / V
+    Ok(omega.sum() / (nk as f64) * (2.0 * PI).powi(3) / V)
 }

@@ -1,32 +1,51 @@
-# Rustb 0.7 — Practical API Guide
+# Rustb 0.8.0 — Practical API Guide
 
-This guide follows the const-generic `Model<SPIN, DIM, R>` API in the current
-source tree. For mathematical definitions and complete error semantics, use the
-generated rustdoc.
+Start with a model, choose the points to sample, then ask for energies or
+states. For example, a chain with nearest-neighbour hopping `-1` eV has
+`E(k) = -2 cos(2πk)`:
 
-Canonical public modules are `Rustb::model::physics` (Bloch Hamiltonians and
-DOS) and `Rustb::model::utils` (lattice-vector lookup and array helpers).
-Doc-hidden `model_physics`/`model_utils` aliases remain under both
-`Rustb::model` and the crate root. The module reorganization does not move
-inherent `Model` methods or the root `find_R`/`remove_row`/`remove_col` imports.
-Berry phases and Wilson loops belong to `geometry`; Berry-curvature responses
-belong to `response`.
+```rust
+use ndarray::array;
+use Rustb::prelude::*;
+
+fn main() -> Rustb::Result<()> {
+    let mut chain = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None)?;
+    chain.set_hop(-1.0, 0, 0, &array![1], None)?;
+    let path = chain.kpath(&array![[0.0], [0.5]], 101)?;
+    let bands = chain.energies(on(&path).parallel())?;
+    assert_eq!(bands.dim(), (101, 1));
+    assert!((bands[[0, 0]] + 2.0).abs() < 1e-12);
+    let states = chain.eigenpairs(at(&path.points.row(100)))?;
+    assert!((states.energies[0] - 2.0).abs() < 1e-12);
+    Ok(())
+}
+```
+
+Use Rust 1.90 or newer and select [one BLAS/LAPACK backend](#blaslapack-backends).
+The remaining snippets are separate examples inside functions returning
+`Rustb::Result<()>`. They assume a model of the indicated dimension (usually
+2D), these imports, and any extra imports shown in that section:
+
+```rust
+use ndarray::{arr1, arr2, array, Array1, Array2};
+use num_complex::Complex;
+use Rustb::prelude::*;
+```
+
+The prelude brings `Solve`, `Kpath`, `CutModel`, `Floquet`, `RMatrixData` and
+`ToMagnon` into scope. For Brillouin-zone integrals use `model.response(&params)`;
+for a periodic drive use `model.driven(&drive)`. Both borrow their inputs.
+Use `Rustb::model::physics` for the Bloch Hamiltonian and DOS documentation,
+`Rustb::model::utils` for lattice-vector and array helpers (`find_R`,
+`remove_row`, `remove_col` are also at the crate root), `geometry` for Wilson
+loops and `response` for Berry-curvature responses. See rustdoc for complete
+mathematical definitions and error semantics.
 
 `Model::validate()` checks array shapes, finite Hamiltonian/position data,
 an invertible lattice, and atom/orbital references. Deserialization and
 high-level response/DOS entry points run these checks. It does not certify
 Hermiticity or every real-space support convention; directly editing public
 model fields still requires the caller to preserve those invariants.
-
-Most snippets below assume:
-
-```rust
-use ndarray::{arr1, arr2, array, Array1};
-use num_complex::Complex;
-use Rustb::*;
-```
-
-They are intended to run inside a function returning `Rustb::Result<()>`.
 
 ## 1. Model construction
 
@@ -38,7 +57,7 @@ They are intended to run inside a function returning `Rustb::Result<()>`.
 | `DIM: usize` | Real-space dimension, normally 1, 2, or 3 |
 | `R: RMatrixData` | `NoRMatrix` by default; `HasRMatrix` stores position matrix elements |
 
-For concrete `HasRMatrix`, `use Rustb::RMatrixData;` (or `use Rustb::*;`) keeps
+For concrete `HasRMatrix`, `use Rustb::RMatrixData;` (or the prelude) keeps
 `.select(axis, indices)` wrapper-preserving; without the trait in scope, deref
 calls ndarray's `select`, returning `Array4<Complex<f64>>`. For generic
 `R: RMatrixData`, selection returns `R`: Rustb's `HasRMatrix` wraps the selected
@@ -49,16 +68,21 @@ name is intentional.
 let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
 
-let spinless = Model::<false, 2>::tb_model(lat.clone(), orb.clone(), None)?;
-let spinful = Model::<true, 2>::tb_model(lat, orb, None)?;
+let spinless = Model::<false, 2>::new(lat.clone(), orb.clone(), None)?;
+let spinful = Model::<true, 2>::new(lat.clone(), orb, None)?;
+let centres = array![[0.0, 0.0], [0.5, 0.5],  // up
+                     [0.0, 0.1], [0.5, 0.4]]; // down
+let split = Model::<true, 2>::from_state_centres(lat, centres, None)?;
+assert_eq!((split.norb(), split.nsta()), (2, 4));
 ```
 
 `lat` is a square `DIM × DIM` matrix whose rows are real-space lattice
-vectors. `orb` holds one fractional centre per basis state: `norb` rows when
-spinless and `2 * norb` spin-major rows when spinful. `tb_model` therefore takes
-common centres and copies them; `tb_model_with_state_centres` takes all state
-rows so that up and down Wannier centres may differ. `norb()` still counts the
-paired orbital labels used by atoms and `orb_projection`. Symmetry and irrep
+vectors. `Model::new` takes `norb` fractional centres and copies them into
+both spin blocks when spinful. `Model::from_state_centres` takes all `nsta`
+rows, allowing up and down Wannier centres to differ. Use it when rebuilding
+from `model.orb`: that array already has one row per state (`2 * norb` in
+spin-major order when spinful). `norb()` counts the paired orbital labels
+used by atoms and `orb_projection`. `None` means no atom metadata. Symmetry and irrep
 bases additionally require both spin blocks of a paired slot to share one
 integer cell representative; a nonzero lattice-vector offset between them is
 rejected instead of analysed.
@@ -78,8 +102,9 @@ physically deduplicated storage. Use a common energy reference: there is no
 automatic alignment, band/phase tracking, or spin mixing. For coupled
 channels, use `Model<true, DIM, R>` instead.
 
-`up()` and `down()` borrow the channel models; `into_channels()` consumes the
-pair and returns `(up_model, down_model)`. `lat()` and `atoms()` borrow the
+`up()` and `down()` borrow the channel models. To edit them, consume the pair
+with `let Channels { up, down } = pair.into_channels();` and reconstruct it
+after editing. `lat()` and `atoms()` borrow the
 common values from up. Model-style getters `dim_r()`, `has_rmatrix()` and
 `natom()` describe the shared dimension, position-matrix availability and atom count.
 `atom_list()` returns per-atom orbital counts; `atom_position()` returns common
@@ -90,36 +115,34 @@ The shared single-channel count follows the spinless convention:
 `pair.nsta() == pair.norb() == pair.up().norb() == pair.down().norb()`, never
 the sum of the channels or twice the shared count. Channel-specific
 orbital/Hamiltonian queries stay on `up()`/`down()`; no `Deref` or mutating API
-is forwarded. Recover the owned models with `into_channels()` to edit them.
+is forwarded. `nband()` and `basis_dim()` also refer to one channel.
 
-Import `Rustb::Kpath`, as for `Model`, to call `pair.k_path(&path, nk)?`. It
-uses the common lattice and the same validation and node-preserving sampler;
-input k-points are fractional reciprocal coordinates and distances omit `2π`.
+`Kpath::kpath` uses the common lattice and the same node-preserving sampler as
+`Model`. Input k-points are fractional reciprocal coordinates; distances omit
+`2π`. `Solve` wraps each channel's usual result in `Channels<T>`:
 
 ```rust
-use Rustb::Kpath;
-
 // Given `pair: CollinearModel<2>`.
 assert_eq!(pair.nsta(), pair.norb());
 assert_eq!(pair.norb(), pair.up().norb());
-let path = array![[0.0, 0.0], [0.5, 0.0]];
-let (points, distance, node_distance) = pair.k_path(&path, 101)?;
-let (e_up, e_down) = pair.solve_band_all(&points)?;
-assert_eq!(e_up.ncols(), pair.nsta());
-assert_eq!(e_down.ncols(), pair.nsta());
+let nodes = array![[0.0, 0.0], [0.5, 0.0]];
+let path = pair.kpath(&nodes, 101)?;
+let Channels { up, down } = pair.energies(on(&path).parallel())?;
+assert_eq!(up.dim(), (101, pair.nband()));
+assert_eq!(down.dim(), up.dim());
+
+let k = array![0.25, 0.0];
+let states = pair.eigenpairs(at(&k).window(-0.5, 0.5, 0.0))?;
+assert_eq!(states.up.vectors.nrows(), states.up.energies.len());
+assert_eq!(states.down.vectors.ncols(), pair.basis_dim());
+
+// For another independent calculation, borrow up first, then down.
+let h = pair.try_map_channels(|m| m.hamiltonian(at(&k), Gauge::Atom))?;
+assert_eq!(h.up.dim(), h.down.dim());
 ```
 
-All eight `Solve` counterparts are inherent methods, taking the same arguments
-and returning `Result` with an outer tuple in **up/down order**:
-
-| Method on `pair` | Value inside `Result` |
-|---|---|
-| `solve_band_onek(&k)` | `(Array1<f64>, Array1<f64>)` |
-| `solve_band_range_onek(&k, (low, high), tolerance)` | `(Array1<f64>, Array1<f64>)` |
-| `solve_band_all(&points)`, `solve_band_all_parallel(&points)` | `(Array2<f64>, Array2<f64>)` |
-| `solve_onek(&k)` | `((Array1<f64>, Array2<Complex<f64>>), (Array1<f64>, Array2<Complex<f64>>))` |
-| `solve_range_onek(&k, (low, high), tolerance)` | `((Array1<f64>, Array2<Complex<f64>>), (Array1<f64>, Array2<Complex<f64>>))` |
-| `solve_all(&points)`, `solve_all_parallel(&points)` | `((Array2<f64>, Array3<Complex<f64>>), (Array2<f64>, Array3<Complex<f64>>))` |
+`try_map_channels` stops on the first error. For operations coupling the two
+channels, use the dedicated pair methods instead.
 
 Each spectrum is sorted independently at each k-point. Batch rows follow
 input k-point order, with one column per band in that channel. Eigenvectors
@@ -170,31 +193,39 @@ structural disagreement instead of mixing the two.
 ### Hoppings and onsite terms
 
 ```rust
-let mut model = Model::<false, 2>::tb_model(
+let mut model = Model::<false, 2>::new(
     arr2(&[[1.0, 0.0], [0.0, 1.0]]),
     arr2(&[[0.0, 0.0]]),
     None,
 )?;
 
-model.set_hop(-1.0, 0, 0, &array![1, 0], None);
-model.add_hop(-0.5, 0, 0, &array![0, 1], None);
-model.set_onsite(&arr1(&[0.2]), None);
+model.set_hop(-1.0, 0, 0, &array![1, 0], None)?;
+model.add_hop(-0.5, 0, 0, &array![0, 1], None)?;
+model.set_onsite(&arr1(&[0.2]), None)?;
 ```
 
-`set_hop` replaces a hopping and `add_hop` accumulates it. Both maintain the
-Hermitian-conjugate hopping at `-R`.
+`set_hop` replaces the selected entries of `⟨i,0|H|j,R⟩`, `add_hop` accumulates
+and `del_hop` zeros them. Each maintains the Hermitian conjugate at `-R`;
+do not add it twice. Use orbital indices in `0..norb()` and `DIM` integer
+translations. `set_onsite` and `add_onsite` take one real amplitude per orbital;
+`set_onsite_one` sets a single orbital. These edits return `Result<()>`.
+Invalid indices, nonfinite amplitudes, complex diagonal onsite terms and spin
+decoration on a spinless model are errors, not partial edits. To overwrite
+one **state** pair instead, `model.add_element(z, i, j, &r)?` uses indices in
+`0..nsta()` and sets the conjugate too. Despite its name, it does not accumulate.
 
 For a spinful model, `None` means a spin-independent identity term. Use
 `SpinDirection::X`, `SpinDirection::Y`, or `SpinDirection::Z` for a Pauli
-component:
+component. To superpose terms that address the same entries, use `add_hop`:
 
 ```rust
-let mut spinful = Model::<true, 2>::tb_model(
+let mut spinful = Model::<true, 2>::new(
     arr2(&[[1.0, 0.0], [0.0, 1.0]]),
     arr2(&[[0.0, 0.0]]),
     None,
 )?;
-spinful.add_hop(0.1, 0, 0, &array![1, 0], SpinDirection::Z);
+spinful.set_hop(-1.0, 0, 0, &array![1, 0], None)?;
+spinful.add_hop(0.1, 0, 0, &array![1, 0], SpinDirection::Z)?;
 ```
 
 ### Spin operators
@@ -202,14 +233,16 @@ spinful.add_hop(0.1, 0, 0, &array![1, 0], SpinDirection::Z);
 Spinful models provide the dimensionless operator `S_a / ℏ` directly:
 
 ```rust
-let sx = spinful.build_spin_matrix(SpinDirection::X);
-let sy = spinful.build_spin_matrix(SpinDirection::Y);
-let sz = spinful.build_spin_matrix(SpinDirection::Z);
+let sx = spinful.spin(SpinDirection::X)?;
+let sy = spinful.spin(SpinDirection::Y)?;
+let sz = spinful.spin(SpinDirection::Z)?;
 assert_eq!(sz.dim(), (spinful.nsta(), spinful.nsta()));
+let k = array![0.0, 0.0];
+let spin_by_band = spinful.spin_expectation(at(&k))?; // (nsta, 3): x, y, z
 ```
 
-The return type is `Array2<Complex<f64>>`; the argument is a `SpinDirection`,
-with no `Option` or `Result`. The matrix is `σ_a ⊗ I_norb / 2` in the basis
+`spin` takes a `SpinDirection`, not an `Option`, and returns
+`Result<Array2<Complex<f64>>>`. The matrix is `σ_a ⊗ I_norb / 2` in the basis
 `(all ↑ orbitals, all ↓ orbitals)`: `Sy` has `-i/2` in its upper-right
 orbital diagonal and `+i/2` in the lower-left. This method is available only
 on `Model<true, DIM, R>`, for either position-matrix storage type, without
@@ -218,11 +251,11 @@ operator with velocity as `{S_a / ℏ, v} / 2`.
 
 ### Orbital projections
 
-`orb_angular` requires orbital projections and an explicit owning atom for
+`orbital_angular` requires orbital projections and an explicit owning atom for
 every orbital:
 
 ```rust
-let mut model = Model::<false, 2>::tb_model(
+let mut model = Model::<false, 2>::new(
     arr2(&[[1.0, 0.0], [0.0, 1.0]]),
     arr2(&[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]),
     Some(vec![Atom::with_orbitals(
@@ -231,16 +264,18 @@ let mut model = Model::<false, 2>::tb_model(
         [OrbitalId::new(0), OrbitalId::new(1), OrbitalId::new(2)],
     )]),
 )?;
-model.set_projection(&vec![OrbProj::px, OrbProj::py, OrbProj::pz]);
-let angular_momentum = model.orb_angular()?;
+model.set_projection(&[OrbProj::px, OrbProj::py, OrbProj::pz])?; // one per orbital
+let angular_momentum = model.orbital_angular()?;
 assert_eq!(angular_momentum.dim(), (3, model.nsta(), model.nsta()));
+let states = model.eigenpairs(at(&array![0.0, 0.0]))?;
+let lz_band = states.transform(&angular_momentum.index_axis(ndarray::Axis(0), 2))?;
 ```
 
 The result contains `(Lx, Ly, Lz) / ℏ` in the model basis, even for a 1D or
 2D crystal. A spinful model uses `diag(L_a, L_a)` in the basis
 `(all ↑ orbitals, all ↓ orbitals)`; it does not include spin angular momentum.
-With the row-ket eigenvectors `C[band, basis]` returned by `solve_onek`, use
-`C.mapv(|z| z.conj()).dot(&L_a).dot(&C.t())` to obtain a band-basis operator.
+With the row kets `C[band, basis]` in `states.vectors`, `states.transform(&L_a)?`
+computes `C.mapv(|z| z.conj()).dot(&L_a).dot(&C.t())` in the band basis.
 
 This is a local atomic approximation derived from the angular projections;
 inter-atom blocks are zero. The projection metadata does not distinguish
@@ -251,17 +286,14 @@ the Bloch-state orbital magnetic moment or bulk orbital magnetization.
 
 ### Wannier90 import
 
-Use `Wannier90::from_hr` for both model types. It reads three-dimensional
-Wannier90 data and requires `_r.dat` only for `HasRMatrix`:
+`Model::from_hr` reads three-dimensional Wannier90 data. The model type
+selects whether to load `_r.dat`; no I/O trait import is needed:
 
 ```rust
-use Rustb::{HasRMatrix, Model, Wannier90};
-
-let model: Model<false, 3> =
-    Model::from_hr("path/to/files/", "wannier90", 0.0)?;
-
-let model_with_r: Model<false, 3, HasRMatrix> =
-    Model::from_hr("path/to/files/", "wannier90", 0.0)?;
+let model = Model::<false, 3>::from_hr("path/to/files/", "wannier90", 0.0)?;
+let model_with_r = Model::<false, 3, HasRMatrix>::from_hr(
+    "path/to/files/", "wannier90", 0.0,
+)?;
 ```
 
 The `HasRMatrix` form includes position-matrix contributions in velocity
@@ -289,10 +321,9 @@ and the physics are unchanged. Neither writer modifies the model or
 synthesizes missing conjugate blocks:
 
 ```rust
-use Rustb::OutPut;
-
 model_with_r.output_hr("out/", "wannier90")?; // 5I5,2F12.6; unit weights
 model_with_r.output_r("out/", "wannier90")?;  // 5I5,6F12.6; Cartesian Å, no weights
+model_with_r.output_poscar("out/")?;           // crystal structure, requires atoms
 ```
 
 The files round to six decimal places. Use the in-memory model or a full-precision
@@ -301,25 +332,27 @@ are rejected before the destination file is opened.
 
 ### Aligning orbital positions with their atoms
 
-`shift_to_atom` and its alias `move_to_atom` borrow `&self` and return
-`Result<Self>`. Keep the returned model rather than expecting an in-place edit:
+`shift_to_atom` borrows `&self` and returns `Result<Self>`. Keep the returned
+model rather than expecting an in-place edit:
 
 ```rust
-let aligned = model_with_r.move_to_atom()?;
+let aligned = model_with_r.shift_to_atom()?;
 assert_eq!(aligned.ham, model_with_r.ham);
 ```
 
 Only the fractional coordinates of atom-owned orbitals change, to those of
 their parent atoms. The real-space Hamiltonian and position matrix are unchanged;
 this is not a gauge transformation. Explicit edits (`set_*`, `add_hop`,
-`remove_*`, `reorder_atom`) still act in place.
+`remove_*`, `reorder_atom`) act in place. `remove_atom(&indices)?` removes
+the atoms and their owned orbitals; `remove_atoms_only(&indices)?` detaches
+the metadata but keeps the orbitals.
 
 ### Numeric bounds and serialized models
 
-Hopping amplitudes use `Into<Complex64>`; `f64` and `Complex64` callers remain
-valid. The custom `HopUse`, `ToFloat`, and `UseFloat` traits were removed.
-`gen_kmesh` and `gen_krange` accept `num_traits::Float`, including `f32`/`f64`.
-Text output uses standard formatting bounds.
+Hopping amplitudes use `Into<Complex64>`; `f64` and `Complex64` are accepted.
+The raw array helpers `Rustb::gen_kmesh` and `Rustb::gen_krange` accept
+`num_traits::Float`, including `f32`/`f64`. Text output uses standard
+formatting bounds.
 
 Model deserialization keeps the existing fields and legacy atom representation.
 Unknown or duplicate fields are rejected, as are mismatched spin/dimension,
@@ -345,56 +378,102 @@ let hopping_blocks = &model.ham;
 
 ## 2. k-points, bands, and density of states
 
-### Uniform mesh
+`Solve<Q>` has two methods: `energies(query)?` for energies alone and
+`eigenpairs(query)?` for energies **and** eigenvectors. Choose `Q` by how you
+want to sample. The query borrows the coordinates, including strided ndarray
+views; no copy of the point array is needed.
+
+| Query | Type | Selection and scheduling |
+|---|---|---|
+| `at(&k)` | `Point<'_>` | All bands at one point |
+| `at(&k).window(low, high, tol)` | `Point<'_, EnergyWindow>` | Only `(low, high]` at that point |
+| `on(&points)` | `Batch<'_>` | All bands, sequential, one row per point |
+| `on(&points).parallel()` | `Batch<'_>` | Same output order, request parallelism over points |
+
+Reference Netlib uses shared CBLAS state. With `netlib-static` or
+`netlib-system`, batch queries keep linear algebra serial even when
+`.parallel()` is requested. With a thread-safe backend, keep BLAS at one
+thread when distributing k-points over Rayon.
+
+A window can select a different number of bands at each point, so it is not a
+batch option. `Model`, `CollinearModel` and `Magnon` support all four forms.
+Use `nband()` and `basis_dim()` on the concrete model for the full band and
+ket axes; these counts differ for magnons.
+
+### Uniform mesh and plane
 
 ```rust
-let k_mesh = arr1(&[51usize, 51]);
-let k_points = gen_kmesh::<f64>(&k_mesh)?;
-let bands = model.solve_band_all_parallel(&k_points)?;
+let mesh = KMesh::<2>::new([51, 51])?;
+assert_eq!(mesh.shape(), &[51, 51]);
+assert_eq!(mesh.points().dim(), (51 * 51, 2));
+let bands = model.energies(on(&mesh).parallel())?;
+
+let plane = KPlane::new([0.0, 0.0], [0.5, 0.0], [0.0, 0.5], [21, 31])?;
+let patch = model.energies(on(&plane))?;
+assert_eq!(patch.dim(), (21 * 31, model.nband()));
 ```
 
-`gen_kmesh` returns fractional reciprocal coordinates with shape
-`(product(k_mesh), DIM)`.
+`KMesh<DIM>` samples `[0, 1)` along each fractional reciprocal axis with the
+**last** axis fastest. `KPlane<DIM>` samples `origin + i v1/n1 + j v2/n2`
+with both upper edges excluded and the **first** direction fastest (row
+`i + j*n1`). Both expose `.shape()` for the counts and `.points()` for the
+`(npoints, DIM)` matrix. Both reject zero or overflowing sizes. For raw
+arrays see `Rustb::gen_kmesh`, `Rustb::gen_kplane` and `Rustb::gen_krange`.
 
 ### High-symmetry path
 
 ```rust
-let path = arr2(&[
+let nodes = arr2(&[
     [0.0, 0.0],
     [2.0 / 3.0, 1.0 / 3.0],
     [0.5, 0.5],
     [0.0, 0.0],
 ]);
-let labels = vec!["Γ", "K", "M", "Γ"];
-
-let (k_points, k_distance, node_distance) = model.k_path(&path, 501)?;
-let bands = model.solve_band_all_parallel(&k_points)?;
-model.show_band(&path, &labels, 501, "band_output")?;
+let labels = ["Γ", "K", "M", "Γ"];
+let path = model.kpath(&nodes, 501)?;
+let bands = model.energies(on(&path).parallel())?;
+plot::bands(&path, &bands, &labels, "band_output")?;
 ```
 
-`show_band` writes plotting data and a PDF below the output directory supplied
-as its final argument.
+`Kpath` is the trait; `KPath` is the result. `path.points` holds the sampled
+fractional coordinates, `path.distance` the cumulative distances, and
+`path.nodes` the distances at the requested nodes, **not** row indices.
+`kpath` on a model, pair, magnon or surface requires at least two finite nodes,
+distinct consecutive nodes and at least as many samples as nodes. It retains
+every node, even next to a very short segment. Distances use the object's
+reciprocal metric **without** `2π`; malformed or singular lattices are errors.
+
+`plot::bands` takes a finite `(nk, nband)` array with at least one column.
+It plots it as supplied without diagonalizing, shifting or sorting. Give one
+nonempty label per node (`&[&str]`); avoid control characters, double quotes,
+backslashes and backticks. The output directory receives `BAND.dat`, `KLABELS`,
+`print.py` and `plot.pdf`. The PDF requires gnuplot with `pdfcairo`; if only
+gnuplot fails, the tables and Matplotlib script are still available.
 
 ### One k-point and Bloch Hamiltonian
 
 ```rust
 let k = arr1(&[0.25, 0.0]);
-let h_atom = model.gen_ham(&k, Gauge::Atom);
-let h_lattice = model.gen_ham(&k, Gauge::Lattice);
-let band = model.solve_band_onek(&k)?;
+let h_atom = model.hamiltonian(at(&k), Gauge::Atom)?;
+let h_lattice = model.hamiltonian(at(&k), Gauge::Lattice)?;
+let band = model.energies(at(&k))?;
+let subset = model.eigenpairs(at(&k).window(-1.0, 1.0, 0.0))?;
 ```
 
-For several points, construct a batch with a shared Fourier sum:
+In the Atom gauge the hopping `t_ij(R)` carries phase
+`exp[2πi k·(R + τ_j − τ_i)]`, using each state's own fractional centre.
+The Lattice gauge omits both centres. Hamiltonians use full-basis queries
+only, not energy windows. For several points, share the Fourier work:
 
 ```rust
 let points = arr2(&[[0.25, 0.0], [0.3, 0.1]]);
-let hams = model.gen_ham_batch(&points, Gauge::Atom);
-// hams.shape() == [2, model.nsta(), model.nsta()]
+let hams = model.hamiltonian(on(&points), Gauge::Atom)?;
+assert_eq!(hams.dim(), (2, model.nsta(), model.nsta()));
 ```
 
-`gen_ham_batch` creates no Rayon tasks. It uses GEMM to reuse hopping data
-across points and supports both gauges and non-contiguous input views.
-Call it on bounded subsets when the complete H(k) array would be too large.
+The sequential batch uses GEMM to reuse contiguous hopping data across points;
+`.parallel()` splits it into ordered ranges. Both gauges support non-contiguous
+input views. Use bounded subsets if the complete H(k) array would be too large.
 
 Both serial and parallel band/eigenvector solvers use this shared batch
 constructor. Parallel jobs receive contiguous k-point ranges and process them
@@ -440,7 +519,8 @@ solely because it exceeds the share or even total `U`. Concurrency is reduced
 when needed to keep such points within `U` where possible. This is a soft
 Fourier buffer scheduling target, not a hard per-thread or process memory cap.
 LAPACK buffers, orbital phases and returned arrays are additional; the
-`nk * nsta^2` eigenvector output of `solve_all_parallel` can dominate memory.
+`nk * nsta^2` eigenvector output of `eigenpairs(on(&points).parallel())` can
+dominate memory. Use `energies` if you do not need eigenvectors.
 
 Batching is internal to the existing solver methods and requires no options.
 Rayon chooses which workers run the jobs; they are not pinned to CPU cores.
@@ -449,37 +529,34 @@ Rayon parallelism).
 
 ### Eigenvalue ordering and eigenvector axes
 
-All eight `Solve` methods return `Result`. Use `?` to propagate invalid-model,
-k-point, generated-Hamiltonian, and eigensolver errors. A batch validates the
-model once, even when it contains zero k-points. Successful results contain only
-finite energies and eigenvector components: finite matrix entries alone do not
-prevent spectral overflow. Selected-window solvers check only the returned bands,
-so an omitted overflowing band does not invalidate a finite subset. Hermiticity
-remains the caller's responsibility. `Berry` Wilson-loop methods also propagate
-these errors.
+For electronic models, both `Solve` methods propagate invalid-model, k-point,
+generated-Hamiltonian and eigensolver errors. A batch validates the model once,
+even when it contains zero k-points. Successful results contain only finite
+energies and eigenvector components: finite matrix entries alone do not prevent
+spectral overflow. Windowed solves check only the returned bands, so an omitted
+overflowing band does not invalidate a finite subset. Hermiticity remains the
+caller's responsibility. Wilson-loop methods also propagate solver errors.
 
-`solve_band_range_onek(&k, (low, high), tolerance)?` selects energies in
-`(low, high]`; `solve_range_onek` also returns row-ket eigenvectors. Bounds and
-absolute convergence tolerance use the model's energy units; nonpositive
-tolerances select LAPACK's default. Nonfinite or unordered bounds and nonfinite
-tolerances return errors. No selected bands produces empty energies and, when
-requested, an eigenvector matrix of shape `(0, nsta)`.
+Pass `at(&k).window(low, high, tolerance)` to either method to select energies
+in `(low, high]`. Bounds and absolute convergence tolerance use the model's
+energy units; nonpositive tolerances select LAPACK's default. Nonfinite or
+unordered bounds and nonfinite tolerances return errors. No selected bands
+produces empty energies and, when requested, a `(0, nsta)` eigenvector matrix.
 
-`solve_onek(&k)?` returns `(energies, evec)` with shapes `(nsta,)` and
-`(nsta, nsta)`. Energies are in ascending order, including all spin states in
-one ordering. Row `evec.row(n)` contains the **ket coefficients** belonging to
-`energies[n]`; eigenvectors are not columns and the row is not a bra.
+`model.eigenpairs(at(&k))?` returns `Eigenpairs` with `.energies` of shape
+`(nsta,)` and `.vectors` of shape `(nsta, nsta)`. Energies ascend, including all
+spin states in one ordering. Row `vectors.row(n)` contains the **ket
+coefficients** belonging to `energies[n]`; it is not a bra.
 
-`solve_all(&points)?` and `solve_all_parallel(&points)?` return shapes
-`(nk, nsta)` and `(nk, nsta, nsta)`, with indices `[ik, n]` and
-`[ik, n, basis]`. The k axis preserves input order; each k-point is sorted
-independently by energy. The basis axis follows the model: spin-up orbitals,
-then spin-down orbitals for spinful models. This does not imply spin ordering
-of the bands. Neither method tracks band character or aligns eigenvector
-phases between k-points.
+For `on(&points)` with or without `.parallel()`, these shapes become
+`(nk, nsta)` and `(nk, nsta, nsta)`, indexed by `[ik, n]` and `[ik, n, basis]`.
+The k axis preserves input order; each k-point is sorted independently by energy.
+The basis axis follows the model: spin-up orbitals, then spin-down orbitals for
+spinful models. This does not imply spin ordering of the bands. Neither query
+tracks band character or aligns eigenvector phases between k-points.
 
-All three methods return Atom-gauge states. Let `C` be the returned two-dimensional
-eigenvector matrix at one k-point, and `*` mean elementwise conjugation:
+All electronic eigenvectors use the Atom gauge. Let `C` be the returned
+matrix at one k-point, and `*` mean elementwise conjugation:
 
 ```text
 H C^T = C^T diag(E)
@@ -490,10 +567,20 @@ O_band = C* O C^T
 For example, with `op` in the same Atom gauge and basis:
 
 ```rust
-let (energies, evec) = model.solve_onek(&k)?;
+let states = model.eigenpairs(at(&k))?;
+let op_band = states.transform(&op)?;      // all matrix elements
+let diagonal = states.expectation(&op)?; // only <n|O|n>
+let (energies, evec) = states.into_parts(); // move both arrays, no copy
 let ket = evec.row(0); // H.dot(&ket) ≈ energies[0] * ket
-let op_band = evec.mapv(|z| z.conj()).dot(&op.dot(&evec.t()));
 ```
+
+These electronic `Eigenpairs` methods also work for selected bands and for
+batches, where one common finite `(basis_dim, basis_dim)` operator acts at
+every point. `transform` adds a leading point axis to the band-by-band matrix
+for a batch. `expectation` has the same shape as `.energies` and keeps complex
+values, since the operator need not be Hermitian. For a k-dependent operator,
+project it separately at each k. Magnon kets require the bosonic metric and
+do not expose these two electronic projections.
 
 All internal full-spectrum calculations use one solver boundary that packs
 logical matrices in Fortran layout and returns row kets, including strided
@@ -504,8 +591,8 @@ behavior. `ndarray_linalg::conjugate()` means conjugate transpose, while
 Eigenvectors have arbitrary overall phases; a degenerate subspace admits
 arbitrary orthonormal rotations. Compare residuals, overlaps or subspace
 projectors instead of requiring elementwise equality across calls or backends.
-The `Solve::solve_onek` and `Solve::solve_all` rustdoc contains executable
-complex-H examples checking these conventions.
+The `Solve::eigenpairs` rustdoc includes a complex-H example checking these
+conventions.
 
 The low-level `ndarray_lapack::{eigh_x, eigh_r, eigvalsh_x, eigvalsh_r,
 eigvalsh_v}` functions return `Result`. They require square matrices, accept
@@ -514,15 +601,15 @@ C/F/strided views, and honor the requested triangle of the logical input.
 
 ### Bloch orbital angular momentum
 
-`orbital_angular::OrbitalAngular` computes the band-space Bloch operator
+`Model::orbital_angular_momentum` computes the band-space Bloch operator
 `L / hbar`, including complex off-diagonal elements, using Busch, Mertig and
 Göbel (2023), Eq. (3). This differs from the atomic-orbital matrices returned
-by `Model::orb_angular()` and from bulk orbital magnetization.
+by `Model::orbital_angular()` and from bulk orbital magnetization.
 
 ```rust
-use Rustb::orbital_angular::OrbitalAngular;
 // Energies in eV; lat and rmatrix in angstroms, as for velocities.
-let angular = model.orbital_angular_momentum_onek(&k)?;
+let k = array![0.2, 0.1];
+let angular = model.orbital_angular_momentum(at(&k))?;
 // shape: (3, nsta, nsta), axes Lx / Ly / Lz, ascending-energy band basis.
 let lz_band0 = angular[[2, 0, 0]].re;
 ```
@@ -531,45 +618,23 @@ This isolated-band formula rejects gaps <= `1e-10` eV, non-Hermitian
 operators, and invalid inputs. Band matrix elements transform covariantly
 under band rephasing. In 2D only Lz is nonzero.
 
-`k_path` on both `Model` and `SurfGreen` requires at least two finite nodes,
-distinct consecutive nodes, and at least as many samples as nodes. It retains
-every node, including nodes bordering very short segments. Distances use the
-object's reciprocal-lattice metric without `2*pi`; malformed or singular
-lattices return an error. Mesh and plane generators reject zero and overflowing sizes.
-`phy_0` is the superconducting flux quantum `h/(2e)` in webers.
-
-Intrinsic nonlinear Hall is charge-current only: its signature takes neither a
-`spin` nor an `eta_ev` argument, so those requests cannot be expressed at all.
-Direct and energy-cut intrinsic kernels both omit gaps <= `1e-10` eV.
-Finite-temperature Hall
-energy-cut convolution samples only the requested Fermi windows, so its
-sample count does not grow as `1/T`.
-
-`FloquetTruncation::n_sector()` and `sectors()` now return `Result`; use `?`
-in fallible code. Sambe entry points check allocation arithmetic and reject a
-drive whose link needs more samples than the per-link fallback grid can
-alias-free, instead of silently aliasing high harmonics. For a k scan, construct `floquet_model` once and use its
-ordinary band solvers to reuse the Fourier work.
-
-Examples write to `target/example-output/`; plotting tests write to
-`target/test-output/`. Local documentation needs no workspace-specific Cargo
-configuration. To include the custom header, run from the repository root:
-`RUSTDOCFLAGS="--html-in-header docs-header.html" cargo doc --no-deps --features openblas-system`.
-
 ### Density of states
 
 ```rust
-let (energy, dos) = model.dos(
-    &arr1(&[101usize, 101]),
-    -4.0,
-    4.0,
-    801,
-    0.02,
-)?;
+let mesh = KMesh::new([101, 101])?;
+let energy = EnergyGrid::new(-4.0, 4.0, 801)?;
+let (axis, dos) = model.dos(&mesh, &energy, 0.02)?;
+assert_eq!(&axis, energy.values());
+assert_eq!(dos.len(), 801);
 ```
 
-The final two arguments are the number of energy points and Gaussian smearing
-width.
+`EnergyGrid::new(min, max, count)?` samples an inclusive, finite range with
+`min <= max` and `count >= 1`. A single sample is `min`. Reuse the grid for
+spectra, or borrow the raw array via `.values()`. DOS additionally requires
+`min < max` and a finite positive Gaussian width `sigma` in energy units
+with a finite peak. Both electronic and magnon DOS request a parallel mesh
+solve and average `exp(-(E-E_nk)²/(2σ²))/(√(2π) σ)` over points, summing
+over bands. A sufficiently wide, fine energy grid integrates to `nband()`.
 
 ## 3. Hubbard mean field
 
@@ -577,12 +642,12 @@ width.
 orbital or a uniform value:
 
 ```rust
-let mut bare = Model::<true, 1>::tb_model(
+let mut bare = Model::<true, 1>::new(
     array![[1.0]],
     array![[0.0]],
     None,
 )?;
-bare.add_hop(-1.0, 0, 0, &array![1], None);
+bare.add_hop(-1.0, 0, 0, &array![1], None)?;
 
 let hubbard = HubbardModel::with_uniform_u(bare, 2.0)?;
 ```
@@ -591,6 +656,8 @@ Choose whether self-consistency keeps the chemical potential fixed or keeps
 the initial electron filling:
 
 ```rust
+use Rustb::{InitialMagnetization, MeanFieldConstraint, MeanFieldParams};
+
 let constraint = MeanFieldConstraint::FixedInitialFilling {
     reference_mu: 0.0,
 };
@@ -606,7 +673,8 @@ params.initial_magnetization = InitialMagnetization::UniformVector {
 let model = hubbard.solve_hartree_fock(&params)?;
 ```
 
-For `FixedInitialFilling`, Rustb first evaluates the bare-model filling at
+For `MeanFieldConstraint::FixedChemicalPotential` the chemical potential
+stays fixed. For `FixedInitialFilling`, Rustb first evaluates the bare-model filling at
 `reference_mu` using direct Fermi occupations on the requested k-mesh. It then
 solves for a new chemical potential at every iteration. The returned value is
 an ordinary `Model<true, DIM, R>` with the converged chemical potential shifted
@@ -617,50 +685,58 @@ complex Fock spin-flip terms.
 Spin observables are available directly from any spinful model:
 
 ```rust
-let spin_by_band = model.spin_expectation_onek(&arr1(&[0.25]))?;
+let k = array![0.25];
+let spin_by_band = model.spin_expectation(at(&k))?;
 let local_spin = model.local_spin_moment(&[200], 0.0, occupation)?;
 let total_spin = model.spin_moment(&[200], 0.0, occupation)?;
 let filling = model.electron_filling(&[200], 0.0, occupation)?;
 ```
 
+`spin_expectation` takes a full-spectrum point query and returns `(nsta, 3)`;
 `local_spin_moment` has shape `(norb, 3)`. Spin values are in units of `hbar`.
-For custom non-collinear seeds, use
+Inside a degenerate subspace the trace, not the individual band values, is
+invariant. For custom non-collinear seeds, use
 `InitialMagnetization::CustomVectors(Array2<f64>)`, whose rows contain
 `[p_x, p_y, p_z] = 2<S>/hbar`.
 
 ## 4. Velocity, response, and quantum geometry
 
-Brillouin-zone responses share **one** small grid configuration,
-`Parameters<DIM>`:
+Call `let response = model.response(&params);` to borrow a model and
+`Parameters<DIM>` as `Response<'a, SPIN, DIM, R>`. Creating the handle does
+not start a calculation. Each method validates its own requirements and
+returns a named result. Reusing the handle reuses the inputs, **not** a cache
+of eigenvectors between calls. The three fields are `conditions`, `kmesh`
+and `integration`:
 
 | Field | Meaning |
 |-------|---------|
 | `conditions.t_kelvin` | Temperature in kelvin; `Sampling::Fixed(0.0)` is the exact zero-temperature step function |
 | `conditions.mu_ev` | Chemical potential in eV |
-| `conditions.omega_ev` | Photon / perturbation frequency in eV; DC entry points require `Sampling::Fixed(0.0)`, while the occupation-weighted per-k helpers require a fully fixed DC point. The band-resolved per-k methods take no `Conditions` at all |
+| `conditions.omega_ev` | Photon or perturbation energy in eV; DC requires `Sampling::Fixed(0.0)` |
 | `kmesh` | Uniform k-mesh `[usize; DIM]` |
 | `integration` | `Integration::Direct` / `Simplex` / `EnergyCut` |
 
 Everything a single method chooses is an argument of that method, never a field
 of the shared structure. Nothing is defaulted: `Integration` and
-`FieldSymmetry` implement no `Default`, and `eta_ev` is a plain `f64` wherever
-a denominator is broadened.
+`FieldSymmetry` implement no `Default`. Use finite, nonnegative `eta_ev` in
+eV wherever a denominator is broadened.
 
-| Method-specific argument | Type | Where it appears |
-|--------------------------|------|------------------|
-| directions | `[[f64; DIM]; 2]` (rank 2) or `[[f64; DIM]; 3]` (rank 3, `(current, field_1, field_2)`) | every Brillouin-zone entry point |
-| `eta_ev` | `f64` | every entry point that broadens a denominator; absent from `intrinsic_nonlinear_hall` |
-| `spin` | `Option<SpinDirection>` | `hall_conductivity`, `extrinsic_nonlinear_hall`, `berry_curvature_at`, `occupied_berry_curvature_at/_on` |
-| `field_symmetry` | `FieldSymmetry` | `extrinsic_nonlinear_hall` only |
+| Method on `response` | Integration | Directions |
+|---|---|---|
+| `hall(dirs, eta_ev, spin)` | Direct / EnergyCut | rank 2 |
+| `quantum_geometry(dirs, eta_ev)` | Direct / Simplex | rank 2 |
+| `optical(dirs, eta_ev)` | Direct / Simplex | rank 2 |
+| `optical_tensor(eta_ev)` | Direct / Simplex | all ordered Cartesian pairs |
+| `intrinsic_hall(dirs)` | Direct / EnergyCut | rank 3 |
+| `extrinsic_hall(dirs, eta_ev, spin, field_symmetry)` | Direct / EnergyCut | rank 3 |
 
-Because a method only accepts the arguments it reads, requesting a spin current
-from a charge-only method is a **compile error** rather than a runtime
-rejection. `Hall` and `extrinsic_nonlinear_hall` have separate inherent
-implementations for `Model<false, DIM, R>` and `Model<true, DIM, R>`; the
-spinless one returns `TbError::SpinNotAllowed` for `spin: Some(_)`. Wrappers
-generic over `const SPIN: bool` must specialize these calls or supply their own
-trait bound for dispatch. Generic Berry-curvature callers can use the existing
-bound `Model<SPIN, DIM, R>: BerryCurvature<DIM>`.
+Directions are `[[f64; DIM]; 2]` or `[[f64; DIM]; 3]`, with finite, nonzero
+rows. `spin: Option<SpinDirection>` selects a charge current (`None`) or a spin
+current (`Some(axis)`). A spinless model rejects `Some` with
+`TbError::SpinNotAllowed`, including for per-k Berry curvature. The other
+methods are charge-only: passing a spin argument is a **compile error**.
+`Parameters.kmesh` holds counts, not a `KMesh` object; use `*mesh.shape()`
+if you already have a matching one.
 
 Each axis is either `Sampling::Fixed(value)` or `Sampling::Values(series)`.
 **At most one axis may be `Values`**: that axis is evaluated from one shared
@@ -685,47 +761,45 @@ let hall = Parameters {
 };
 
 // Directions, broadening and spin current are method arguments.
-let hall_result = model.hall_conductivity(&hall, [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
-
-// The simple cubic lattice of this section is 3D; a 2D model uses [[f64; 2]; 2].
+let response = model.response(&hall);
+let xy = [[1.0, 0.0], [0.0, 1.0]];
+let hall_result = response.hall(xy, 1e-3, None)?;
+let geometry = response.quantum_geometry(xy, 1e-3)?;
 ```
 
 `Conditions::fixed(t_kelvin, mu_ev, omega_ev)` pins all three axes at once.
-Results carry `axis: ResponseAxis` — `Fixed`, or `Temperature` /
-`ChemicalPotential` / `Frequency` with the sampled values — and
-`single()` returns a scalar only for `Fixed`.
+Results carry `axis: Rustb::ResponseAxis` — `Fixed`, or `Temperature` /
+`ChemicalPotential` / `Frequency` with the sampled values. On Hall and nonlinear
+Hall results, `single()` returns a scalar only for `Fixed`.
 
 ### Velocity operators
 
 ```rust
 let k = arr1(&[0.2, 0.3]);
-let (velocity, h_k) = model.gen_v(&k, Gauge::Atom);
-
+let (velocity, h_k) = model.velocity(at(&k), Gauge::Atom)?;
 let directions = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 let (projected_velocity, h_k) =
-    model.gen_v_projected(&k, Gauge::Atom, &directions);
-```
+    model.velocity_projected(at(&k), Gauge::Atom, &directions)?;
 
-`gen_v` returns an array with shape `(DIM, nsta, nsta)`.
-`gen_v_projected` returns one operator for each row of `directions`.
-
-The batch counterparts share phase factors and combine H plus all requested
-derivative sums in one GEMM:
-
-```rust
-let (velocities, hams) = model.gen_v_batch(&k_points, Gauge::Atom);
+let mesh = KMesh::new([21, 21])?;
+let (velocities, hams) = model.velocity(on(&mesh), Gauge::Atom)?;
 let (projected, hams) =
-    model.gen_v_projected_batch(&k_points, Gauge::Atom, &directions);
+    model.velocity_projected(on(&mesh).parallel(), Gauge::Atom, &directions)?;
 ```
 
-The velocity shapes are `(nk, DIM, nsta, nsta)` and
-`(nk, directions.nrows(), nsta, nsta)`; H has shape `(nk, nsta, nsta)`.
-These constructors create no Rayon jobs, and their output/workspace grows with
-the supplied point count. Single-point `gen_v` and `gen_v_projected` use the
-same implementation, allowing H and direction derivatives to share hopping
-reads even at a single point. Position-matrix commutators and the existing
-atom/lattice gauge conventions are retained. Each H(k) is still diagonalized
-individually; no block-diagonal Hamiltonian mixing different k-points is built.
+Both return `(operators, H)` and require a full-basis query. At one point,
+`velocity` gives `(DIM, nsta, nsta)` and `velocity_projected` gives
+`(directions.nrows(), nsta, nsta)`. Here the projection rows form an ndarray
+with `DIM` columns, not a fixed-rank response argument. They are literal
+Cartesian weights, not normalized by Rustb. A batch prepends `nk` to both
+shapes, including H, which becomes `(nk, nsta, nsta)`.
+
+H and the requested derivatives share phases and hopping reads, combining
+sums in one GEMM per contiguous batch. Sequential `on` creates no Rayon jobs;
+`.parallel()` partitions the points without changing output order. Workspace
+and output grow with the point count. Both gauges retain position-matrix
+commutators. Diagonalization, when requested by a solver, acts on each H(k)
+separately; no block-diagonal matrix mixing different k-points is built.
 
 ### Temperature and occupation
 
@@ -758,9 +832,14 @@ let bands = model.berry_curvature_at(&k, directions, 1e-3, None)?;
 // Occupation-weighted: one fixed DC Conditions, still no k-mesh.
 let conditions = Conditions::fixed(300.0, 0.0, 0.0);
 let occupied = model.occupied_berry_curvature_at(&k, &conditions, directions, 1e-3, None)?;
+let mesh = KMesh::new([21, 21])?;
+let map = model.occupied_berry_curvature_on(
+    mesh.points(), &conditions, directions, 1e-3, None,
+)?;
 ```
 
-`bands.berry_curvature` and `bands.energies` contain one value per band. The
+These inherent per-k methods take ndarray references directly, not `at` or
+`on` queries. `bands.berry_curvature` and `bands.energies` contain one value per band. The
 occupied variants sum with the occupation selected by the fixed temperature and
 chemical potential. For a spin Hall kernel pass the last argument as
 `Some(SpinDirection::Z)`. These per-k-point methods evaluate one DC state, so
@@ -784,20 +863,21 @@ let params = Parameters {
 };
 
 let directions = [[1.0, 0.0], [0.0, 1.0]];
-let result = model.hall_conductivity(&params, directions, 1e-3, None)?;
+let result = model.response(&params).hall(directions, 1e-3, None)?;
 let sigma_vs_mu = result.conductivity; // one entry per sampled mu
 
-// A spin Hall kernel states the spin current explicitly; a spinless model
-// returns TbError::SpinNotAllowed instead.
-let spin_hall = model.hall_conductivity(&params, directions, 1e-3, Some(SpinDirection::Z))?;
+// Given a spinful 2D model, request the z spin current explicitly.
+let spin_hall = spinful.response(&params).hall(directions, 1e-3, Some(SpinDirection::Z))?;
 ```
 
-`result.axis` is `ResponseAxis::ChemicalPotential(mu)`, and `single()` returns
-the scalar of a `Conditions::fixed` calculation. `Integration::Direct` performs
-a uniform k-point sum, `EnergyCut` a band-tracked cut; both prepare the k-mesh
-once and then weight every sample, and `EnergyCut` requires the sampled chemical
-potentials to ascend. Sampling the temperature instead is the same call with the
-`Values` series moved to `t_kelvin`.
+`result.axis` is `ResponseAxis::ChemicalPotential(mu)`. `hall` returns the
+occupation-weighted curvature integral divided by **signed** `det(lat)`,
+without the charge Hall prefactor `-e²/ℏ`. `Integration::Direct` performs a
+uniform k-point sum, `EnergyCut` a band-tracked cut in 2D or 3D. Both prepare
+the k-mesh once per call and weight every sample. `EnergyCut` requires the
+sampled chemical potentials to ascend. Finite-temperature energy-cut convolution
+samples only the requested Fermi windows, so its sample count does not grow as
+`1/T`. To scan temperature instead move `Values` to `t_kelvin` and fix `mu_ev`.
 
 ### Nonlinear Hall response
 
@@ -813,41 +893,32 @@ let conditions = Conditions {
 };
 let directions = [
     [1.0, 0.0], // current
-    [1.0, 0.0], // field 1
-    [0.0, 1.0], // field 2
+    [0.0, 1.0], // field 1
+    [1.0, 0.0], // field 2
 ];
 
-// The intrinsic response is charge-only: no spin, no eta_ev argument exists.
-let intrinsic_result = model.intrinsic_nonlinear_hall(
-    &Parameters {
-        conditions: conditions.clone(),
-        kmesh: [51, 51],
-        integration: Integration::Direct,
-    },
-    directions,
-)?;
+let params = Parameters {
+    conditions,
+    kmesh: [51, 51],
+    integration: Integration::Direct,
+};
+let intrinsic_result = model.response(&params).intrinsic_hall(directions)?;
 
-// The extrinsic response states its broadening, spin current and field
-// ordering explicitly.
-let extrinsic_result = model.extrinsic_nonlinear_hall(
-    &Parameters {
-        conditions,
-        kmesh: [51, 51],
-        integration: Integration::EnergyCut,
-    },
-    directions,
-    1e-3,
-    None,
-    FieldSymmetry::Ordered,
+let cut = Parameters { integration: Integration::EnergyCut, ..params };
+let extrinsic_result = model.response(&cut).extrinsic_hall(
+    directions, 1e-3, None, FieldSymmetry::Ordered,
 )?;
 ```
 
-`FieldSymmetry::Symmetrized` averages the two external-field permutations,
-`FieldSymmetry::Ordered` returns one raw ordered kernel. Both entry points share
-one eigendecomposition per k-point between the two field orderings, and the
-energy-cut path shares one band-tracking pass. `intrinsic_nonlinear_hall` takes
-neither `eta_ev` nor `field_symmetry` and has no spin-current argument at all,
-so those requests are compile errors. Both entry points require
+For `(a,b,c) = (current, field_1, field_2)`, `FieldSymmetry::Ordered` uses
+`Ω^{ab} v^c`; `FieldSymmetry::Symmetrized` averages it with `Ω^{ac} v^b`.
+The two field orderings within a call share one eigendecomposition per point
+and, for energy cuts, one band-tracking pass. Extrinsic energy cuts require
+2D. `intrinsic_hall` is charge-only and has neither `eta_ev` nor
+`field_symmetry`. Its current-first indices correspond to `σ_int^{bc;a}`,
+with `G^{ij} = Re Σ_m v^i_nm v^j_mn/(E_n-E_m)^3` (no factor of two).
+Both direct and energy-cut intrinsic kernels omit gaps `<= 1e-10` eV.
+Both nonlinear entry points require
 `omega_ev: Sampling::Fixed(0.0)`. `NonlinearHallResult::single()` mirrors
 `HallConductivityResult::single()`.
 
@@ -879,15 +950,19 @@ let params = Parameters {
 };
 
 let directions = [[1.0, 0.0], [0.0, 1.0]];
-let result = model.quantum_geometry(&params, directions, 1e-3)?;
+let result = model.response(&params).quantum_geometry(directions, 1e-3)?;
 let metric = result.metric; // one entry per sample
 let berry_curvature = result.berry_curvature;
+
+// Band-resolved data, with no occupation weighting or integration.
+let local = model.quantum_geometry_at(&array![0.2, 0.3], directions, 1e-3)?;
+let mesh = KMesh::new([21, 21])?;
+let map = model.quantum_geometry_on(mesh.points(), directions, 1e-3)?;
 ```
 
-For reusable band-resolved data, use the `QuantumGeometry` trait methods
-`quantum_geometry_at` and `quantum_geometry_on`. They take only a k-point (or
-list), the two directions and `eta_ev` — no `Conditions`, no k-mesh — so a
-swept state cannot be passed to them at all. The at/on/Direct kernel divides
+The inherent `quantum_geometry_at` and `quantum_geometry_on` methods take
+only a k-point (or list), the two directions and `eta_ev` — no `Conditions`
+or grid configuration. The at/on/Direct kernel divides
 velocities by a scaled gap/broadening norm before multiplying, so uniformly tiny
 or large energy scales do not themselves destroy the metric. Singular unbroadened
 gaps, lost scaled-velocity components and unrepresentable geometry return
@@ -906,7 +981,7 @@ normalized by `|det(lat)|`; it excludes Drude terms and exactly degenerate
 pairs. Frequencies and broadening are in eV. Use positive `eta` at resonances;
 an unbroadened pole returns an error. For `det(lat) > 0`, its insulating DC
 antisymmetric part is minus the occupied Berry-curvature integral returned by
-`hall_conductivity`, which retains a signed-determinant convention.
+`Response::hall`, which retains a signed-determinant convention.
 
 Full Cartesian tensors share one eigendecomposition and one band-tracking
 pass across components, retaining the Cartesian band velocities. Simplex
@@ -924,15 +999,17 @@ let params = Parameters {
     integration: Integration::Simplex,
 };
 
+let response = model.response(&params);
 // One projected component.
-let result = model.optical_conductivity(&params, [[1.0, 0.0], [0.0, 1.0]], 1e-2)?;
-let sigma = result.conductivity; // (components, samples)
+let result = response.optical([[1.0, 0.0], [0.0, 1.0]], 1e-2)?;
+let sigma = result.conductivity; // (1, 401)
 
-// The full ordered Cartesian tensor has its own entry point.
-let tensor = model.optical_conductivity_tensor(&params, 1e-2)?;
+// Or request the full ordered Cartesian tensor in a single calculation.
+let tensor = response.optical_tensor(1e-2)?;
+assert_eq!(tensor.conductivity.dim(), (4, 401)); // 2D: xx, xy, yx, yy
 ```
 
-This is the only entry point that may sample `omega_ev` — the four
+Only the two optical methods may sample `omega_ev` — the four
 DC entry points require `Sampling::Fixed(0.0)`. Optical response is
 charge-only, so there is no `spin` argument to misstate. It may equally
 sample `t_kelvin` or `mu_ev`, in which case the frequency stays fixed and the
@@ -944,7 +1021,7 @@ or sentinel direction matrix is involved.
 ## 5. Wilson loops and topology
 
 Closed loops must end at a point differing from the first point by an integer
-reciprocal lattice vector within `1e-9` per coordinate. All five `Berry` methods
+reciprocal lattice vector within `1e-9` per coordinate. All five loop and flux methods on `Model`
 return `Result` and accept `&[usize]` for the band selection: array slices and
 borrowed `Vec`s both work. Select at least one distinct, in-range band; loops
 need at least two finite k-points of the model's dimension. The selected band
@@ -1011,39 +1088,59 @@ For a 3D `cut_dot`, pass the two in-plane directions through
 ### Surface Green function
 
 ```rust
-let surface = SurfGreen::from_Model(
+// A 2D bulk model has a one-dimensional boundary.
+let surface = SurfGreen::from_model(
     &model,
     0,       // open lattice direction
-    1e-3,    // imaginary broadening
-    None,    // optional maximum principal-layer range
+    1e-3,    // positive imaginary broadening
+    None,    // use the full hopping range for the principal layer
 )?;
-
-let k_parallel = arr1(&[0.25]);
-let (right_ldos, left_ldos, bulk_ldos) =
-    surface.surf_green_one(&k_parallel, 0.0)?;
-
-let energy = Array1::linspace(-2.0, 2.0, 401);
-let (right_curve, left_curve, bulk_curve) =
-    surface.surf_green_onek(&k_parallel, &energy)?;
+let k = array![0.25];
+let (h0, h01) = surface.principal_layer(&k)?;
+let point = surface.spectrum_at(&k, 0.0)?;
+let energy = EnergyGrid::new(-2.0, 2.0, 401)?;
+let curves = surface.spectrum_on(&k, &energy)?;
+let path = surface.kpath(&array![[0.0], [0.5], [1.0]], 101)?;
+let map = surface.spectrum(&path, &energy)?;
+assert_eq!(curves.left.len(), 401);
+assert_eq!(map.right.dim(), (101, 401));
 ```
 
-The k-vector passed to the surface object has length `DIM - 1`.
-`gen_ham_onek`, `surf_green_one`, `surf_green_onek`, `surf_green_path`,
-`show_arc_state`, and `show_surf_state` return `Result`; propagate with `?`.
-`surf_green_path` returns `(left, right, bulk)`, whereas the single-k methods
-retain `(right, left, bulk)`. Path arrays have shape `(nk, nenergy)`.
-The path and plotting methods no longer accept a `spin` argument. For example:
+Use `DIM - 1` fractional coordinates parallel to the surface. A cap `Some(np)`
+smaller than the hopping range along the open direction is an approximation.
+All three spectra return `SurfaceSpectrum<T>`: `.left`, `.right` and `.bulk`
+are densities `-Im Tr(G)/π` per principal layer. Each field is a scalar for
+`spectrum_at`, an energy vector for `spectrum_on`, or an `(nk, nenergy)`
+array for `spectrum`. `spectrum_on` also accepts a nonempty finite `Array1`
+of energies in any order; `spectrum` can take an already sampled `Array2` of
+momenta. Decimation runs at most ten steps, with residual-coupling threshold
+`1e-8` for one scalar energy and `1e-6` for the grid methods. A finite value
+does not guarantee convergence, especially for small broadening.
 
 ```rust
-let (left, right, bulk) = surface.surf_green_path(&kpoints, -2.0, 2.0, 401)?;
-surface.show_surf_state("surface", &path, &labels, 101, -2.0, 2.0, 401)?;
+let labels = ["Γ", "X", "Γ"];
+surface.show_surf_state("surface", &path, &labels, &energy)?;
+
+// A constant-energy arc requires a 2D surface of a 3D bulk model.
+let surface_2d = SurfGreen::from_model(&model_3d, 2, 1e-3, None)?;
+let mesh = KMesh::new([101, 101])?;
+surface_2d.show_arc_state("arc", &mesh, 0.0)?;
 ```
 
-Path plots use logarithmic normalization and require finite positive densities;
-a constant positive dataset maps to the middle of the color scale. File and
-plotting failures propagate as errors.
+Path plots require distinct energy endpoints and finite positive densities.
+The plot and its data files use separate log scales from `-10` to `10` for
+left, right and bulk (constant positive data maps to zero). Use `spectrum`
+for unscaled densities. Arc data stores unscaled densities and Cartesian
+reciprocal coordinates including `2π`; the image axes are fractional.
+File and plotting failures propagate as errors.
 
 ## 7. Floquet driven systems
+
+Use `Floquet::driven` (in the prelude) on an electronic model or a magnon.
+`model.driven(&drive)` returns `Driven<'a, M>` borrowing both inputs. The
+operations available depend on `M`. The following example uses a 2D electronic
+model with `NoRMatrix`. The [collinear](#collinear-floquet-sweep) and
+[magnon](#floquetsambe-driving-of-a-magnon-model) cases are described below.
 
 `LightMode::a_complex` is the rescaled vector potential `eA/hbar`, in inverse
 lattice-length units. The drive is `a(t) = Re sum_l a_l exp(-ilΩt)`, and
@@ -1052,6 +1149,8 @@ Sambe blocks `H^(m-n) + nW δ_nm`, where `W = omega0_ev = hbar*Ω`. The first
 van Vleck correction is `sum_(n>0) [H^(-n), H^(n)]/(nW)` (negative harmonic first).
 
 ```rust
+use Rustb::fold_quasienergy;
+
 let drive = FloquetDrive::with_modes(
     0.8,
     vec![LightMode::new(
@@ -1065,57 +1164,46 @@ let drive = FloquetDrive::with_modes(
 let truncation = FloquetTruncation::new(1);
 let k = arr1(&[0.2, 0.1]);
 
-let sambe_model = model.floquet_model(&drive, &truncation)?;
+let driven = model.driven(&drive);
+let sambe_model = driven.sambe(&truncation)?;
 // sambe_model.ham and sambe_model.hamR are the real-space Hamiltonian.
-let h_floquet = sambe_model.gen_ham(&k, Gauge::Lattice);
-let mut quasienergy = sambe_model.solve_band_onek(&k)?;
-quasienergy.mapv_inplace(|energy| fold_quasienergy(energy, drive.omega0_ev));
-quasienergy.as_slice_mut().unwrap().sort_by(f64::total_cmp);
+let h_floquet = sambe_model.hamiltonian(at(&k), Gauge::Lattice)?;
+let mut quasienergy = sambe_model.energies(at(&k))?.to_vec();
+for e in &mut quasienergy {
+    *e = fold_quasienergy(*e, drive.omega0_ev);
+}
+quasienergy.sort_by(f64::total_cmp);
 
-let effective =
-    model.floquet_effective_model(&drive, None)?;
-
-// Mutually incoherent beams: evaluate every nonzero mode independently and
-// add its correction around one common static H0. There are no extra weights;
-// each LightMode amplitude already fixes that beam's intensity.
+let effective = driven.effective(None)?; // electronic defaults
 let options = FloquetEffectiveOptions::new()
     .with_order(1)
     .with_harmonic_max(2);
-let effective_incoherent =
-    model.floquet_effective_mode_resolved_model(&drive, Some(&options))?;
+let effective_incoherent = driven.mode_resolved(&options)?;
 
 // Keep van Vleck terms through O(W^-3), without truncating in field amplitude.
 let third_order_options = FloquetEffectiveOptions::new().with_order(3);
-let effective_third_order = model.floquet_effective_model(
-    &drive,
-    Some(&third_order_options),
-)?;
+let effective_third_order = driven.effective(&third_order_options)?;
 
-// Nonzero q requires NoRMatrix. Use one common Cartesian wavevector in
-// inverse-length units to add the same weak-field O(a^2 q/W) correction
-// on top of the third-order uniform baseline.
+// Nonzero q requires NoRMatrix. Add the weak-field O(a^2 q/W) correction
+// to the third-order uniform baseline for one common Cartesian wavevector.
 let q_cartesian = arr1(&[2.0e-3, 0.0]);
-let effective_linear_q = model.floquet_effective_q_model(
-    &drive,
-    Some(&third_order_options),
-    &q_cartesian,
-)?;
+let effective_linear_q = driven.effective_q(&third_order_options, &q_cartesian)?;
 ```
 
-| API | Basis size | Intended regime |
+| Electronic method on `driven` | Basis size | Intended regime |
 |---|---:|---|
-| `floquet_model` | `nsta * (2*n_max + 1)` | Real-space Sambe model with a photon cutoff |
-| `floquet_effective_model` | `nsta` | Coherent off-resonant, high-frequency expansion through the requested finite order |
-| `floquet_effective_sweep` | `nsta` | Compare finite van Vleck orders and input harmonic cutoffs for one coherent uniform drive |
-| `floquet_effective_mode_resolved_model` | `nsta` | Mode-diagonal mutually incoherent correction sum |
-| `floquet_effective_q_model` | `nsta` | One coherent common `q`, through `O(a² q/W)`; nonzero `q` requires `NoRMatrix` |
+| `sambe(&truncation)` | `nsta * (2*n_max + 1)` | Real-space Sambe model with a photon cutoff |
+| `effective(&options)` | `nsta` | Coherent off-resonant, high-frequency expansion through the requested finite order |
+| `sweep(&requests, visit)` | `nsta` | Compare finite van Vleck orders and input harmonic cutoffs for one coherent uniform drive |
+| `mode_resolved(&options)` | `nsta` | Mode-diagonal mutually incoherent correction sum |
+| `effective_q(&options, &q)` | `nsta` | One coherent common `q`, through `O(a² q/W)`; nonzero `q` requires `NoRMatrix` |
 
 All these methods produce ordinary real-space `Model<SPIN, DIM, R>` values
 with the input `R` type; the sweep lends each model to a callback instead of
-returning it. Build the Sambe model once and reuse `gen_ham`,
-`gen_ham_batch` or the ordinary `Solve` methods across a k-path. Use
-`fold_quasienergy` on the unfolded energies and sort afterwards if ascending
-quasienergies are required.
+returning it. An options argument accepts `&options`, `Some(&options)` or
+`None`. Build the Sambe model once and reuse `hamiltonian`, `energies` or
+`eigenpairs` across a k-path. `fold_quasienergy` maps unfolded energies to
+`[-W/2, W/2)`; sort afterwards if ascending quasienergies are required.
 
 For a spatially uniform field, the diagonal-position gauge gives the exact
 time dependence within the model:
@@ -1141,8 +1229,11 @@ embedding is not a micromotion-dressed observable; applying ordinary
 response methods to the result does not establish physical Floquet transport.
 
 `FloquetTruncation::new(N)` controls only the Sambe photon sectors
-`-N..=N`. Their differences require Hamiltonian harmonics through `±2N`;
-converge `N` for the quasienergies of interest. For electronic effective
+`-N..=N`; inspect them with `truncation.n_sector()?` and `truncation.sectors()?`.
+Their differences require Hamiltonian harmonics through `±2N`; converge `N`
+for the quasienergies of interest. Sambe construction checks allocation
+arithmetic and rejects a link when the bounded time-grid fallback cannot
+resolve its harmonics without aliasing. For electronic effective
 models, `FloquetEffectiveOptions` defaults to `order = 1`, `harmonic_max = 2`.
 Order 0 keeps the driven time average. Order `n` adds all terms through
 `W^-n` in the zero-average van Vleck expansion. `h = harmonic_max` cuts off
@@ -1153,15 +1244,15 @@ Results at fixed `h` change with respect to releases whose `harmonic_max` also
 widened the input reads, so re-converge `h` instead of rescaling it.
 
 To test convergence for one coherent uniform drive, pass explicit `(order, h)`
-pairs to `floquet_effective_sweep`, where `h` is `harmonic_max`:
+pairs to `sweep`, where `h` is `harmonic_max`. The request type is
+`(usize, isize)`:
 
 ```rust
 let mut bands_by_request = Vec::new();
-model.floquet_effective_sweep(
-    &drive,
+model.driven(&drive).sweep(
     &[(1, 4), (2, 2), (2, 4), (3, 4)],
     |(order, h), eff| {
-        bands_by_request.push(((order, h), eff.solve_band_onek(&k)?));
+        bands_by_request.push(((order, h), eff.energies(at(&k))?));
         Ok(())
     },
 )?;
@@ -1192,16 +1283,17 @@ one thread (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`) to avoid
 oversubscription. Netlib evaluates one slice at a time for serial matrix
 products; the final inverse still permits column parallelism.
 
-For multiple mutually incoherent modes,
-`floquet_effective_mode_resolved_model` computes
-`H0 + sum_alpha (H_eff[a_alpha] - H0)`. It evaluates each nonzero mode on its
-own and unions the hopping supports. This agrees with random-phase averaging
+`driven.effective` treats all modes as one coherent drive; amplitudes at the
+same harmonic interfere. For mutually incoherent modes, `driven.mode_resolved`
+computes `H0 + sum_alpha (H_eff[a_alpha] - H0)`. It evaluates each nonzero mode
+on its own and unions the hopping supports. There are no extra weights: each
+`LightMode` amplitude fixes its intensity. This agrees with random-phase averaging
 at `O(a²)`; it is not an exact all-orders phase average because higher-order
 cross-intensity terms are omitted. Changing the mode order can change
 floating-point rounding.
 
-For either `R` type, `floquet_effective_q_model` with `q = 0` is identical to
-`floquet_effective_model`. Nonzero `q` is an error for `HasRMatrix`. For
+For either `R` type, `driven.effective_q` with `q = 0` is identical to
+`driven.effective`. Nonzero `q` is an error for `HasRMatrix`. For
 `NoRMatrix`, the linear-`q` correction uses ordinary Cartesian momentum
 derivatives, not numerical differences: for a bond
 `d = (R + tau_j - tau_i) * lat`, `∂_a H_0` is represented by `i*d_a*t(R)`.
@@ -1219,14 +1311,14 @@ two transverse polarization vectors from a propagation direction.
 
 ### Higher orders and numerical limits
 
-Use the same `floquet_effective_model` method for orders above three. Coherent
-models, each mode-resolved contribution, uniform baselines for finite `q` and
-sweep requests all use the Bernoulli recurrence for nontrivial corrections.
+Use `effective` for orders above three as well. Coherent models, each
+mode-resolved contribution, uniform baselines for finite `q` and sweep requests
+all use the Bernoulli recurrence for nontrivial corrections.
 
 ```rust
 let options = FloquetEffectiveOptions::new().with_order(5).with_harmonic_max(3);
-let fifth_order = model.floquet_effective_model(&drive, Some(&options))?;
-let fifth_order_bands = fifth_order.solve_band_onek(&k)?;
+let fifth_order = model.driven(&drive).effective(&options)?;
+let fifth_order_bands = fifth_order.energies(at(&k))?;
 ```
 
 The kernel checks that `H/W` is finite. At each k point it can rescale all
@@ -1252,12 +1344,13 @@ asymptotic error estimate at fixed drive.
 
 ### Collinear Floquet sweep
 
-`pair.floquet_effective_model(&drive, None)?` returns an effective pair for
-the same uniform drive applied separately to each channel. Pass
-`Some(&options)` to use the same custom `FloquetEffectiveOptions` for both.
+`CollinearModel::driven` is inherent. Its `effective` and `sweep` methods
+apply the same uniform drive separately to each channel, preserving basis
+metadata and position-matrix type. `pair.driven(&drive).effective(&options)?`
+returns a validated pair; pass `None` for electronic defaults.
 As on `Model`, the requested finite order applies to the uniform expansion
 and `harmonic_max` cuts off input harmonics only.
-`floquet_effective_sweep` borrows an effective `CollinearModel` in the callback
+`sweep` lends an effective `CollinearModel` to the callback
 for each `(order, harmonic_max)` in input order, including duplicates. An empty
 list is a no-op. It processes consecutive batches of up to two requests,
 retaining the up-channel outputs while solving down. Invalid request parameters
@@ -1273,8 +1366,8 @@ supplies any k-points to diagonalize.
 ```rust
 // Given `pair: CollinearModel<2>` and a 2D `drive: FloquetDrive`.
 let k_chunk = arr2(&[[0.0, 0.0], [0.25, 0.0]]); // caller-owned fractional k-points
-pair.floquet_effective_sweep(&drive, &[(1, 4), (2, 4)], |(order, h), eff| {
-    let (up, down) = eff.solve_band_all_parallel(&k_chunk)?;
+pair.driven(&drive).sweep(&[(1, 4), (2, 4)], |(order, h), eff| {
+    let Channels { up, down } = eff.energies(on(&k_chunk).parallel())?;
     println!("order={order}, h={h}: up={up:?}, down={down:?}");
     Ok(())
 })?;
@@ -1282,29 +1375,35 @@ pair.floquet_effective_sweep(&drive, &[(1, 4), (2, 4)], |(order, h), eff| {
 
 ## 8. Fermi-surface output
 
-```rust
-model.show_fermi_surface(
-    &arr1(&[101usize, 101]),
-    0.0,
-    "fermi_surface",
-)?;
-```
-
-Three-dimensional models can export data for FermiSurfer or XCrySDen:
+`show_fermi_surface` uses a `KMesh<DIM>` for a 2D or 3D model. For a slice
+of a 3D model specify its origin and spans in fractional reciprocal coordinates:
 
 ```rust
-model_3d.write_bxsf(&[50, 50, 50], 0.0, "fermi_surface")?;
+let ef = 0.0;
+let mesh = KMesh::new([101, 101])?;
+model.show_fermi_surface(&mesh, ef, "fermi_surface")?;
 
-write_spin_frmsf(
-    &spin_up_model,
-    &spin_down_model,
-    &[50, 50, 50],
-    0.0,
-    "spin_split",
+let plane = KPlane::<3>::new(
+    [0.0, 0.0, 0.25], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [101, 121],
 )?;
+model_3d.show_fermi_surface_plane(&plane, ef, "fermi_slice")?;
 ```
 
-`show_fermi_surface_plane` extracts a two-dimensional slice of a 3D model.
+For large 3D meshes prefer XCrySDen or FermiSurfer data over rendering a
+3D plot (gnuplot 5.4+). The writers take **mesh counts** (`&[usize; 3]`) and a filename
+prefix. Given a validated `CollinearModel<3>` named `pair`:
+
+```rust
+use Rustb::write_spin_frmsf;
+
+let counts = [50, 50, 50];
+model_3d.write_bxsf(&counts, 0.0, "fermi_surface")?;
+write_spin_frmsf(pair.up(), pair.down(), &counts, 0.0, "spin_split")?;
+```
+
+The reciprocal vectors are rows; the last mesh index varies fastest. BXSF
+stores raw band energies with `E_F` in the header. FRMSF stores `E - E_F`,
+all up bands before down bands, so use one energy reference for both channels.
 
 ## 9. Magnetic fields and unfolding
 
@@ -1320,30 +1419,29 @@ let magnetic = model.add_magnetic_field(
 ```
 
 For a 3D model, `mag_dir` selects the lattice direction parallel to the field.
+An `[m, n]` expansion and `N` total flux quanta give `N/(mn)` quanta per
+primitive plaquette. The single-electron flux quantum here is `h/e`, not the
+superconducting `Rustb::phy_const::phy_0 = h/(2e)` in webers.
 
 ### Band unfolding
 
 ```rust
 let transform = arr2(&[[2.0, 0.0], [0.0, 2.0]]);
 let supercell = model.make_supercell(&transform)?;
-let path = arr2(&[[0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]);
-
-let spectral_weight = supercell.unfold(
-    &transform,
-    &path,
-    401,
-    -3.0,
-    3.0,
-    401,
-    1e-2,
-    1e-5,
-)?;
+let nodes = arr2(&[[0.0, 0.0], [0.5, 0.0], [0.0, 0.0]]);
+let path = model.kpath(&nodes, 401)?; // primitive model
+let energy = EnergyGrid::new(-3.0, 3.0, 601)?;
+let spectral_weight = supercell.unfold(&transform, &path, &energy, 1e-2, 1e-5)?;
+assert_eq!(spectral_weight.dim(), (601, 401)); // (energy, point)
 ```
 
-The unfolding path uses primitive-cell fractional reciprocal coordinates.
-It follows the same node-preserving sampling rules as `k_path`, with distances
-computed from the primitive lattice `transform⁻¹ · supercell.lat`; `nk` must
-be at least the number of path nodes.
+Use primitive-cell fractional reciprocal coordinates and supply the supercell
+matrix `U` (integer entries and determinant greater than one), broadening
+`eta` and determinant tolerance `precision`. `unfold` resamples the
+nodes with the path's point count in the **primitive** metric from
+`U⁻¹ · supercell.lat`, then maps each sample by `k · Uᵀ`. Building `path` on
+the primitive model gives the matching `path.distance` for plotting. As in
+`kpath`, `nk` must be at least the number of nodes.
 
 ## 10. Magnon models and exchange I/O
 
@@ -1356,15 +1454,12 @@ ordered-pair double counting, eV); `spin` holds the spin quantum numbers
 directions.
 
 ```rust
-use ndarray::array;
-use Rustb::{Magnon, Solve};
-
 let lat = array![[3.0]];
 let orb = array![[0.0]];
 let spin = array![1.5];
 let axis = array![[0.0, 0.0, 1.0]];
 
-// Empty model + incremental bond/onsite edits, mirroring Model::tb_model
+// Empty exchange model plus incremental bond and single-ion edits.
 let mut magnon = Magnon::<1>::empty(lat, orb, spin, axis)?;
 magnon.add_iso_exchange(0.02, 0, 0, &array![1])?;
 magnon.add_onsite_diag(0, [0.0, 0.0, 0.001])?;
@@ -1395,9 +1490,6 @@ A magnon model can keep the crystal it belongs to, build supercells, cut
 slabs/dots, and plot bands just like `Model`:
 
 ```rust
-use Rustb::{CutModel, Kpath};
-use Rustb::atom_struct::{Atom, AtomType};
-
 let with_crystal = magnon
     .clone()
     .with_atoms(vec![Atom::new(array![0.0], AtomType::Fe)], vec![0])?;
@@ -1406,13 +1498,16 @@ assert!(with_crystal.has_atoms());
 
 let sc = with_crystal.make_supercell(&array![[3.0]])?;
 let slab = with_crystal.cut_piece(5, 0)?;
-with_crystal.output_POSCAR("magnon_out")?;
-with_crystal.show_band(&array![[0.0], [0.5], [0.0]], &["G", "X", "G"], 101, "magnon_band")?;
+with_crystal.output_poscar("magnon_out")?;
+let path = with_crystal.kpath(&array![[0.0], [0.5], [0.0]], 101)?;
+let bands = with_crystal.energies(on(&path).parallel())?;
+let labels = ["Γ", "X", "Γ"];
+plot::bands(&path, &bands, &labels, "magnon_band")?;
 ```
 
 `Magnon::from_model(&source, &params)` extraction and the TB2J reader fill
 `atoms` and `atom_of_site` automatically from their atom tables, so
-symmetry, supercells, `output_POSCAR`, and atom-resolved analysis can relate a
+symmetry, supercells, `output_poscar`, and atom-resolved analysis can relate a
 magnetic site back to its crystal site. A TB2J label that is not a known element
 keeps the exchange model readable but leaves the atom metadata empty.
 `with_atoms` validates that the mapping is injective, in range, and that every
@@ -1421,8 +1516,10 @@ site centre equals its atom position modulo a lattice vector.
 `Magnon::from_hr(dir, prefix, lat, orb, spin, axis)` reads the matrix alone when
 the geometry is already known. For an incommensurate (or primitive-cell)
 single-Q spiral order, chain `.with_spiral(&q, rotation_axis)?` (`SpiralOrder`).
-Commensurate `make_supercell` automatically rotates each copy's moment axis and
-simplifies `spiral` to `None` once `U * q` is integer.
+A zero propagation vector clears the spiral, as does `.without_spiral()`.
+`spiral = None` means that all order is within the cell, not necessarily that
+all axes are collinear. Commensurate `make_supercell` rotates each copy's
+moment axis and simplifies `spiral` to `None` once `U * q` is integer.
 
 `validate()` enforces the invariants the solver and writer rely on: shapes,
 finite data, positive spins, unit reference axes, unique translations with
@@ -1432,37 +1529,42 @@ finite data, positive spins, unit reference axes, unique translations with
 Spin-wave frequencies follow TB2J: the stored landscape `J` is converted to the
 operator exchange `J / (S_i S_j)` before linear spin-wave theory, so a
 ferromagnetic chain disperses as `omega(q) = (2 / S) [J(0) - J(q)]`.
-`Magnon<DIM>` implements the shared [`Solve`] trait directly:
+`Magnon<DIM>` implements `Solve<Q>` with the same queries as `Model`:
 
 ```rust
-use Rustb::Solve;
-
 let q = array![0.25];
-let omega = magnon.solve_band_onek(&q)?;       // (nspin,), ascending, eV
-let bands = magnon.solve_band_all_parallel(&points)?; // (nq, nspin)
-let (evals, evecs) = magnon.solve_onek(&q)?;   // (nspin,), (nspin, 2*nspin)
-let (all_w, all_v) = magnon.solve_all_parallel(&points)?; // (nq, nspin), (nq, nspin, 2*nspin)
-let h = magnon.gen_bdg(&q)?;                   // 2n x 2n Hermitian Bogoliubov matrix
-let jq = magnon.gen_jq(&q)?;                   // 3n x 3n J(q), eV
-let (omega_grid, dos) =
-    magnon.dos(&array![16usize], 0.0, 0.2, 401, 0.002)?;
+let mesh = KMesh::new([16])?;
+let omega = magnon.energies(at(&q))?;          // (nspin,), ascending, eV
+let bands = magnon.energies(on(&mesh).parallel())?;
+let modes = magnon.eigenpairs(at(&q))?;
+let all = magnon.eigenpairs(on(&mesh).parallel())?;
+assert_eq!(modes.vectors.dim(), (magnon.nband(), magnon.basis_dim()));
+assert_eq!(all.energies.dim(), (16, magnon.nspin()));
+assert_eq!(all.vectors.dim(), (16, magnon.nspin(), 2 * magnon.nspin()));
+let low = magnon.eigenpairs(at(&q).window(0.0, 0.05, 0.0))?;
+let h = magnon.gen_bdg(&q)?;                  // 2n × 2n Hermitian BdG matrix
+let jq = magnon.gen_jq(&q)?;                  // 3n × 3n J(q), eV
+let energy = EnergyGrid::new(0.0, 0.2, 401)?;
+let (omega_grid, dos) = magnon.dos(&mesh, &energy, 0.002)?;
 ```
 
-`solve_onek(&q)` returns `(frequencies, vectors)`: the ascending positive
-frequencies plus the paraunitarily normalized eigenvectors of `gH`, shape
-`(n, 2n)`. Row `m` is `phi_m = (u_m, v_m)` in the Nambu order
-`(a_0..a_{n-1}, a_0^dagger..a_{n-1}^dagger)`, with `phi_m^dagger g phi_m = 1`
-for positive modes and `phi_m` the mode operator's coefficient vector
-(`b_m = phi_m^dagger g psi`). Zero-frequency modes are returned as unit null
-vectors of the BdG matrix because a gapless (Goldstone) mode cannot be
-paraunitarily normalized. `solve_all` / `solve_all_parallel` evaluate a q block,
-and `solve_band_range_onek` / `solve_range_onek` filter to a half-open
-frequency window `(low, high]`.
+For `n = nspin()`, `nband() = n`, `basis_dim() = 2n` and `nsta() = 3n`.
+`gen_bdg` assembles H; it does not diagonalize it. `eigenpairs` returns
+`Eigenpairs<_, _, true>` with ascending nonnegative frequencies and row kets
+of shape `(n, 2n)` at one point. Row `m` is `phi_m = (u_m, v_m)` in Nambu
+order `(a_0..a_{n-1}, a_0^dagger..a_{n-1}^dagger)`. It obeys
+`gH phi_m = omega_m phi_m` with `g = diag(I_n, -I_n)`. Positive modes satisfy
+`phi_m^dagger g phi_m = 1`, and `b_m = phi_m^dagger g psi` is the mode
+operator. Zero-frequency Goldstone modes are returned as unit-Euclidean null
+vectors of H. Do not apply the electronic inner product to these Nambu kets.
 
-`Magnon` also implements `Kpath`, so `magnon.k_path(&path, 101)` samples a band
-path with the same node-preserving rule as `Model`. The solver uses Colpa's
-method through a
-Hermitian eigenfactorization (not a Cholesky factor), so positive-semidefinite
+A batch prepends the point count, even for an empty batch. A point window
+filters the complete branch to `(low, high]` and keeps the same rows in both
+arrays (zero hits give `(0, 2n)` kets). The tolerance must be finite but does
+not change this filtering. `Kpath` preserves the same nodes as for electrons.
+
+The solver uses Colpa's method through a Hermitian eigenfactorization (not a
+Cholesky factor), so positive-semidefinite
 Goldstone references do not require a positive-definite matrix. Directions of
 the BdG spectrum below the relative roundoff floor `8·2n·EPSILON·max|lambda|`
 are treated as numerically null before the Colpa factorization, and mode
@@ -1482,22 +1584,15 @@ of a complex frequency.
 `Magnon::from_model(&source, &params)` is the unified shared-reference
 constructor for electronic exchange extraction. It accepts a
 `Model<true, DIM, R>` (splitting its collinear spin-major blocks) or a
-`CollinearModel<DIM, R>` (using the pair's two spinless channels). The retained
-inherent methods `model.to_magnon(&params)` and `pair.to_magnon(&params)` are
-equivalent entry points. Both constructor calls and concrete method calls need
-no trait import; they borrow the source unchanged and return
-`Result<Magnon<DIM>>` in the same conventions as the hr files.
+`CollinearModel<DIM, R>` (using the pair's two spinless channels). It borrows
+the source unchanged and returns `Result<Magnon<DIM>>` in the same conventions
+as the hr files. No trait import is required for this constructor.
 
-Public `ToMagnon<const DIM: usize>` owns the sole numerical `to_magnon`
-implementation per source. The inherent methods are thin UFCS wrappers calling
-`<Self as ToMagnon<DIM>>::to_magnon(self, params)`; `Magnon::from_model` binds
-`ToMagnon<DIM>` and delegates to the same trait method, without repeating the
-LKAG / TB2J algorithm (magnetic force theorem, local rigid spin rotation,
-complex-energy Green's functions). Use `Rustb::ToMagnon` or
-`Rustb::magnon::ToMagnon` for generic bounds and UFCS.
-
-Migration: `Magnon::from_collinear` is removed without an alias; construct a
-`CollinearModel` and pass it to `Magnon::from_model` instead.
+For method syntax (`model.to_magnon(&params)?` or `pair.to_magnon(&params)?`)
+import **`Rustb::ToMagnon`** or the prelude. `ToMagnon<DIM>` also serves as a
+generic bound. The constructor delegates to the same trait implementation of
+the LKAG / TB2J algorithm (magnetic force theorem, local rigid spin rotation,
+complex-energy Green's functions).
 
 Shift the input model to `E_F = 0` before extraction. For unshifted Wannier90
 files, pass the original Fermi energy as `Model::from_hr`'s third argument
@@ -1509,23 +1604,17 @@ collinear `Model<true, 2, R>`, and `model_up` / `model_dn` are compatible
 `Model<false, 2, R>` channels.
 
 ```rust
-use Rustb::CollinearModel;
-use Rustb::magnon::{ExchangeParams, Magnon};
-
 // 5x5 k-mesh (forced odd), 65 nodes with the default CFR contour.
 let kmesh = array![5usize, 5];
 let params = ExchangeParams::new(&kmesh).with_nz(65);
 
 // One spinful model: [all up orbitals, all down orbitals].
 let magnon = Magnon::from_model(&model_spinful, &params)?;
-// Equivalent retained method, without importing ToMagnon:
-// let magnon = model_spinful.to_magnon(&params)?;
 
 // Or own two spinless models in a validated pair.
 let pair = CollinearModel::new(model_up, model_dn)?;
 let magnon = Magnon::from_model(&pair, &params)?;
-// Equivalent retained method, without importing ToMagnon:
-// let magnon = pair.to_magnon(&params)?;
+// Equivalently, with ToMagnon in scope: pair.to_magnon(&params)?
 ```
 
 The pair constructor requires exactly equal lattices, ordered `Atom` metadata
@@ -1600,7 +1689,7 @@ producing a shifted model.
 ### Floquet superexchange
 
 Start with an undriven `Magnon<DIM>` (for example, one read from exchange files
-or extracted with TB2J). `magnon.floquet_superexchange(&drive, u_ev, harmonic_max)`
+or extracted with TB2J). `magnon.driven(&drive).superexchange(u_ev, harmonic_max)?`
 returns a new `Magnon<DIM>` on the same lattice and exchange support, retaining
 its spin lengths and reference directions. The `FloquetDrive` is spatially
 uniform; its commensurate modes are summed coherently before the Peierls
@@ -1636,21 +1725,17 @@ absence of resonances. The method does not compute a quantum state or
 establish stability of the retained magnetic reference.
 
 ```rust
-use Rustb::floquet::{FloquetDrive, LightMode};
-use Rustb::{Magnon, Solve};
-use ndarray::array;
-use num_complex::Complex;
-
 let dark = Magnon::<2>::read("exchange", "insulator")?;
 let drive = FloquetDrive::with_modes(7.0, vec![
-    LightMode::new(1, array![Complex::new(0.08, 0.0), Complex::new(0.0, 0.04)])]);
-let dressed = dark.floquet_superexchange(&drive, 4.0, 8)?;
-// Check that increasing the cutoff leaves the relevant tensors/bands unchanged
-// within your tolerance before using the result.
-let higher_cutoff = dark.floquet_superexchange(&drive, 4.0, 12)?;
+    LightMode::new(1, array![Complex::new(0.08, 0.0), Complex::new(0.0, 0.04)]),
+]);
+let driven = dark.driven(&drive);
+let dressed = driven.superexchange(4.0, 8)?;
+// Compare the tensors and bands at a larger harmonic cutoff.
+let higher_cutoff = driven.superexchange(4.0, 12)?;
 let q = array![0.25, 0.0];
-let bands = dressed.solve_band_onek(&q)?;
-let bands_check = higher_cutoff.solve_band_onek(&q)?;
+let bands = dressed.energies(at(&q))?;
+let bands_check = higher_cutoff.energies(at(&q))?;
 ```
 
 See the [theory](<src/magnon/driven_theory.md>) for the bond factor and its scope.
@@ -1658,7 +1743,7 @@ See the [theory](<src/magnon/driven_theory.md>) for the bond factor and its scop
 ### Driven exchange and odd-parity magnons
 
 These are independent, lattice-specific tools, not wrappers around
-`Magnon::floquet_superexchange`. The honeycomb closed form is specific to
+`Driven::superexchange`. The honeycomb closed form is specific to
 circularly driven monolayers. The AA-bilayer helper supplies static couplings
 and analytic LSWT; it does not generate driven interlayer or ring couplings.
 
@@ -1749,9 +1834,9 @@ mapping the solver reproduces Eq. (6) to `1e-9` eV. The reference is the Neel
 state, so `K` must be non-positive and `j1 > 0` (antiferromagnetic).
 
 ```rust
-let exchange = DrivenExchange::honeycomb(&params)?;
+// Use the DrivenExchange computed above.
 let magnon = exchange.honeycomb_magnon(1.5, -0.01)?;
-let bands = magnon.solve_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])?;
+let bands = magnon.energies(at(&array![1.0 / 3.0, 2.0 / 3.0]))?;
 ```
 
 ### AA-stacked bilayer
@@ -1798,27 +1883,25 @@ Net ferromagnetic intralayer coupling is the usual A-type condition; the bare
 
 ### Floquet–Sambe driving of a magnon model
 
-The `Floquet` trait on `Magnon` applies a **phenomenological exchange-bond
-drive**, not the Aharonov–Bohm superexchange dressing above. It is not a
-required second step: do not use both to model the same optical process. It
-reuses electronic Floquet parameter types and the shared `Floquet` trait, but
-the outputs differ:
-`Floquet::floquet_model` returns the propagator-based `MagnonSambe` solver;
-`Magnon::floquet_effective_model` returns the time-averaged model (order 0 only).
-`fold_quasienergy` folds into `[-W/2, W/2)`, where `W = drive.omega0_ev`. The
-phenomenological drive dresses exchange bonds with `exp[-i a(t) · d]`.
+On `magnon.driven(&drive)`, `sambe` and `effective` apply a
+**phenomenological exchange-bond drive** `exp[-i a(t) · d]`. This is an
+alternative to the Aharonov–Bohm `superexchange` operation above, not a
+required second step. Do not use both to model the same optical process.
+`sambe` returns the propagator-based `MagnonSambe` solver, not an electronic
+Hamiltonian. Its quasienergies are already folded into `[-W/2, W/2)`, with
+`W = drive.omega0_ev`. `effective` returns an ordinary time-averaged `Magnon`.
 
 ```rust
-use Rustb::floquet::{Floquet, FloquetDrive, FloquetTruncation, LightMode};
-
-let drive = FloquetDrive {
-    omega0_ev: 0.05,
-    modes: vec![LightMode::new(1, array![Complex::new(0.0, 0.02), Complex::new(0.02, 0.0)])],
-};
-let sambe = magnon.floquet_model(&drive, &FloquetTruncation { n_max: 2 })?;
-let quasi = sambe.quasienergies_at(&array![0.25])?;      // folded, n_band values
-let bands = sambe.quasienergy_bands_parallel(&kpoints)?;
-let averaged = magnon.floquet_effective_model(&drive, None)?;  // order 0
+// Given a 2D magnon with cell-periodic order.
+let drive = FloquetDrive::with_modes(0.05, vec![
+    LightMode::new(1, array![Complex::new(0.0, 0.02), Complex::new(0.02, 0.0)]),
+]);
+let driven = magnon.driven(&drive);
+let sambe = driven.sambe(&FloquetTruncation::new(2))?;
+let quasi = sambe.quasienergies_at(&array![0.25, 0.0])?; // nspin values
+let mesh = KMesh::new([11, 11])?;
+let bands = sambe.quasienergy_bands_parallel(mesh.points())?;
+let averaged = driven.effective(None)?; // magnon default: order 0
 ```
 
 The quasienergies come from the **one-period propagator** of the bosonic
@@ -1832,10 +1915,14 @@ time dependence is applied to the *real-space* exchange tensors, where
 built once per time step; building a single Fourier harmonic would not be
 Hermitian.
 
-With no drive the folded quasienergies reproduce the undriven bands exactly; as
-`Omega` exceeds the magnon bandwidth they converge to the `order = 0` effective
-model. Higher van Vleck orders mix particle and hole components, so
-`floquet_effective_model` rejects them with `magnon_effective_order`. The drive
+For stable modes with distinguishable positive norm, the undriven result
+agrees numerically with the static bands after folding and re-sorting.
+A degenerate quasienergy can make the norm selection ambiguous, in which
+case the solver may return an error. The leading high-frequency model is
+the period average; it requires a real-representable exchange tensor.
+Higher van Vleck orders mix particle and hole components, so
+`driven.effective` rejects them with `magnon_effective_order`. Use `None` or
+explicit `FloquetEffectiveOptions::new().with_order(0)`. The drive
 must satisfy the same amplitude/length checks as the electronic path, and the
 current implementation requires `spiral = None` (or `q = 0`)
 because the harmonics do not carry the single-Q rotation.
@@ -1861,30 +1948,34 @@ modes are reported as errors rather than treated as real bands.
 ## 11. Conventions and build notes
 
 - k-points are fractional reciprocal coordinates.
-- The Bloch phase is `exp(2*pi*i*k·R)`.
+- The cell-translation phase is `exp(2*pi*i*k·R)`.
 - Orbital positions are fractional coordinates stored by rows.
 - Real-space lattice vectors are rows of `Model::lat`; fractional row
   coordinates convert as `fractional.dot(lat)`.
 - `Gauge::Lattice` uses only `R` in the Fourier phase.
 - `Gauge::Atom` includes orbital-position phases.
 - A spinful basis is ordered as spin-up orbitals followed by spin-down orbitals.
-- `None` denotes a spin-independent operator; there is no
-  `SpinDirection::None` variant.
+- Use `None` for a spin-independent hopping or a charge-current response.
+  The `spin` operator itself is available only on `Model<true, DIM, R>` and
+  requires `SpinDirection::X`, `Y` or `Z`.
 
 ### Optional cryspglib symmetry
 
 Enable `cryspglib` together with exactly one BLAS backend. Symmetry analysis is
 defined only for 3D models with explicit atoms. Orbital-only models created by
-`tb_model(lat, orb, None)` are valid TB models but deliberately return
-`MissingAtomicStructure` here.
+`Model::new(lat, orb, None)` are valid TB models but deliberately return
+`MissingAtomicStructure` here. The crystal queries are inherent methods;
+`BasisSymmetryRepresentation` is for custom localized basis actions.
 
 ```rust
+use Rustb::ExternalFields;
+
 let atoms = vec![Atom::with_orbitals(
     array![0.0, 0.0, 0.0],
     AtomType::Si,
     [OrbitalId::new(0)],
 )];
-let mut model = Model::<false, 3>::tb_model(
+let mut model = Model::<false, 3>::new(
     Array2::eye(3),
     array![[0.0, 0.0, 0.0]],
     Some(atoms),
@@ -1927,15 +2018,17 @@ Magnetic order is separate. Every Atom has an optional finite Cartesian moment;
 `&moments` variants for a per-call override. Character-table column headers
 come from `character_table_operations()` in canonical database basis; do not
 positionally pair them with `operations`, which stays in model basis. For
-mappings onto `gen_kmesh` order, use
+mappings onto `KMesh` order, use
 `IrreducibleKMesh::rustb_full_to_irreducible`. The mesh methods are always
-Gamma-centered, matching `gen_kmesh`; use `cryspglib::stabilized_reciprocal_mesh`
+Gamma-centered, matching `KMesh`; use `cryspglib::stabilized_reciprocal_mesh`
 directly for a shifted (Monkhorst-Pack) mesh.
 
 To determine whether the actual TB Hamiltonian preserves those structural
 candidates, call the separate exact real-space checker:
 
 ```rust
+use Rustb::HamiltonianSymmetryRequest;
+
 let report = model.check_hamiltonian_symmetry(
     &AtomicOrbitalBasis,
     &HamiltonianSymmetryRequest::default(),
@@ -1966,6 +2059,8 @@ group's family Hall.
 Forced symmetrization is a separate opt-in constructor:
 
 ```rust
+use Rustb::HamiltonianSymmetrizationParameters;
+
 let target = model
     .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())?;
 let symmetrized = model.symmetrize_hamiltonian(
@@ -2105,15 +2200,15 @@ its unitary operations. Both take the same argument types, borrow `&self` and
 return `Result<Self>`, leaving the input unchanged on success or error. Use the
 returned pair for subsequent calculations.
 
-The former `Model::symmetrize_pair`,
-`Model::symmetrize_pair_with_unitary_collinear_spin_group`, and long
-`CollinearModel::symmetrize_pair_with_collinear_spin_group` names are removed
-without aliases. The legacy magnetic-group helper conflated channel exchange
-with antiunitarity, a misleading convention; its removal does not assert that
-magnetic subgroups are mathematically forbidden in the no-SOC limit.
+In the no-SOC limit, channel exchange and antiunitarity are independent.
+Determine a spin group from the crystal and moments rather than inferring
+channel swaps from the antiunitary part of a magnetic group.
 
 ~~~rust
-use Rustb::{CollinearMoments, SpinTolerances, detect_collinear_spin_group};
+use Rustb::{
+    CenterResolvedBasis, CollinearMoments, HamiltonianSymmetrizationParameters,
+    SpinTolerances, detect_collinear_spin_group,
+};
 
 let group = detect_collinear_spin_group(
     &crystal,
@@ -2127,9 +2222,10 @@ let params = HamiltonianSymmetrizationParameters::default();
 let symmetric = pair.symmetrize(&group, &basis, &params)?;
 
 let kpoints = array![[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]];
-let (up_bands, dn_bands) = symmetric.solve_band_all_parallel(&kpoints)?;
-let ((up_energies, up_kets), (dn_energies, dn_kets)) =
-    symmetric.solve_onek(&array![0.0, 0.0, 0.0])?;
+let bands = symmetric.energies(on(&kpoints).parallel())?;
+let gamma = symmetric.eigenpairs(at(&array![0.0, 0.0, 0.0]))?;
+assert_eq!(bands.up.ncols(), gamma.up.energies.len());
+let (dn_energies, dn_kets) = gamma.down.into_parts();
 
 // The original pair is still available; impose only the unitary half on it.
 let unitary_only = pair.symmetrize_unitary(&group, &basis, &params)?;
@@ -2145,6 +2241,8 @@ operations; the unitary-subgroup average uses `|G|`.
 Band labels use the model's atom-centred orbital metadata directly:
 
 ```rust
+use Rustb::IrrepCalculationOptions;
+
 let report = model.calculate_irrep(None)?;
 println!("{report}");
 
@@ -2201,13 +2299,18 @@ cargo build --release --features intel-mkl-system,mimalloc
 
 ### Validation commands
 
+Run from the repository root. Substitute the installed backend as needed;
+the rustdoc header enables KaTeX for mathematical formulas.
+
 ```bash
 cargo fmt --check
 cargo check --all-targets --features openblas-system
-cargo test --release --features intel-mkl-system
-cargo clippy --all-targets --features intel-mkl-system
-cargo doc --no-deps --features intel-mkl-system
+cargo test --release --features openblas-system
+cargo clippy --all-targets --features openblas-system
+RUSTDOCFLAGS="--html-in-header docs-header.html" cargo doc --no-deps --features openblas-system
 ```
 
-Use release mode for numerical tests. Several integration-style tests invoke
-gnuplot and write generated artifacts below `target/test-output/`.
+Use release mode for numerical tests. To include the optional symmetry APIs,
+use `--features openblas-system,cryspglib`. Several tests and examples require
+gnuplot with `pdfcairo`. Look in `target/test-output/` for test artifacts and
+`target/example-output/` for generated example files.

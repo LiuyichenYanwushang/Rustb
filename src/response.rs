@@ -64,7 +64,7 @@
 //! | [`nonlinear`]| Berry dipole $D^{ab;c}$, intrinsic/extrinsic NLH | $\sum_n \int (-\partial f/\partial E_n) v^c_n \Omega_n^{ab}d\mathbf{k}$ |
 //! | [`optical`]  | Optical conductivity $\sigma^{ab}(\omega)$ | $\sum_{n\ne m} \int \frac{(f_n-f_m)K^{ab}_{nm}}{(E_n-E_m)^2-(\omega+i\eta)^2}d\mathbf{k}$ |
 //! | energy cut | 2D Berry dipole line cuts | $\int A_n(k)\delta(E_n-\mu)d^2k$ with finite-T convolution |
-//! | [`traits`]   | `BerryCurvature` trait (per‑k‑point Berry curvature) | |
+//! | [`traits`]   | [`Model::berry_curvature_at`] (per‑k‑point Berry curvature) | |
 //!
 //! ## Quick start
 //!
@@ -86,7 +86,7 @@
 //!     integration: Integration::EnergyCut,
 //! };
 //! // Projection directions and the broadening are method arguments.
-//! let hall_result = model.hall_conductivity(&hall, [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
+//! let hall_result = model.response(&hall).hall([[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
 //!
 //! let optical = Parameters {
 //!     conditions: Conditions {
@@ -97,7 +97,7 @@
 //!     kmesh: [101, 101],
 //!     integration: Integration::Simplex,
 //! };
-//! let optical_result = model.optical_conductivity(&optical, [[1.0, 0.0], [0.0, 1.0]], 1e-3)?;
+//! let optical_result = model.response(&optical).optical([[1.0, 0.0], [0.0, 1.0]], 1e-3)?;
 //! # let _ = (hall_result, optical_result);
 //! # Ok(())
 //! # }
@@ -106,6 +106,9 @@
 //!
 //! # API contract
 //!
+//! - [`Model::response`] borrows a model and its [`Parameters`] to create a
+//!   reusable [`Response`] handle. No k-mesh calculation runs until a method
+//!   is called on the handle.
 //! - One shared `Parameters<DIM>` holds exactly the conditions (temperature in
 //!   kelvin, chemical potential in eV, photon frequency in eV), the uniform
 //!   k-mesh and the integration algorithm. Every field is required.
@@ -119,7 +122,7 @@
 //!   compile instead of failing at run time.
 //! - DC entry points require `omega_ev: Sampling::Fixed(0.0)`. The optical
 //!   and intrinsic nonlinear Hall entry points are charge-only, and
-//!   `intrinsic_nonlinear_hall` takes no broadening because it broadens no
+//!   [`Response::intrinsic_hall`] takes no broadening because it broadens no
 //!   denominator.
 //! - Direct, simplex and energy-cut algorithms are selected through
 //!   [`Integration`]; each entry point states which algorithms it accepts.
@@ -138,11 +141,11 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
-//! model.set_onsite(&arr1(&[0.2, -0.2]), None);
+//! model.set_onsite(&arr1(&[0.2, -0.2]), None)?;
 //!
 //! // A fixed DC point: the Hall response is one scalar.
 //! let dc: Parameters<2> = Parameters {
@@ -150,7 +153,7 @@
 //!     kmesh: [41, 41],
 //!     integration: Integration::EnergyCut,
 //! };
-//! let hall = model.hall_conductivity(&dc, [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
+//! let hall = model.response(&dc).hall([[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
 //! assert_eq!(hall.conductivity.len(), 1);
 //! assert!(hall.single().is_some());
 //!
@@ -164,7 +167,7 @@
 //!     kmesh: [41, 41],
 //!     integration: Integration::Simplex,
 //! };
-//! let optical = model.optical_conductivity(&scan, [[1.0, 0.0], [0.0, 1.0]], 1e-2)?;
+//! let optical = model.response(&scan).optical([[1.0, 0.0], [0.0, 1.0]], 1e-2)?;
 //! assert_eq!(optical.conductivity.ncols(), 31);
 //! # Ok(())
 //! # }
@@ -191,7 +194,41 @@ pub use config::{
 pub use linear::HallConductivityResult;
 pub use nonlinear::NonlinearHallResult;
 pub use optical::OpticalConductivityResult;
-pub use traits::{BandBerryCurvature, BerryCurvature};
+pub use traits::BandBerryCurvature;
+
+use crate::{Model, NoRMatrix, RMatrixData};
+
+/// Brillouin-zone responses of a model at the specified [`Parameters`].
+///
+/// Create this handle with [`Model::response`]. It borrows both inputs and
+/// performs no preparation. Each call validates its own requirements and
+/// shares one k-mesh preparation across all samples of that call, not across
+/// different calls. For per-k-point quantities use the methods on [`Model`].
+///
+/// Only [`Self::hall`] and [`Self::extrinsic_hall`] accept a spin direction.
+/// A spin optical response is not a valid request, even for a spinful model:
+///
+/// ```compile_fail,E0061
+/// use Rustb::{Response, SpinDirection};
+/// fn spin_optical(response: &Response<'_, true, 2>) {
+///     let _ = response.optical([[1., 0.], [0., 1.]], 1e-3, Some(SpinDirection::Z));
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Response<'a, const SPIN: bool, const DIM: usize, R: RMatrixData = NoRMatrix> {
+    pub(crate) model: &'a Model<SPIN, DIM, R>,
+    pub(crate) params: &'a Parameters<DIM>,
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Borrow the model and parameters for one or more response calculations.
+    pub fn response<'a>(&'a self, params: &'a Parameters<DIM>) -> Response<'a, SPIN, DIM, R> {
+        Response {
+            model: self,
+            params,
+        }
+    }
+}
 
 // Internal numerical machinery shared with crate-level tests and
 // `quantum_geometry`; it is deliberately not part of the public API.
@@ -205,7 +242,7 @@ pub(crate) use energy_cut::read_reset_fermi_cut_counts;
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-    use crate::{Model, QuantumGeometry};
+    use crate::{EnergyGrid, KMesh};
     use ndarray::prelude::*;
 
     /// Broadening shared by the regression parameter sets.
@@ -248,19 +285,19 @@ mod regression_tests {
     // deliberately avoid reflection symmetries that could conceal a biased
     // tetrahedralization. Berry curvature is nonzero locally and odd in k.
     fn time_reversal_model() -> Model<false, 3> {
-        let mut model = Model::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
-        model.set_onsite(&array![2.5, -2.5], None);
+        let mut model = Model::new(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
+        model.set_onsite(&array![2.5, -2.5], None).unwrap();
         for (r, amplitude) in [(array![1, 0, 0], 1.0), (array![0, 1, 1], 0.3)] {
-            model.add_hop(amplitude / 2.0, 0, 1, &r, None);
-            model.add_hop(amplitude / 2.0, 0, 1, &(-&r), None);
+            model.add_hop(amplitude / 2.0, 0, 1, &r, None).unwrap();
+            model.add_hop(amplitude / 2.0, 0, 1, &(-&r), None).unwrap();
         }
         for (r, amplitude) in [(array![0, 1, 0], 1.0), (array![1, 0, 1], 0.2)] {
-            model.add_hop(-amplitude / 2.0, 0, 1, &r, None);
-            model.add_hop(amplitude / 2.0, 0, 1, &(-&r), None);
+            model.add_hop(-amplitude / 2.0, 0, 1, &r, None).unwrap();
+            model.add_hop(amplitude / 2.0, 0, 1, &(-&r), None).unwrap();
         }
         for (r, amplitude) in [(array![0, 0, 1], 1.0), (array![1, 1, 0], 0.3)] {
-            model.add_hop(amplitude / 2.0, 0, 0, &r, None);
-            model.add_hop(-amplitude / 2.0, 1, 1, &r, None);
+            model.add_hop(amplitude / 2.0, 0, 0, &r, None).unwrap();
+            model.add_hop(-amplitude / 2.0, 1, 1, &r, None).unwrap();
         }
         model
     }
@@ -282,32 +319,33 @@ mod regression_tests {
             .unwrap();
         assert!(local.berry_curvature.iter().any(|x| x.abs() > 1e-4));
         let direct = model
-            .hall_conductivity(&params, dirs2(), time_reversal_eta, None)
+            .response(&params)
+            .hall(dirs2(), time_reversal_eta, None)
             .unwrap()
             .conductivity;
         params.integration = Integration::EnergyCut;
         let ec = model
-            .hall_conductivity(&params, dirs2(), time_reversal_eta, None)
+            .response(&params)
+            .hall(dirs2(), time_reversal_eta, None)
             .unwrap()
             .conductivity;
         params.integration = Integration::Simplex;
         params.conditions.t_kelvin = Sampling::Fixed(500.0);
         let geometry = model
-            .quantum_geometry(&params, dirs2(), time_reversal_eta)
+            .response(&params)
+            .quantum_geometry(dirs2(), time_reversal_eta)
             .unwrap()
             .berry_curvature;
         params.conditions.mu_ev = Sampling::Fixed(-2.4);
         params.conditions.omega_ev = Sampling::Values(array![0.0, 0.7, 2.0]);
         let xy = model
-            .optical_conductivity(&params, dirs2(), time_reversal_eta)
+            .response(&params)
+            .optical(dirs2(), time_reversal_eta)
             .unwrap()
             .conductivity;
         let yx = model
-            .optical_conductivity(
-                &params,
-                [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
-                time_reversal_eta,
-            )
+            .response(&params)
+            .optical([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], time_reversal_eta)
             .unwrap()
             .conductivity;
         let optical = (&xy - &yx).iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
@@ -324,19 +362,23 @@ mod regression_tests {
         // Gapped QWZ model, with flat extra dimensions. Unlike a TR model its
         // Hall signal is nonzero, including partially occupied bands.
         let mut model =
-            Model::<false, DIM>::tb_model(Array2::eye(DIM), Array2::zeros((2, DIM)), None).unwrap();
-        model.set_onsite(&array![-1.0, 1.0], None);
+            Model::<false, DIM>::new(Array2::eye(DIM), Array2::zeros((2, DIM)), None).unwrap();
+        model.set_onsite(&array![-1.0, 1.0], None).unwrap();
         let mut x = Array1::zeros(DIM);
         x[0] = 1;
         let mut y = Array1::zeros(DIM);
         y[1] = 1;
-        model.add_hop(num_complex::Complex::new(0.0, -0.5), 0, 1, &x, None);
-        model.add_hop(num_complex::Complex::new(0.0, 0.5), 0, 1, &(-&x), None);
-        model.add_hop(-0.5, 0, 1, &y, None);
-        model.add_hop(0.5, 0, 1, &(-&y), None);
+        model
+            .add_hop(num_complex::Complex::new(0.0, -0.5), 0, 1, &x, None)
+            .unwrap();
+        model
+            .add_hop(num_complex::Complex::new(0.0, 0.5), 0, 1, &(-&x), None)
+            .unwrap();
+        model.add_hop(-0.5, 0, 1, &y, None).unwrap();
+        model.add_hop(0.5, 0, 1, &(-&y), None).unwrap();
         for r in [x, y] {
-            model.add_hop(0.5, 0, 0, &r, None);
-            model.add_hop(-0.5, 1, 1, &r, None);
+            model.add_hop(0.5, 0, 0, &r, None).unwrap();
+            model.add_hop(-0.5, 1, 1, &r, None).unwrap();
         }
         let mut params = Parameters {
             conditions: mu_conditions(&array![-1.7, -1.3, 0.0, 1.3, 1.7], 0.0),
@@ -344,19 +386,22 @@ mod regression_tests {
             integration: Integration::Direct,
         };
         let zero = model
-            .hall_conductivity(&params, dirs2(), ETA_EV, None)
+            .response(&params)
+            .hall(dirs2(), ETA_EV, None)
             .unwrap()
             .conductivity;
         params.conditions.t_kelvin = Sampling::Fixed(600.0);
         let reference = model
-            .hall_conductivity(&params, dirs2(), ETA_EV, None)
+            .response(&params)
+            .hall(dirs2(), ETA_EV, None)
             .unwrap()
             .conductivity;
         assert!((&zero - &reference).iter().any(|x| x.abs() > 1e-4));
         params.kmesh = mesh;
         params.integration = Integration::EnergyCut;
         let ec = model
-            .hall_conductivity(&params, dirs2(), ETA_EV, None)
+            .response(&params)
+            .hall(dirs2(), ETA_EV, None)
             .unwrap()
             .conductivity;
         let error = (&ec - &reference)
@@ -463,16 +508,14 @@ mod regression_tests {
     #[test]
     fn spinless_extrinsic_rejects_a_spin_current_before_preparation() {
         use crate::response::config::counters;
-        let model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        let model = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
         let params = Parameters {
             conditions: mu_conditions(&array![-1.0, 0.0, 1.0], 0.0),
             kmesh: [5, 6],
             integration: Integration::Direct,
         };
         let (eigen, tracking, result) = counters::measure(|| {
-            model.extrinsic_nonlinear_hall(
-                &params,
+            model.response(&params).extrinsic_hall(
                 dirs3(),
                 ETA_EV,
                 Some(crate::SpinDirection::Z),
@@ -486,18 +529,9 @@ mod regression_tests {
         assert_eq!((eigen, tracking), (0, 0));
     }
 
-    type ExtrinsicActor<const SPIN: bool> = fn(
-        &Model<SPIN, 2>,
-        &Parameters<2>,
-        [[f64; 2]; 3],
-        f64,
-        Option<crate::SpinDirection>,
-        FieldSymmetry,
-    ) -> crate::Result<NonlinearHallResult>;
-
-    fn check_extrinsic_field_permutations<const SPIN: bool>(calculate: ExtrinsicActor<SPIN>) {
+    fn check_extrinsic_field_permutations<const SPIN: bool>() {
         use crate::thermodynamics::fermi_derivative_from_width;
-        let mut model = Model::<SPIN, 2>::tb_model(
+        let mut model = Model::<SPIN, 2>::new(
             Array2::eye(2),
             Array2::zeros((if SPIN { 1 } else { 2 }, 2)),
             None,
@@ -555,7 +589,10 @@ mod regression_tests {
                 params.conditions.t_kelvin = Sampling::Fixed(temperature);
                 let directions = base_directions;
                 let ordered = FieldSymmetry::Ordered;
-                let first = calculate(&model, &params, directions, ETA_EV, spin, ordered).unwrap();
+                let response = model.response(&params);
+                let first = response
+                    .extrinsic_hall(directions, ETA_EV, spin, ordered)
+                    .unwrap();
                 nonzero |= first.conductivity.iter().any(|x| x.abs() > 1e-5);
                 if integration == Integration::Direct {
                     let scale = 1e-16;
@@ -570,15 +607,10 @@ mod regression_tests {
                     if let Sampling::Fixed(t_kelvin) = &mut scaled_params.conditions.t_kelvin {
                         *t_kelvin *= scale;
                     }
-                    let scaled = calculate(
-                        &scaled_model,
-                        &scaled_params,
-                        directions,
-                        ETA_EV * scale,
-                        spin,
-                        ordered,
-                    )
-                    .unwrap();
+                    let scaled = scaled_model
+                        .response(&scaled_params)
+                        .extrinsic_hall(directions, ETA_EV * scale, spin, ordered)
+                        .unwrap();
                     assert!(
                         (&scaled.conductivity - &first.conductivity)
                             .iter()
@@ -626,27 +658,16 @@ mod regression_tests {
                 }
                 let mut swapped_directions = base_directions;
                 swapped_directions.swap(1, 2);
-                let second =
-                    calculate(&model, &params, swapped_directions, ETA_EV, spin, ordered).unwrap();
+                let second = response
+                    .extrinsic_hall(swapped_directions, ETA_EV, spin, ordered)
+                    .unwrap();
                 let symmetrized_field = FieldSymmetry::Symmetrized;
-                let swapped = calculate(
-                    &model,
-                    &params,
-                    swapped_directions,
-                    ETA_EV,
-                    spin,
-                    symmetrized_field,
-                )
-                .unwrap();
-                let symmetrized = calculate(
-                    &model,
-                    &params,
-                    base_directions,
-                    ETA_EV,
-                    spin,
-                    symmetrized_field,
-                )
-                .unwrap();
+                let swapped = response
+                    .extrinsic_hall(swapped_directions, ETA_EV, spin, symmetrized_field)
+                    .unwrap();
+                let symmetrized = response
+                    .extrinsic_hall(base_directions, ETA_EV, spin, symmetrized_field)
+                    .unwrap();
                 assert_eq!(symmetrized.diagnostics, first.diagnostics);
                 let expected = (&first.conductivity + &second.conductivity) * 0.5;
                 for ((&actual, &swapped), &expected) in symmetrized
@@ -662,23 +683,18 @@ mod regression_tests {
                 // the current distinct so the charge Berry curvature does not
                 // vanish merely because its two directions coincide.
                 let equal_directions = [base_directions[0], base_directions[1], base_directions[1]];
-                let equal_ordered =
-                    calculate(&model, &params, equal_directions, ETA_EV, spin, ordered).unwrap();
+                let equal_ordered = response
+                    .extrinsic_hall(equal_directions, ETA_EV, spin, ordered)
+                    .unwrap();
                 if spin.is_none() {
                     assert!(
                         equal_ordered.conductivity.iter().any(|x| x.abs() > 1e-5),
                         "equal-field charge response must be nonzero: SPIN={SPIN}, {integration:?}, T={temperature}"
                     );
                 }
-                let equal_symmetrized = calculate(
-                    &model,
-                    &params,
-                    equal_directions,
-                    ETA_EV,
-                    spin,
-                    symmetrized_field,
-                )
-                .unwrap();
+                let equal_symmetrized = response
+                    .extrinsic_hall(equal_directions, ETA_EV, spin, symmetrized_field)
+                    .unwrap();
                 assert!(
                     (&equal_symmetrized.conductivity - &equal_ordered.conductivity)
                         .iter()
@@ -692,15 +708,10 @@ mod regression_tests {
                     .slice_move(ndarray::s![..;2]);
                 assert!(strided_mu.as_slice().is_none());
                 strided_params.conditions.mu_ev = Sampling::Values(strided_mu);
-                let strided = calculate(
-                    &model,
-                    &strided_params,
-                    equal_directions,
-                    ETA_EV,
-                    spin,
-                    ordered,
-                )
-                .unwrap();
+                let strided = model
+                    .response(&strided_params)
+                    .extrinsic_hall(equal_directions, ETA_EV, spin, ordered)
+                    .unwrap();
                 assert_eq!(strided.axis, equal_ordered.axis);
                 assert!(
                     (&strided.conductivity - &equal_ordered.conductivity)
@@ -714,21 +725,13 @@ mod regression_tests {
 
     #[test]
     fn extrinsic_symmetrization_reuses_the_ordered_charge_and_spin_kernels() {
-        check_extrinsic_field_permutations::<false>(
-            |model, params, directions, eta_ev, spin, field_symmetry| {
-                model.extrinsic_nonlinear_hall(params, directions, eta_ev, spin, field_symmetry)
-            },
-        );
-        check_extrinsic_field_permutations::<true>(
-            |model, params, directions, eta_ev, spin, field_symmetry| {
-                model.extrinsic_nonlinear_hall(params, directions, eta_ev, spin, field_symmetry)
-            },
-        );
+        check_extrinsic_field_permutations::<false>();
+        check_extrinsic_field_permutations::<true>();
     }
 
     #[test]
     fn response_entry_points_reject_invalid_model_data() {
-        let base = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+        let base = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
         let conditions = Conditions::fixed(0.0, 0.0, 0.0);
         let rank2 = Parameters {
             conditions: Conditions::fixed(0.0, 0.0, 0.0),
@@ -740,6 +743,8 @@ mod regression_tests {
             kmesh: [2, 2],
             integration: Integration::Direct,
         };
+        let mesh = KMesh::new([2, 2]).unwrap();
+        let energy = EnergyGrid::new(-1.0, 1.0, 3).unwrap();
         for invalid in 0..3 {
             let mut model = base.clone();
             match invalid {
@@ -748,11 +753,11 @@ mod regression_tests {
                 _ => model.ham = ndarray::Array3::zeros((1, 2, 2)),
             }
             assert!(matches!(
-                model.hall_conductivity(&rank2, dirs2(), ETA_EV, None),
+                model.response(&rank2).hall(dirs2(), ETA_EV, None),
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
             assert!(matches!(
-                model.quantum_geometry(&rank2, dirs2(), ETA_EV),
+                model.response(&rank2).quantum_geometry(dirs2(), ETA_EV),
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
             assert!(matches!(
@@ -780,12 +785,11 @@ mod regression_tests {
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
             assert!(matches!(
-                model.optical_conductivity(&rank2, dirs2(), ETA_EV),
+                model.response(&rank2).optical(dirs2(), ETA_EV),
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
             assert!(matches!(
-                model.extrinsic_nonlinear_hall(
-                    &rank3,
+                model.response(&rank3).extrinsic_hall(
                     dirs3(),
                     ETA_EV,
                     None,
@@ -794,17 +798,17 @@ mod regression_tests {
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
             assert!(matches!(
-                model.intrinsic_nonlinear_hall(&rank3, dirs3()),
+                model.response(&rank3).intrinsic_hall(dirs3()),
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
             assert!(matches!(
-                model.dos(&array![2, 2], -1.0, 1.0, 3, 0.1),
+                model.dos(&mesh, &energy, 0.1),
                 Err(crate::TbError::InvalidModelInvariant { .. })
             ));
         }
         for (lower, upper) in [(f64::NAN, 1.0), (-1.0, f64::INFINITY)] {
             assert!(matches!(
-                base.dos(&array![2, 2], lower, upper, 3, 0.1),
+                EnergyGrid::new(lower, upper, 3),
                 Err(crate::TbError::InvalidEnergyRange { .. })
             ));
         }
@@ -815,7 +819,7 @@ mod regression_tests {
     // instead of silently collapsing to the exact zero-temperature occupation.
     #[test]
     fn response_entry_points_reject_invalid_temperature() {
-        let model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+        let model = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
         let k = array![0.0, 0.0];
         let k_points = array![[0.0, 0.0], [0.5, 0.5]];
         for invalid in [-1.0, f64::NAN, f64::INFINITY] {
@@ -833,22 +837,19 @@ mod regression_tests {
             rank3.conditions.t_kelvin = Sampling::Fixed(invalid);
             for rejected in [
                 model
-                    .hall_conductivity(&rank2, dirs2(), ETA_EV, None)
-                    .map(|_| ()),
-                model.quantum_geometry(&rank2, dirs2(), ETA_EV).map(|_| ()),
-                model
-                    .optical_conductivity(&rank2, dirs2(), ETA_EV)
+                    .response(&rank2)
+                    .hall(dirs2(), ETA_EV, None)
                     .map(|_| ()),
                 model
-                    .extrinsic_nonlinear_hall(
-                        &rank3,
-                        dirs3(),
-                        ETA_EV,
-                        None,
-                        FieldSymmetry::Symmetrized,
-                    )
+                    .response(&rank2)
+                    .quantum_geometry(dirs2(), ETA_EV)
                     .map(|_| ()),
-                model.intrinsic_nonlinear_hall(&rank3, dirs3()).map(|_| ()),
+                model.response(&rank2).optical(dirs2(), ETA_EV).map(|_| ()),
+                model
+                    .response(&rank3)
+                    .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                    .map(|_| ()),
+                model.response(&rank3).intrinsic_hall(dirs3()).map(|_| ()),
                 model
                     .occupied_berry_curvature_at(&k, &rank2.conditions, dirs2(), ETA_EV, None)
                     .map(|_| ()),
@@ -879,14 +880,10 @@ mod regression_tests {
             integration: Integration::Direct,
         };
         for rejected in [
-            model.extrinsic_nonlinear_hall(
-                &cold,
-                dirs3(),
-                ETA_EV,
-                None,
-                FieldSymmetry::Symmetrized,
-            ),
-            model.intrinsic_nonlinear_hall(&cold, dirs3()),
+            model
+                .response(&cold)
+                .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized),
+            model.response(&cold).intrinsic_hall(dirs3()),
         ] {
             assert!(matches!(
                 rejected,
@@ -899,7 +896,7 @@ mod regression_tests {
     /// optical responses, used by the sampled-axis regressions.
     fn sampled_axis_model() -> Model<false, 2> {
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
         model.ham[[0, 0, 0]].re = 0.7;
         model.ham[[0, 1, 1]].re = -0.7;
         for (r, amplitude) in [
@@ -949,9 +946,7 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned = model
-                .hall_conductivity(&scan, dirs2(), ETA_EV, None)
-                .unwrap();
+            let scanned = model.response(&scan).hall(dirs2(), ETA_EV, None).unwrap();
             assert!(matches!(scanned.axis, ResponseAxis::ChemicalPotential(_)));
             assert_eq!(scanned.conductivity.len(), chemical_potentials.len());
             assert_axis_matters(
@@ -964,9 +959,7 @@ mod regression_tests {
                     kmesh: mesh,
                     integration,
                 };
-                let expected = model
-                    .hall_conductivity(&single, dirs2(), ETA_EV, None)
-                    .unwrap();
+                let expected = model.response(&single).hall(dirs2(), ETA_EV, None).unwrap();
                 assert!(expected.axis.is_fixed());
                 assert_close(
                     scanned.conductivity[index],
@@ -982,7 +975,10 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned = model.quantum_geometry(&scan, dirs2(), ETA_EV).unwrap();
+            let scanned = model
+                .response(&scan)
+                .quantum_geometry(dirs2(), ETA_EV)
+                .unwrap();
             assert_axis_matters(
                 scanned.metric.iter().copied(),
                 "quantum-geometry chemical-potential scan",
@@ -993,7 +989,10 @@ mod regression_tests {
                     kmesh: mesh,
                     integration,
                 };
-                let expected = model.quantum_geometry(&single, dirs2(), ETA_EV).unwrap();
+                let expected = model
+                    .response(&single)
+                    .quantum_geometry(dirs2(), ETA_EV)
+                    .unwrap();
                 assert_close(scanned.metric[index], expected.metric[0], "quantum metric");
                 assert_close(
                     scanned.berry_curvature[index],
@@ -1010,11 +1009,13 @@ mod regression_tests {
                 integration,
             };
             let extrinsic = model
-                .extrinsic_nonlinear_hall(&scan, dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                .response(&scan)
+                .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
                 .unwrap()
                 .conductivity;
             let intrinsic = model
-                .intrinsic_nonlinear_hall(&scan, dirs3())
+                .response(&scan)
+                .intrinsic_hall(dirs3())
                 .unwrap()
                 .conductivity;
             assert_axis_matters(
@@ -1032,13 +1033,8 @@ mod regression_tests {
                     integration,
                 };
                 let expected = model
-                    .extrinsic_nonlinear_hall(
-                        &single,
-                        dirs3(),
-                        ETA_EV,
-                        None,
-                        FieldSymmetry::Symmetrized,
-                    )
+                    .response(&single)
+                    .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
                     .unwrap();
                 assert!(expected.axis.is_fixed());
                 assert_close(
@@ -1046,7 +1042,7 @@ mod regression_tests {
                     expected.conductivity[0],
                     "extrinsic nonlinear Hall",
                 );
-                let expected = model.intrinsic_nonlinear_hall(&single, dirs3()).unwrap();
+                let expected = model.response(&single).intrinsic_hall(dirs3()).unwrap();
                 assert_close(
                     intrinsic[index],
                     expected.conductivity[0],
@@ -1077,9 +1073,7 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned = model
-                .hall_conductivity(&scan, dirs2(), ETA_EV, None)
-                .unwrap();
+            let scanned = model.response(&scan).hall(dirs2(), ETA_EV, None).unwrap();
             assert!(matches!(scanned.axis, ResponseAxis::Temperature(_)));
             assert_axis_matters(
                 scanned.conductivity.iter().copied(),
@@ -1094,7 +1088,8 @@ mod regression_tests {
                 assert_close(
                     scanned.conductivity[index],
                     model
-                        .hall_conductivity(&single, dirs2(), ETA_EV, None)
+                        .response(&single)
+                        .hall(dirs2(), ETA_EV, None)
                         .unwrap()
                         .single()
                         .unwrap(),
@@ -1114,7 +1109,7 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned = model.optical_conductivity(&scan, dirs2(), ETA_EV).unwrap();
+            let scanned = model.response(&scan).optical(dirs2(), ETA_EV).unwrap();
             assert!(matches!(scanned.axis, ResponseAxis::Frequency(_)));
             assert_eq!(scanned.conductivity.ncols(), frequencies.len());
             assert_axis_matters(
@@ -1127,9 +1122,7 @@ mod regression_tests {
                     kmesh: mesh,
                     integration,
                 };
-                let expected = model
-                    .optical_conductivity(&single, dirs2(), ETA_EV)
-                    .unwrap();
+                let expected = model.response(&single).optical(dirs2(), ETA_EV).unwrap();
                 for component in 0..scanned.conductivity.nrows() {
                     let left = scanned.conductivity[[component, index]];
                     let right = expected.conductivity[[component, 0]];
@@ -1158,11 +1151,8 @@ mod regression_tests {
             kmesh: mesh,
             integration: Integration::Direct,
         };
-        let (single_eigen, single_tracking, _) = counters::measure(|| {
-            model
-                .hall_conductivity(&single, dirs2(), ETA_EV, None)
-                .unwrap()
-        });
+        let (single_eigen, single_tracking, _) =
+            counters::measure(|| model.response(&single).hall(dirs2(), ETA_EV, None).unwrap());
         assert_eq!(
             single_eigen, prepared,
             "the measurement lost the k-mesh preparation"
@@ -1174,11 +1164,8 @@ mod regression_tests {
             kmesh: mesh,
             integration: Integration::Direct,
         };
-        let (scan_eigen, _, _) = counters::measure(|| {
-            model
-                .hall_conductivity(&scan, dirs2(), ETA_EV, None)
-                .unwrap()
-        });
+        let (scan_eigen, _, _) =
+            counters::measure(|| model.response(&scan).hall(dirs2(), ETA_EV, None).unwrap());
         assert_eq!(
             scan_eigen, single_eigen,
             "16 chemical potentials must not repeat the k-mesh preparation"
@@ -1195,7 +1182,8 @@ mod regression_tests {
         };
         let (temperature_eigen, _, _) = counters::measure(|| {
             model
-                .hall_conductivity(&temperature_scan, dirs2(), ETA_EV, None)
+                .response(&temperature_scan)
+                .hall(dirs2(), ETA_EV, None)
                 .unwrap()
         });
         assert_eq!(
@@ -1208,11 +1196,8 @@ mod regression_tests {
             kmesh: mesh,
             integration: Integration::EnergyCut,
         };
-        let (cut_eigen, cut_tracking, _) = counters::measure(|| {
-            model
-                .hall_conductivity(&cut, dirs2(), ETA_EV, None)
-                .unwrap()
-        });
+        let (cut_eigen, cut_tracking, _) =
+            counters::measure(|| model.response(&cut).hall(dirs2(), ETA_EV, None).unwrap());
         assert_eq!(
             cut_eigen, prepared,
             "energy-cut integration must prepare the vertices once"
@@ -1231,8 +1216,12 @@ mod regression_tests {
             kmesh: mesh,
             integration: Integration::Direct,
         };
-        let (geometry_eigen, geometry_tracking, _) =
-            counters::measure(|| model.quantum_geometry(&geometry, dirs2(), ETA_EV).unwrap());
+        let (geometry_eigen, geometry_tracking, _) = counters::measure(|| {
+            model
+                .response(&geometry)
+                .quantum_geometry(dirs2(), ETA_EV)
+                .unwrap()
+        });
         assert_eq!(geometry_eigen, prepared, "quantum geometry prepares once");
         assert_eq!(geometry_tracking, 0);
 
@@ -1243,7 +1232,8 @@ mod regression_tests {
         };
         let (geometry_simplex_eigen, geometry_simplex_tracking, _) = counters::measure(|| {
             model
-                .quantum_geometry(&geometry_simplex, dirs2(), ETA_EV)
+                .response(&geometry_simplex)
+                .quantum_geometry(dirs2(), ETA_EV)
                 .unwrap()
         });
         assert_eq!(geometry_simplex_eigen, prepared);
@@ -1256,13 +1246,8 @@ mod regression_tests {
         };
         let (extrinsic_eigen, extrinsic_tracking, _) = counters::measure(|| {
             model
-                .extrinsic_nonlinear_hall(
-                    &extrinsic_cut,
-                    dirs3(),
-                    ETA_EV,
-                    None,
-                    FieldSymmetry::Symmetrized,
-                )
+                .response(&extrinsic_cut)
+                .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
                 .unwrap()
         });
         assert_eq!(extrinsic_eigen, prepared);
@@ -1278,7 +1263,8 @@ mod regression_tests {
         };
         let (intrinsic_eigen, intrinsic_tracking, _) = counters::measure(|| {
             model
-                .intrinsic_nonlinear_hall(&intrinsic_direct, dirs3())
+                .response(&intrinsic_direct)
+                .intrinsic_hall(dirs3())
                 .unwrap()
         });
         assert_eq!(intrinsic_eigen, prepared);
@@ -1291,7 +1277,8 @@ mod regression_tests {
         };
         let (intrinsic_cut_eigen, intrinsic_cut_tracking, _) = counters::measure(|| {
             model
-                .intrinsic_nonlinear_hall(&intrinsic_cut, dirs3())
+                .response(&intrinsic_cut)
+                .intrinsic_hall(dirs3())
                 .unwrap()
         });
         assert_eq!(intrinsic_cut_eigen, prepared);
@@ -1308,7 +1295,8 @@ mod regression_tests {
         };
         let (optical_eigen, _, _) = counters::measure(|| {
             model
-                .optical_conductivity(&optical_scan, dirs2(), ETA_EV)
+                .response(&optical_scan)
+                .optical(dirs2(), ETA_EV)
                 .unwrap()
         });
         assert_eq!(optical_eigen, prepared, "optical prepares once per k-point");
@@ -1326,7 +1314,8 @@ mod regression_tests {
         };
         let (tensor_eigen, tensor_tracking, _) = counters::measure(|| {
             model
-                .optical_conductivity_tensor(&optical_tensor, ETA_EV)
+                .response(&optical_tensor)
+                .optical_tensor(ETA_EV)
                 .unwrap()
         });
         assert_eq!(tensor_eigen, prepared);
@@ -1341,7 +1330,7 @@ mod regression_tests {
         // No hoppings: every response kernel is zero. At E=mu=0 an infinite
         // Fermi window would nevertheless produce 0 * infinity = NaN.
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
         model.ham[[0, 1, 1]].re = 1.0;
         for temperature in [0.0, 1e-320, 3e-320, 1e-310] {
             for t_kelvin in [
@@ -1359,8 +1348,7 @@ mod regression_tests {
                 };
                 for evaluate in [
                     |model: &Model<false, 2>, params: &Parameters<2>| {
-                        model.extrinsic_nonlinear_hall(
-                            params,
+                        model.response(params).extrinsic_hall(
                             dirs3(),
                             ETA_EV,
                             None,
@@ -1368,7 +1356,7 @@ mod regression_tests {
                         )
                     },
                     |model: &Model<false, 2>, params: &Parameters<2>| {
-                        model.intrinsic_nonlinear_hall(params, dirs3())
+                        model.response(params).intrinsic_hall(dirs3())
                     },
                 ] {
                     let (eigen, tracking, result) = counters::measure(|| evaluate(&model, &params));
@@ -1402,7 +1390,7 @@ mod regression_tests {
         // A k-independent, gapped Hamiltonian has zero velocity, including at
         // a chemical potential equal to one band's energy.
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
         model.ham[[0, 1, 1]].re = 1.0;
         for t_kelvin in [
             Sampling::Fixed(temperature),
@@ -1419,8 +1407,7 @@ mod regression_tests {
             };
             for evaluate in [
                 |model: &Model<false, 2>, params: &Parameters<2>| {
-                    model.extrinsic_nonlinear_hall(
-                        params,
+                    model.response(params).extrinsic_hall(
                         dirs3(),
                         ETA_EV,
                         None,
@@ -1428,7 +1415,7 @@ mod regression_tests {
                     )
                 },
                 |model: &Model<false, 2>, params: &Parameters<2>| {
-                    model.intrinsic_nonlinear_hall(params, dirs3())
+                    model.response(params).intrinsic_hall(dirs3())
                 },
             ] {
                 let result = evaluate(&model, &params).unwrap();
@@ -1461,7 +1448,10 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned = model.quantum_geometry(&scan, dirs2(), ETA_EV).unwrap();
+            let scanned = model
+                .response(&scan)
+                .quantum_geometry(dirs2(), ETA_EV)
+                .unwrap();
             assert!(matches!(scanned.axis, ResponseAxis::Temperature(_)));
             assert_axis_matters(
                 scanned.metric.iter().copied(),
@@ -1473,7 +1463,10 @@ mod regression_tests {
                     kmesh: mesh,
                     integration,
                 };
-                let expected = model.quantum_geometry(&single, dirs2(), ETA_EV).unwrap();
+                let expected = model
+                    .response(&single)
+                    .quantum_geometry(dirs2(), ETA_EV)
+                    .unwrap();
                 assert_close(
                     scanned.metric[index],
                     expected.metric[0],
@@ -1499,11 +1492,13 @@ mod regression_tests {
                 integration,
             };
             let extrinsic = model
-                .extrinsic_nonlinear_hall(&scan, dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                .response(&scan)
+                .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
                 .unwrap()
                 .conductivity;
             let intrinsic = model
-                .intrinsic_nonlinear_hall(&scan, dirs3())
+                .response(&scan)
+                .intrinsic_hall(dirs3())
                 .unwrap()
                 .conductivity;
             assert_axis_matters(
@@ -1523,13 +1518,8 @@ mod regression_tests {
                 assert_close(
                     extrinsic[index],
                     model
-                        .extrinsic_nonlinear_hall(
-                            &single,
-                            dirs3(),
-                            ETA_EV,
-                            None,
-                            FieldSymmetry::Symmetrized,
-                        )
+                        .response(&single)
+                        .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
                         .unwrap()
                         .conductivity[0],
                     "temperature extrinsic nonlinear Hall",
@@ -1537,7 +1527,8 @@ mod regression_tests {
                 assert_close(
                     intrinsic[index],
                     model
-                        .intrinsic_nonlinear_hall(&single, dirs3())
+                        .response(&single)
+                        .intrinsic_hall(dirs3())
                         .unwrap()
                         .conductivity[0],
                     "temperature intrinsic nonlinear Hall",
@@ -1558,7 +1549,7 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned = model.optical_conductivity(&scan, dirs2(), ETA_EV).unwrap();
+            let scanned = model.response(&scan).optical(dirs2(), ETA_EV).unwrap();
             assert_axis_matters(
                 scanned.conductivity.iter().map(|value| value.norm()),
                 "optical temperature scan",
@@ -1573,9 +1564,7 @@ mod regression_tests {
                 kmesh: mesh,
                 integration,
             };
-            let scanned_mu = model
-                .optical_conductivity(&mu_scan, dirs2(), ETA_EV)
-                .unwrap();
+            let scanned_mu = model.response(&mu_scan).optical(dirs2(), ETA_EV).unwrap();
             assert_axis_matters(
                 scanned_mu.conductivity.iter().map(|value| value.norm()),
                 "optical chemical-potential scan",
@@ -1586,9 +1575,7 @@ mod regression_tests {
                     kmesh: mesh,
                     integration,
                 };
-                let expected = model
-                    .optical_conductivity(&single, dirs2(), ETA_EV)
-                    .unwrap();
+                let expected = model.response(&single).optical(dirs2(), ETA_EV).unwrap();
                 for component in 0..scanned.conductivity.nrows() {
                     let left = scanned.conductivity[[component, index]];
                     let right = expected.conductivity[[component, 0]];
@@ -1604,9 +1591,7 @@ mod regression_tests {
                     kmesh: mesh,
                     integration,
                 };
-                let expected = model
-                    .optical_conductivity(&single, dirs2(), ETA_EV)
-                    .unwrap();
+                let expected = model.response(&single).optical(dirs2(), ETA_EV).unwrap();
                 for component in 0..scanned_mu.conductivity.nrows() {
                     let left = scanned_mu.conductivity[[component, index]];
                     let right = expected.conductivity[[component, 0]];
@@ -1621,7 +1606,7 @@ mod regression_tests {
 
     /// A frequency-independent response must reject a sampled frequency instead
     /// of returning copies of one value labelled as a frequency dependence.
-    /// `optical_conductivity` is the one entry point where the axis is physical.
+    /// Only the optical methods have a physical frequency axis.
     #[test]
     fn dc_responses_reject_a_sampled_frequency() {
         use crate::response::config::counters;
@@ -1644,13 +1629,18 @@ mod regression_tests {
         };
         for rejected in [
             model
-                .hall_conductivity(&rank2, dirs2(), ETA_EV, None)
+                .response(&rank2)
+                .hall(dirs2(), ETA_EV, None)
                 .map(|_| ()),
-            model.quantum_geometry(&rank2, dirs2(), ETA_EV).map(|_| ()),
             model
-                .extrinsic_nonlinear_hall(&rank3, dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                .response(&rank2)
+                .quantum_geometry(dirs2(), ETA_EV)
                 .map(|_| ()),
-            model.intrinsic_nonlinear_hall(&rank3, dirs3()).map(|_| ()),
+            model
+                .response(&rank3)
+                .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                .map(|_| ()),
+            model.response(&rank3).intrinsic_hall(dirs3()).map(|_| ()),
         ] {
             assert!(matches!(
                 rejected,
@@ -1662,34 +1652,35 @@ mod regression_tests {
         }
         for (label, measured) in [
             (
-                "hall_conductivity",
+                "hall",
                 counters::measure(|| {
                     model
-                        .hall_conductivity(&rank2, dirs2(), ETA_EV, None)
+                        .response(&rank2)
+                        .hall(dirs2(), ETA_EV, None)
                         .map(|_| ())
                 }),
             ),
             (
                 "quantum_geometry",
-                counters::measure(|| model.quantum_geometry(&rank2, dirs2(), ETA_EV).map(|_| ())),
-            ),
-            (
-                "extrinsic_nonlinear_hall",
                 counters::measure(|| {
                     model
-                        .extrinsic_nonlinear_hall(
-                            &rank3,
-                            dirs3(),
-                            ETA_EV,
-                            None,
-                            FieldSymmetry::Symmetrized,
-                        )
+                        .response(&rank2)
+                        .quantum_geometry(dirs2(), ETA_EV)
                         .map(|_| ())
                 }),
             ),
             (
-                "intrinsic_nonlinear_hall",
-                counters::measure(|| model.intrinsic_nonlinear_hall(&rank3, dirs3()).map(|_| ())),
+                "extrinsic_hall",
+                counters::measure(|| {
+                    model
+                        .response(&rank3)
+                        .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                        .map(|_| ())
+                }),
+            ),
+            (
+                "intrinsic_hall",
+                counters::measure(|| model.response(&rank3).intrinsic_hall(dirs3()).map(|_| ())),
             ),
         ] {
             let (eigen, tracking, _) = measured;
@@ -1706,9 +1697,7 @@ mod regression_tests {
             kmesh: mesh,
             integration: Integration::Simplex,
         };
-        let scanned = model
-            .optical_conductivity(&optical, dirs2(), ETA_EV)
-            .unwrap();
+        let scanned = model.response(&optical).optical(dirs2(), ETA_EV).unwrap();
         assert!(matches!(scanned.axis, ResponseAxis::Frequency(_)));
         assert_eq!(scanned.conductivity.ncols(), 3);
     }
@@ -1747,25 +1736,24 @@ mod regression_tests {
             };
             assert_parameter_rejected_before_preparation("omega_ev", || {
                 model
-                    .hall_conductivity(&rank2, dirs2(), ETA_EV, None)
+                    .response(&rank2)
+                    .hall(dirs2(), ETA_EV, None)
                     .map(|_| ())
-            });
-            assert_parameter_rejected_before_preparation("omega_ev", || {
-                model.quantum_geometry(&rank2, dirs2(), ETA_EV).map(|_| ())
             });
             assert_parameter_rejected_before_preparation("omega_ev", || {
                 model
-                    .extrinsic_nonlinear_hall(
-                        &rank3,
-                        dirs3(),
-                        ETA_EV,
-                        None,
-                        FieldSymmetry::Symmetrized,
-                    )
+                    .response(&rank2)
+                    .quantum_geometry(dirs2(), ETA_EV)
                     .map(|_| ())
             });
             assert_parameter_rejected_before_preparation("omega_ev", || {
-                model.intrinsic_nonlinear_hall(&rank3, dirs3()).map(|_| ())
+                model
+                    .response(&rank3)
+                    .extrinsic_hall(dirs3(), ETA_EV, None, FieldSymmetry::Symmetrized)
+                    .map(|_| ())
+            });
+            assert_parameter_rejected_before_preparation("omega_ev", || {
+                model.response(&rank3).intrinsic_hall(dirs3()).map(|_| ())
             });
             // The band-resolved per-k kernels take no thermodynamic state, so a
             // nonzero frequency cannot reach them at all; only the
@@ -1787,7 +1775,7 @@ mod regression_tests {
                     .map(|_| ())
             });
             // The same fixed nonzero frequency is physical for optical response.
-            assert!(model.optical_conductivity(&rank2, dirs2(), ETA_EV).is_ok());
+            assert!(model.response(&rank2).optical(dirs2(), ETA_EV).is_ok());
         }
     }
 
@@ -1795,20 +1783,20 @@ mod regression_tests {
     /// optical, quantum-geometry and intrinsic nonlinear Hall signatures take no
     /// `spin` argument, so these requests are compile errors rather than
     /// runtime rejections. The reachable runtime part of the old contract — the
-    /// spinless model's rejection in `hall_conductivity` — is covered by
+    /// spinless model's rejection in `hall` — is covered by
     /// `spin_hall_and_berry_match_independent_spinless_sectors`.
     #[test]
     fn charge_only_responses_have_no_spin_argument() {
         fn check<const SPIN: bool>() {
-            let model =
-                Model::<SPIN, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+            let model = Model::<SPIN, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
             let params = Parameters {
                 conditions: Conditions::fixed(300.0, -0.5, 0.0),
                 kmesh: [3, 4],
                 integration: Integration::Direct,
             };
-            assert!(model.optical_conductivity(&params, dirs2(), ETA_EV).is_ok());
-            assert!(model.quantum_geometry(&params, dirs2(), ETA_EV).is_ok());
+            let response: Response<'_, SPIN, 2> = model.response(&params);
+            assert!(response.optical(dirs2(), ETA_EV).is_ok());
+            assert!(response.quantum_geometry(dirs2(), ETA_EV).is_ok());
             assert!(
                 model
                     .quantum_geometry_at(&array![0.2, 0.3], dirs2(), ETA_EV)
@@ -1853,19 +1841,15 @@ mod regression_tests {
         };
 
         // Warm up allocator/caches before the measured calls.
-        model
-            .hall_conductivity(&direct, directions, eta, None)
-            .unwrap();
-        model
-            .hall_conductivity(&cut, directions, eta, None)
-            .unwrap();
+        model.response(&direct).hall(directions, eta, None).unwrap();
+        model.response(&cut).hall(directions, eta, None).unwrap();
 
         macro_rules! report {
             ($name:expr, $params:expr) => {{
                 let session = profile::enable();
                 let start = std::time::Instant::now();
                 let result = model
-                    .hall_conductivity(&$params, directions, eta, None)
+                    .response(&$params).hall(directions, eta, None)
                     .unwrap();
                 let wall = start.elapsed();
                 drop(session);
@@ -1921,11 +1905,11 @@ mod regression_tests {
         };
 
         // Warm up before measuring.
-        model.optical_conductivity_tensor(&params, ETA_EV).unwrap();
+        model.response(&params).optical_tensor(ETA_EV).unwrap();
 
         let session = profile::enable();
         let start = std::time::Instant::now();
-        let result = model.optical_conductivity_tensor(&params, ETA_EV).unwrap();
+        let result = model.response(&params).optical_tensor(ETA_EV).unwrap();
         let wall = start.elapsed();
         drop(session);
         let stages = profile::snapshot();
@@ -1972,13 +1956,15 @@ mod regression_tests {
 
         // Warm up before measuring.
         model
-            .hall_conductivity(&params, directions, ETA_EV, None)
+            .response(&params)
+            .hall(directions, ETA_EV, None)
             .unwrap();
 
         let session = profile::enable();
         let start = std::time::Instant::now();
         let result = model
-            .hall_conductivity(&params, directions, ETA_EV, None)
+            .response(&params)
+            .hall(directions, ETA_EV, None)
             .unwrap();
         let wall = start.elapsed();
         drop(session);

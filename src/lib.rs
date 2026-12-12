@@ -19,45 +19,42 @@
 //!
 //! - [`Model<SPIN, DIM, R>`](Model): spin, real-space dimension, and
 //!   [`NoRMatrix`] or [`HasRMatrix`] position-matrix storage.
-//!   - **Build and edit:** [`tb_model`](Model::tb_model), [`Atom`], [`OrbProj`];
+//!   - **Build and edit:** [`new`](Model::new), [`Atom`], [`OrbProj`];
 //!     in-place edits include [`set_hop`](Model::set_hop), [`add_hop`](Model::add_hop),
 //!     [`set_onsite`](Model::set_onsite), [`remove_atom`](Model::remove_atom),
 //!     and [`reorder_atom`](Model::reorder_atom).
 //!   - **Structure transforms:** [`make_supercell`](Model::make_supercell),
-//!     [`shift_to_atom`](Model::shift_to_atom) and its alias [`move_to_atom`](Model::move_to_atom)
-//!     return new models. The alignment methods move only atom-owned orbital
-//!     coordinates and leave the real-space Hamiltonian and position matrix unchanged.
-//!   - **Wannier90 and structure I/O:** [`from_hr`](Wannier90::from_hr) (3D),
-//!     [`output_hr`](OutPut::output_hr), [`output_r`](Model::output_r) (requires
-//!     [`HasRMatrix`]), [`output_win`](OutPut::output_win),
-//!     [`output_xyz`](OutPut::output_xyz), [`output_POSCAR`](OutPut::output_POSCAR).
-//!   - **Sampling and bands:** [`gen_kmesh`], [`gen_kplane`],
-//!     [`k_path`](Kpath::k_path), [`gen_ham`](Model::gen_ham),
-//!     [`gen_v`](Velocity::gen_v), [`solve_onek`](Solve::solve_onek),
-//!     [`solve_band_all_parallel`](Solve::solve_band_all_parallel),
-//!     [`dos`](Model::dos), [`show_band`](OutPut::show_band).
-//!   - **Geometry and topology:** [`berry_curvature_at`](BerryCurvature::berry_curvature_at),
-//!     [`quantum_geometry_at`](QuantumGeometry::quantum_geometry_at),
-//!     [`berry_loop`](Berry::berry_loop), [`wannier_centre`](Berry::wannier_centre),
-//!     [`orb_angular`](Model::orb_angular) (orbital angular momentum).
+//!     [`shift_to_atom`](Model::shift_to_atom)
+//!     return new models. The alignment method moves only atom-owned orbital
+//!     coordinates and leaves the real-space Hamiltonian and position matrix unchanged.
+//!   - **Wannier90 and structure I/O:** [`from_hr`](Model::from_hr) (3D),
+//!     [`output_hr`](Model::output_hr), [`output_r`](Model::output_r) (requires
+//!     [`HasRMatrix`]), [`output_win`](Model::output_win),
+//!     [`output_xyz`](Model::output_xyz), [`output_poscar`](Model::output_poscar).
+//!   - **Sampling and bands:** [`KMesh`], [`KPlane`], [`Kpath::kpath`] → [`KPath`],
+//!     [`at`] and [`on`] → [`Solve::energies`] or [`Solve::eigenpairs`].
+//!     [`Model::hamiltonian`], [`Model::velocity`] and [`Model::velocity_projected`]
+//!     take the same point or batch queries. Use [`EnergyGrid`] for [`Model::dos`],
+//!     [`SurfGreen::spectrum`] and unfolding; plot computed bands with [`plot::bands`].
+//!   - **Geometry and topology:** [`berry_curvature_at`](Model::berry_curvature_at),
+//!     [`quantum_geometry_at`](Model::quantum_geometry_at),
+//!     [`berry_loop`](Model::berry_loop), [`wannier_centre`](Model::wannier_centre),
+//!     [`Model::orbital_angular`] (local operator), [`Model::orbital_angular_momentum`]
+//!     (Bloch bands), [`Model::spin`] and [`Model::spin_expectation`] (spinful only).
 //!   - **Boundaries, Fermi surfaces, and unfolding:** [`cut_piece`](CutModel::cut_piece),
 //!     [`cut_dot`](CutModel::cut_dot), [`SurfGreen`] (semi-infinite surface spectra),
-//!     [`show_fermi_surface`](FermiSurface::show_fermi_surface), [`unfold`](Unfold::unfold).
-//!   - **Brillouin-zone responses** ([`Parameters<DIM>`](Parameters)):
-//!     - Linear: [`hall_conductivity`](Model::hall_conductivity),
-//!       [`quantum_geometry`](Model::quantum_geometry).
-//!     - Optical: [`optical_conductivity`](Model::optical_conductivity),
-//!       [`optical_conductivity_tensor`](Model::optical_conductivity_tensor).
-//!     - Nonlinear: [`extrinsic_nonlinear_hall`](Model::extrinsic_nonlinear_hall),
-//!       [`intrinsic_nonlinear_hall`](Model::intrinsic_nonlinear_hall).
+//!     [`show_fermi_surface`](Model::show_fermi_surface), [`unfold`](Model::unfold).
+//!   - **Brillouin-zone responses:** [`Model::response`] borrows [`Parameters`].
+//!     - Linear: [`Response::hall`], [`Response::quantum_geometry`].
+//!     - Optical: [`Response::optical`], [`Response::optical_tensor`].
+//!     - Nonlinear: [`Response::extrinsic_hall`], [`Response::intrinsic_hall`].
 //!   - **Fields and effective models:**
-//!     - Static magnetic field: [`add_magnetic_field`](MagneticField::add_magnetic_field).
+//!     - Static magnetic field: [`add_magnetic_field`](Model::add_magnetic_field).
 //!     - Hubbard: [`HubbardModel`] → [`solve_hartree_fock`](HubbardModel::solve_hartree_fock).
-//!     - Floquet: [`FloquetDrive`] → [`floquet_model`](Floquet::floquet_model) (enlarged Sambe basis),
-//!       or [`floquet_effective_model`](Model::floquet_effective_model),
-//!       [`floquet_effective_mode_resolved_model`](Model::floquet_effective_mode_resolved_model),
-//!       [`floquet_effective_q_model`](Model::floquet_effective_q_model) (same-size models).
-//! - [`CollinearModel<DIM, R>`](CollinearModel): uncoupled up/down channels;
+//!     - Floquet: [`Floquet::driven`] borrows a [`FloquetDrive`] and returns a [`Driven`]
+//!       context for Sambe, effective, mode-resolved, finite-q or sweep calculations.
+//! - [`CollinearModel<DIM, R>`](CollinearModel): [`Solve`] returns [`Channels`] with named
+//!   `up` and `down` fields. For other independent calculations use [`CollinearModel::try_map_channels`].
 //!   [`to_spinful`](CollinearModel::to_spinful) borrows the pair and returns a
 //!   spin-major, block-diagonal `Model<true, DIM, R>`, retaining independent centres
 //!   and full position blocks when present. No SOC or spin-flips are added.
@@ -77,13 +74,11 @@
 //!     [`cut_piece`](CutModel::cut_piece), [`cut_dot`](CutModel::cut_dot).
 //!   - **Extract and store exchange:** [`Magnon::from_model`],
 //!     [`from_hr`](Magnon::from_hr), [`read`](Magnon::read),
-//!     [`output_hr`](Magnon::output_hr), [`output_POSCAR`](Magnon::output_POSCAR),
-//!     [`show_band`](Magnon::show_band).
+//!     [`output_hr`](Magnon::output_hr), [`output_poscar`](Magnon::output_poscar),
+//!     [`plot::bands`].
 //!   - **Spin waves:** [`gen_jq`](Magnon::gen_jq), [`gen_bdg`](Magnon::gen_bdg),
-//!     [`Solve`] (`solve_band_onek`, `solve_onek`, `solve_all_parallel`, ...),
-//!     [`dos`](Magnon::dos).
-//!   - **Driven magnons:** [`floquet_superexchange`](Magnon::floquet_superexchange),
-//!     [`Floquet::floquet_model`] → [`MagnonSambe`],
+//!     [`Solve`] (positive Colpa branch, Nambu kets), [`Magnon::dos`].
+//!   - **Driven magnons:** [`Driven::superexchange`], [`Driven::sambe`] → [`MagnonSambe`],
 //!     [`MagnonSambe::new_aharonov_casher`].
 //!
 //! </details>
@@ -95,9 +90,9 @@
 <details open>
 <summary>Crystal and Hamiltonian symmetry (cryspglib, 3D)</summary>
 
-- **Crystal and magnetic groups:** [`crystal_symmetry`](CrystalSymmetry::crystal_symmetry),
-  [`magnetic_crystal_symmetry`](CrystalSymmetry::magnetic_crystal_symmetry),
-  [`irreducible_kmesh`](CrystalSymmetry::irreducible_kmesh),
+- **Crystal and magnetic groups:** [`crystal_symmetry`](Model::crystal_symmetry),
+  [`magnetic_crystal_symmetry`](Model::magnetic_crystal_symmetry),
+  [`irreducible_kmesh`](Model::irreducible_kmesh),
   [`high_symmetry_kpoints`](CrystalSymmetryDataset::high_symmetry_kpoints),
   [`character_table_at`](CrystalSymmetryDataset::character_table_at).
 - **Check or project a Hamiltonian:** [`check_hamiltonian_symmetry`](Model::check_hamiltonian_symmetry)
@@ -134,16 +129,17 @@ Enable the `cryspglib` feature to include the crystal and Hamiltonian symmetry b
 //!
 //! where t_{ij} are hopping parameters and epsilon_i are on-site energies.
 //!
-//! The Bloch Hamiltonian at a given k-point is:
+//! In [`Gauge::Lattice`], with fractional reciprocal coordinates and cell indices:
 //!
 //! ```math
-//! H_{mn}(\mathbf{k}) = \sum_{\mathbf{R}} H_{mn}(\mathbf{R})\, e^{i \mathbf{k} \cdot \mathbf{R}}
+//! H_{mn}(\mathbf{k}) = \sum_{\mathbf{R}} H_{mn}(\mathbf{R})\, e^{2\pi i \mathbf{k} \cdot \mathbf{R}}
 //! ```
 //!
-//! where R runs over lattice vectors and H_{mn}(R) is the
-//! hopping matrix element from orbital n to orbital m.
+//! `H[R,m,n] = ⟨m,0|H|n,R⟩`. In [`Gauge::Atom`], replace `R` in the phase
+//! by `R + τ_n − τ_m`, using the centre of each basis state separately.
 //!
-//! For transport, the Berry curvature is computed as:
+//! For a nondegenerate band, with diagonal position and no broadening, the
+//! charge Berry curvature uses Cartesian derivatives in the Atom gauge:
 //!
 //! ```math
 //! \Omega_n(\mathbf{k}) = -2\,\operatorname{Im}\sum_{m\neq n}
@@ -151,12 +147,10 @@ Enable the `cryspglib` feature to include the crystal and Hamiltonian symmetry b
 //!      {(E_n - E_m)^2}
 //! ```
 //!
-//! and the anomalous Hall conductivity follows from the Brillouin-zone integral:
-//!
-//! ```math
-//! \sigma_{xy} = \frac{e^2}{\hbar} \int \frac{d^d k}{(2\pi)^d}\,
-//! \sum_n f_n(\mathbf{k})\, \Omega_n(\mathbf{k})
-//! ```
+//! For charge currents [`Response::hall`] returns the occupation-weighted integral
+//! over fractional momenta divided by the signed lattice determinant. For a
+//! right-handed lattice the physical anomalous Hall conductivity is that
+//! integral times `−e²/ℏ` (convert lattice length units as needed).
 //!
 //! ## Quick start
 //!
@@ -169,7 +163,7 @@ Enable the `cryspglib` feature to include the crystal and Hamiltonian symmetry b
 //! # fn main() -> Result<()> {
 //! use ndarray::prelude::*;
 //! use num_complex::Complex;
-//! use Rustb::*;
+//! use Rustb::{prelude::*, write_txt};
 //!
 //! // --- Build the graphene tight-binding model ---
 //! let t1 = Complex::new(1.0, 0.0);     // nearest-neighbor hopping
@@ -181,18 +175,18 @@ Enable the `cryspglib` feature to include the crystal and Hamiltonian symmetry b
 //! // Two sublattice sites in fractional coordinates
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
 //!
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.set_onsite(&arr1(&[delta, -delta]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.set_onsite(&arr1(&[delta, -delta]), None)?;
 //!
 //! // Nearest-neighbor hoppings (A <-> B)
-//! model.add_hop(t1, 0, 1, &array![0, 0], None);
-//! model.add_hop(t1, 0, 1, &array![-1, 0], None);
-//! model.add_hop(t1, 0, 1, &array![0, -1], None);
+//! model.add_hop(t1, 0, 1, &array![0, 0], None)?;
+//! model.add_hop(t1, 0, 1, &array![-1, 0], None)?;
+//! model.add_hop(t1, 0, 1, &array![0, -1], None)?;
 //!
 //! // Next-nearest-neighbor hoppings (A-A and B-B)
 //! for &(i, j) in &[(0, 0), (1, 1)] {
 //!     for r in &[array![1, 0], array![0, 1], array![1, -1]] {
-//!         model.add_hop(t2, i, j, r, None);
+//!         model.add_hop(t2, i, j, r, None)?;
 //!     }
 //! }
 //!
@@ -200,7 +194,9 @@ Enable the `cryspglib` feature to include the crystal and Hamiltonian symmetry b
 //! let nk = 1001;
 //! let path = arr2(&[[0.0, 0.0], [2.0 / 3.0, 1.0 / 3.0], [0.5, 0.5], [0.0, 0.0]]);
 //! let label = vec!["G", "K", "M", "G"];
-//! model.show_band(&path, &label, nk, "graphene")?;
+//! let path = model.kpath(&path, nk)?;
+//! let bands = model.energies(on(&path).parallel())?;
+//! plot::bands(&path, &bands, &label, "graphene")?;
 //!
 //! // --- Zigzag nanoribbon and edge states ---
 //! let U = arr2(&[[1.0, 1.0], [-1.0, 1.0]]);
@@ -208,11 +204,14 @@ Enable the `cryspglib` feature to include the crystal and Hamiltonian symmetry b
 //! let zig_model = super_model.cut_piece(100, 0)?;
 //! let path_edge = arr2(&[[0.0, 0.0], [0.0, 0.5], [0.0, 1.0]]);
 //! let label_edge = vec!["G", "M", "G"];
-//! zig_model.show_band(&path_edge, &label_edge, 501, "graphene_zig")?;
+//! let path_edge = zig_model.kpath(&path_edge, 501)?;
+//! let edge_bands = zig_model.energies(on(&path_edge).parallel())?;
+//! plot::bands(&path_edge, &edge_bands, &label_edge, "graphene_zig")?;
 //!
 //! // --- Density of states ---
-//! let kmesh = arr1(&[101, 101]);
-//! let (energies, dos) = model.dos(&kmesh, -3.0, 3.0, 1000, 1e-2)?;
+//! let kmesh = KMesh::new([101, 101])?;
+//! let axis = EnergyGrid::new(-3., 3., 1000)?;
+//! let (energies, dos) = model.dos(&kmesh, &axis, 1e-2)?;
 //! // Write DOS data to a text file
 //! let dos_data = ndarray::stack![Axis(0), energies, dos];
 //! write_txt(&dos_data, "dos.dat")?;
@@ -224,6 +223,7 @@ pub mod atom_struct;
 #[cfg(feature = "cryspglib")]
 pub mod crystal_symmetry;
 pub mod cut;
+mod eigenpairs;
 pub mod error;
 pub mod fermi_surface;
 pub mod floquet;
@@ -252,7 +252,9 @@ pub mod ndarray_lapack;
 pub mod orbital_angular;
 pub mod output;
 pub mod phy_const;
+pub mod plot;
 pub mod quantum_geometry;
+pub mod query;
 pub mod response;
 pub mod solve_ham;
 pub mod surfgreen;
@@ -263,15 +265,15 @@ pub mod wannier90;
 pub use crate::atom_struct::{Atom, AtomId, AtomType, OrbProj, OrbitalId};
 #[cfg(feature = "cryspglib")]
 pub use crate::crystal_symmetry::{
-    CrystalSymmetry, CrystalSymmetryDataset, CrystalSymmetryOperation, ExternalFields,
-    HighSymmetryKPoint, IrreducibleKMesh, MagneticCrystalSymmetry, MagneticGroupType,
-    MagneticTableColumns, SymmetryParameters,
+    CrystalSymmetryDataset, CrystalSymmetryOperation, ExternalFields, HighSymmetryKPoint,
+    IrreducibleKMesh, MagneticCrystalSymmetry, MagneticGroupType, MagneticTableColumns,
+    SymmetryParameters,
 };
 pub use crate::cut::*;
+pub use crate::eigenpairs::Eigenpairs;
 pub use crate::error::{Result, TbError};
 pub use crate::fermi_surface::*;
 pub use crate::floquet::*;
-pub use crate::geometry::*;
 #[cfg(feature = "cryspglib")]
 pub use crate::hamiltonian_symmetry::{
     AtomicOrbitalBasis, BasisActionContext, BasisRepresentationError, BasisSymmetryRepresentation,
@@ -291,7 +293,6 @@ pub use crate::irrep_analysis::{
 pub use crate::kpath::*;
 pub use crate::kplane::*;
 pub use crate::kpoints::*;
-pub use crate::magnetic_field::*;
 pub use crate::magnon::{
     ExchangeParams, Magnon, MagnonContour, MagnonSambe, SpiralOrder, ToMagnon,
 };
@@ -299,13 +300,26 @@ pub use crate::math::*;
 pub use crate::model::*;
 pub use crate::output::*;
 pub use crate::quantum_geometry::*;
+pub use crate::query::{Batch, EnergyWindow, Point, at, on};
 pub use crate::response::*;
 pub use crate::solve_ham::Solve;
+
+/// Common model, sampling, solver and observable interfaces. Bring traits such
+/// as [`Solve`] and [`Kpath`] into scope with `use Rustb::prelude::*;`.
+pub mod prelude {
+    pub use crate::{
+        Atom, AtomId, AtomType, Batch, Channels, CollinearModel, Conditions, CutModel, Driven,
+        Eigenpairs, EnergyGrid, EnergyWindow, ExchangeParams, FieldSymmetry, Floquet, FloquetDrive,
+        FloquetEffectiveOptions, FloquetTruncation, Gauge, HasRMatrix, HubbardModel, Integration,
+        KMesh, KPath, KPlane, Kpath, LightMode, Magnon, MagnonSambe, Model, NoRMatrix, Occupation,
+        OrbProj, OrbitalId, Parameters, Point, RMatrixData, Response, Result, Sampling, Solve,
+        SpinDirection, SurfGreen, SurfaceSpectrum, TbError, ToMagnon, at, on, plot,
+    };
+    #[cfg(feature = "cryspglib")]
+    pub use crate::{AtomicOrbitalBasis, BasisSymmetryRepresentation, SymmetryParameters};
+}
 pub use crate::surfgreen::*;
 pub use crate::thermodynamics::*;
-pub use crate::unfold::*;
-pub use crate::velocity::*;
-pub use crate::wannier90::*;
 #[cfg(feature = "cryspglib")]
 pub use cryspglib::spin_group::{
     CollinearAction, CollinearMoments, CollinearSpinGroup, SpinTolerances,
@@ -434,10 +448,7 @@ mod tests {
         direction_b: &Array1<f64>,
         spin: Option<SpinDirection>,
         broadening: f64,
-    ) -> BandBerryCurvature
-    where
-        Model<SPIN, DIM, R>: BerryCurvature<DIM>,
-    {
+    ) -> BandBerryCurvature {
         let directions = [fixed_direction(direction_a), fixed_direction(direction_b)];
         model
             .berry_curvature_at(k, directions, broadening, spin)
@@ -454,10 +465,7 @@ mod tests {
         temperature_kelvin: f64,
         spin: Option<SpinDirection>,
         broadening: f64,
-    ) -> Array1<f64>
-    where
-        Model<SPIN, DIM, R>: BerryCurvature<DIM>,
-    {
+    ) -> Array1<f64> {
         let conditions = Conditions::fixed(temperature_kelvin, chemical_potential, 0.0);
         let directions = [fixed_direction(direction_a), fixed_direction(direction_b)];
         model
@@ -509,7 +517,8 @@ mod tests {
             fixed_direction(field_2),
         ];
         Ok(model
-            .intrinsic_nonlinear_hall(&params, directions)?
+            .response(&params)
+            .intrinsic_hall(directions)?
             .conductivity)
     }
 
@@ -599,12 +608,16 @@ mod tests {
         // HasRMatrix models built with these methods.
         let lat = array![[1.0, 0.0], [0.0, 1.0]];
         let orb = array![[0.0, 0.0]];
-        let mut model = Model::<false, 2, HasRMatrix>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<false, 2, HasRMatrix>::new(lat, orb, None).unwrap();
 
         // set_hop adds R=(1,0) and -R -> hamR grows to 3 rows
-        model.set_hop(-1.0, 0, 0, &arr1(&[1isize, 0]), None);
+        model
+            .set_hop(-1.0, 0, 0, &arr1(&[1isize, 0]), None)
+            .unwrap();
         // add_hop adds R=(0,1) and -R -> hamR grows to 5 rows
-        model.add_hop(-1.0, 0, 0, &arr1(&[0isize, 1]), None);
+        model
+            .add_hop(-1.0, 0, 0, &arr1(&[0isize, 1]), None)
+            .unwrap();
         // add_element adds R=(1,1) and -R -> hamR grows to 7 rows
         model
             .add_element(Complex::new(-0.2, 0.0), 0, 0, &arr1(&[1isize, 1]))
@@ -639,7 +652,7 @@ mod tests {
     fn add_element_updates_existing_hopping_hermitically() {
         // Regression: updating an existing R with i == j, or an R = 0
         // off-diagonal element, wrote only one side and broke Hermiticity.
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[1.0, 0.0], [0.0, 1.0]],
             array![[0.0, 0.0], [0.5, 0.0]],
             None,
@@ -684,7 +697,7 @@ mod tests {
         // Hamiltonian block was already written, corrupting the caller's
         // model. The error must leave the model untouched.
         let mut model =
-            Model::<false, 2>::tb_model(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
+            Model::<false, 2>::new(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
                 .unwrap();
         let before = model.ham.clone();
         let result = model.add_element(Complex::new(1.0, 2.0), 0, 0, &array![0, 0]);
@@ -718,25 +731,25 @@ mod tests {
         let delta = 0.0;
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
         let R0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(t, 0, 1, &R, None);
+            model.set_hop(t, 0, 1, &R, None).unwrap();
         }
         assert_eq!(
-            model.solve_band_onek(&array![0.0, 0.0]).unwrap(),
+            model.energies(at(&array![0.0, 0.0])).unwrap(),
             array![-3.0, 3.0]
         );
-        let result = model
-            .solve_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])
-            .unwrap();
+        let result = model.energies(at(&array![1.0 / 3.0, 2.0 / 3.0])).unwrap();
         assert!(
             are_arrays_close(&result, &array![0.0, 0.0], 1e-5),
-            "wrong!, the solve_band_onek get wrong result! please check it!"
+            "unexpected single-point energies"
         );
-        let (result, _) = model.gen_v(&array![1.0 / 3.0, 1.0 / 3.0], Gauge::Atom);
+        let (result, _) = model
+            .velocity(at(&array![1.0 / 3.0, 1.0 / 3.0]), Gauge::Atom)
+            .unwrap();
         let resulty = array![
             [0.0 * li, -0.4698463103929542 - 0.17101007166283436 * li],
             [-0.4698463103929542 + 0.17101007166283436 * li, 0.0 * li]
@@ -755,7 +768,9 @@ mod tests {
             "Wrong! the gen_v is get wrong results! please check it!"
         );
 
-        let (result, _) = model.gen_v(&array![1.0 / 3.0, 1.0 / 3.0], Gauge::Lattice);
+        let (result, _) = model
+            .velocity(at(&array![1.0 / 3.0, 1.0 / 3.0]), Gauge::Lattice)
+            .unwrap();
         let resultx = array![
             [
                 0.0 * li,
@@ -773,8 +788,8 @@ mod tests {
         );
 
         let kvec = array![1.0 / 3.0, 1.0 / 3.0];
-        let (band, evec) = model.solve_onek(&kvec).unwrap();
-        let ham = model.gen_ham(&kvec, Gauge::Atom);
+        let (band, evec) = model.eigenpairs(at(&kvec)).unwrap().into_parts();
+        let ham = model.hamiltonian(at(&kvec), Gauge::Atom).unwrap();
         let evec_conj = evec.map(|x| x.conj());
         let evec = evec.t();
         let ham = ham.dot(&evec);
@@ -782,7 +797,7 @@ mod tests {
         let new_band = ham.diag().map(|x| x.re);
         assert!(
             are_arrays_close(&new_band, &band, 1e-5),
-            "wrong!, the solve_onek get wrong result! please check it!"
+            "unexpected energy in eigenpairs"
         );
     }
     #[test]
@@ -794,22 +809,22 @@ mod tests {
         let delta = 0.7;
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
         let R0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.add_hop(t, 0, 1, &R, None);
+            model.add_hop(t, 0, 1, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.add_hop(t2 * li, 0, 0, &R, None);
+            model.add_hop(t2 * li, 0, 0, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.add_hop(t2 * li, 1, 1, &R, None);
+            model.add_hop(t2 * li, 1, 1, &R, None).unwrap();
         }
         let k_vec = array![1.0 / 3.0, 2.0 / 3.0];
         let dir_1 = array![1.0, 0.0];
@@ -859,7 +874,7 @@ mod tests {
         let kmesh = array![100, 100];
         let mu = -1.0;
         let a1 = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_2,
             &dir_1,
@@ -868,7 +883,7 @@ mod tests {
         )
         .unwrap();
         let a2 = hall_values(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_2,
             &dir_1,
@@ -890,22 +905,22 @@ mod tests {
         let delta = 0.7;
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
         let R0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.add_hop(t, 0, 1, &R, None);
+            model.add_hop(t, 0, 1, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.add_hop(t2 * li, 0, 0, &R, None);
+            model.add_hop(t2 * li, 0, 0, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.add_hop(t2 * li, 1, 1, &R, None);
+            model.add_hop(t2 * li, 1, 1, &R, None).unwrap();
         }
         let nk: usize = 101;
         let path = [
@@ -916,12 +931,16 @@ mod tests {
             [0.0, 0.0],
         ];
         let path = arr2(&path);
-        let (k_vec, _k_dist, _k_node) = model.k_path(&path, nk).unwrap();
-        let (_eval, _evec) = model.solve_all_parallel(&k_vec).unwrap();
+        let sampled_path = model.kpath(&path, nk).unwrap();
+        let states = model.eigenpairs(on(&sampled_path).parallel()).unwrap();
         let label = vec!["G", "K", "M", "K'", "G"];
-        model
-            .show_band(&path, &label, nk, "target/test-output/Haldan")
-            .unwrap();
+        plot::bands(
+            &sampled_path,
+            &states.energies,
+            &label,
+            "target/test-output/Haldan",
+        )
+        .unwrap();
         // --- Compute Hall conductivity ---
         let nk: usize = 31;
         let T: f64 = 0.0;
@@ -935,7 +954,7 @@ mod tests {
 
         let start = Instant::now(); // 开始计时
         let conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -955,7 +974,7 @@ mod tests {
         let mu = Array1::linspace(-2.0, 2.0, 101);
         let start = Instant::now(); // 开始计时
         let conductivity_mu = hall_values(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -975,7 +994,7 @@ mod tests {
         );
         println!("function_a took {} seconds", duration.as_secs_f64()); // 输出执行时间
         let conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -990,7 +1009,7 @@ mod tests {
             conductivity
         );
         let conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -1022,7 +1041,7 @@ mod tests {
         let kmesh = arr1(&[nk, nk]);
         let start = Instant::now(); // 开始计时
         let conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -1091,7 +1110,7 @@ mod tests {
 
         //画一下表面态
         let nk = 101;
-        let green = SurfGreen::from_Model(&model, 0, 1e-3, None).unwrap();
+        let green = SurfGreen::from_model(&model, 0, 1e-3, None).unwrap();
         let E_min = -3.0;
         let E_max = 3.0;
         let E_n = 101;
@@ -1101,12 +1120,9 @@ mod tests {
         green
             .show_surf_state(
                 "target/test-output/Haldan/surf",
-                &path,
+                &green.kpath(&path, nk).unwrap(),
                 &label,
-                nk,
-                E_min,
-                E_max,
-                E_n,
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
             )
             .unwrap();
 
@@ -1192,7 +1208,7 @@ mod tests {
         println!("The Chern number of Haldan model is {}", C);
     }
 
-    /// Sanity check: at one k-point, the reusable Berry-curvature trait and
+    /// Sanity check: at one k-point, the reusable Berry-curvature method and
     /// the gauge-invariant velocity kernel give the same result.
     #[test]
     fn tetra_primitives_sanity() {
@@ -1202,16 +1218,16 @@ mod tests {
         let delta = 0.7;
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
         for &(i, j) in &[(0, 0), (-1, 0), (0, -1)] {
-            model.add_hop(t, 0, 1, &arr1(&[i, j]), None);
+            model.add_hop(t, 0, 1, &arr1(&[i, j]), None).unwrap();
         }
         for &(i, j) in &[(1, 0), (-1, 1), (0, -1)] {
-            model.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None);
+            model.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None).unwrap();
         }
         for &(i, j) in &[(-1, 0), (1, -1), (0, 1)] {
-            model.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None);
+            model.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None).unwrap();
         }
 
         let k = arr1(&[0.3, 0.4]);
@@ -1219,7 +1235,7 @@ mod tests {
         let dy = arr1(&[0.0, 1.0]);
         let eta = 0.01;
 
-        // Reference: band-resolved Berry-curvature trait.
+        // Reference: band-resolved Berry-curvature method.
         let omega_ref = band_berry_curvature(&model, &k, &dx, &dy, None, eta).berry_curvature;
         // Tetra primitives
         let dv = Array1::zeros(2);
@@ -1264,20 +1280,20 @@ mod tests {
         let delta = 0.7;
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
         for &(i, j) in &[(0, 0), (-1, 0), (0, -1)] {
-            model.add_hop(t, 0, 1, &arr1(&[i, j]), None);
+            model.add_hop(t, 0, 1, &arr1(&[i, j]), None).unwrap();
         }
         for &(i, j) in &[(1, 0), (-1, 1), (0, -1)] {
-            model.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None);
+            model.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None).unwrap();
         }
         for &(i, j) in &[(-1, 0), (1, -1), (0, 1)] {
-            model.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None);
+            model.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None).unwrap();
         }
 
         let k = arr1(&[0.3, 0.4]);
-        let ham = model.gen_ham(&k, Gauge::Atom);
+        let ham = model.hamiltonian(at(&k), Gauge::Atom).unwrap();
         let (band, evec) = ham.eigh(UPLO::Lower).unwrap();
         let ut = evec.t();
         let uc = evec.map(|x| x.conj());
@@ -1314,35 +1330,39 @@ mod tests {
         let delta = 0.0;
         let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
         let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[delta, -delta]), None);
-        model.add_hop(t1, 0, 1, &array![0, 0], None);
-        model.add_hop(t1, 0, 1, &array![-1, 0], None);
-        model.add_hop(t1, 0, 1, &array![0, -1], None);
-        model.add_hop(t2, 0, 0, &array![1, 0], None);
-        model.add_hop(t2, 1, 1, &array![1, 0], None);
-        model.add_hop(t2, 0, 0, &array![0, 1], None);
-        model.add_hop(t2, 1, 1, &array![0, 1], None);
-        model.add_hop(t2, 0, 0, &array![1, -1], None);
-        model.add_hop(t2, 1, 1, &array![1, -1], None);
-        model.add_hop(t3, 0, 1, &array![1, -1], None);
-        model.add_hop(t3, 0, 1, &array![-1, 1], None);
-        model.add_hop(t3, 0, 1, &array![-1, -1], None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[delta, -delta]), None).unwrap();
+        model.add_hop(t1, 0, 1, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![-1, 0], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![0, -1], None).unwrap();
+        model.add_hop(t2, 0, 0, &array![1, 0], None).unwrap();
+        model.add_hop(t2, 1, 1, &array![1, 0], None).unwrap();
+        model.add_hop(t2, 0, 0, &array![0, 1], None).unwrap();
+        model.add_hop(t2, 1, 1, &array![0, 1], None).unwrap();
+        model.add_hop(t2, 0, 0, &array![1, -1], None).unwrap();
+        model.add_hop(t2, 1, 1, &array![1, -1], None).unwrap();
+        model.add_hop(t3, 0, 1, &array![1, -1], None).unwrap();
+        model.add_hop(t3, 0, 1, &array![-1, 1], None).unwrap();
+        model.add_hop(t3, 0, 1, &array![-1, -1], None).unwrap();
         let nk: usize = 101;
         let path = [[0.0, 0.0], [2.0 / 3.0, 1.0 / 3.0], [0.5, 0.5], [0.0, 0.0]];
         let path = arr2(&path);
-        let (k_vec, _k_dist, _k_node) = model.k_path(&path, nk).unwrap();
-        let (_eval, _evec) = model.solve_all_parallel(&k_vec).unwrap();
+        let sampled_path = model.kpath(&path, nk).unwrap();
+        let states = model.eigenpairs(on(&sampled_path).parallel()).unwrap();
         let label = vec!["G", "K", "M", "G"];
-        model
-            .show_band(&path, &label, nk, "target/test-output/graphene")
-            .unwrap();
+        plot::bands(
+            &sampled_path,
+            &states.energies,
+            &label,
+            "target/test-output/graphene",
+        )
+        .unwrap();
 
         // 开始计算两个本征态
         let k1 = array![1.0 / 3.0 - 0.002, 2.0 / 3.0];
         let k2 = array![1.0 / 3.0 + 0.001, 2.0 / 3.0];
-        let (eval1, evec1) = model.solve_onek(&k1).unwrap();
-        let (eval2, evec2) = model.solve_onek(&k2).unwrap();
+        let (eval1, evec1) = model.eigenpairs(at(&k1)).unwrap().into_parts();
+        let (eval2, evec2) = model.eigenpairs(at(&k2)).unwrap().into_parts();
         let evec1 = evec1.reversed_axes();
         let evec2 = evec2.mapv(|x| x.conj());
         println!("{},{}", eval1, eval2);
@@ -1358,9 +1378,12 @@ mod tests {
         let dir_2 = arr1(&[0.0, 1.0]);
         let spin = None;
         let kmesh = arr1(&[nk, nk]);
-        let (_eval, _evec) = model.solve_onek(&arr1(&[0.3, 0.5])).unwrap();
+        let (_eval, _evec) = model
+            .eigenpairs(at(&arr1(&[0.3, 0.5])))
+            .unwrap()
+            .into_parts();
         let _conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -1377,21 +1400,31 @@ mod tests {
         //let path=[[0.0,0.0],[0.5,0.0],[1.0,0.0]];
         //let path=[[0.0,0.0],[0.5,0.0],[0.5,0.5],[0.0,0.5],[0.0,0.0]];
         let path = arr2(&path);
-        let (k_vec, _k_dist, _k_node) = super_model.k_path(&path, nk).unwrap();
-        let (_eval, _evec) = super_model.solve_all_parallel(&k_vec).unwrap();
+        let sampled_path = super_model.kpath(&path, nk).unwrap();
+        let _states = super_model
+            .eigenpairs(on(&sampled_path).parallel())
+            .unwrap();
         //let label=vec!["G","X","M","Y","G"];
         let label = vec!["G", "M", "G"];
-        zig_model
-            .show_band(&path, &label, nk, "target/test-output/graphene_zig")
-            .unwrap();
+        let band_path = zig_model.kpath(&path, nk).unwrap();
+        let bands = zig_model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(
+            &band_path,
+            &bands,
+            &label,
+            "target/test-output/graphene_zig",
+        )
+        .unwrap();
 
         //开始计算石墨烯的态密度
         let nk: usize = 51;
-        let kmesh = arr1(&[nk, nk]);
+        let kmesh = KMesh::new([nk, nk]).unwrap();
         let E_min = -3.0;
         let E_max = 3.0;
         let E_n = 1000;
-        let (E0, dos) = model.dos(&kmesh, E_min, E_max, E_n, 1e-2).unwrap();
+        let (E0, dos) = model
+            .dos(&kmesh, &EnergyGrid::new(E_min, E_max, E_n).unwrap(), 1e-2)
+            .unwrap();
         //开始绘制dos
         let mut fg = Figure::new();
         let x: Vec<f64> = E0.to_vec();
@@ -1413,9 +1446,11 @@ mod tests {
         let T = 300.0;
         let sigma = extrinsic_nonlinear_values(
             |p, directions, broadening, spin, field_symmetry| {
-                model.extrinsic_nonlinear_hall(p, directions, broadening, spin, field_symmetry)
+                model
+                    .response(p)
+                    .extrinsic_hall(directions, broadening, spin, field_symmetry)
             },
-            &kmesh,
+            &arr1(kmesh.shape()),
             &dir_1,
             &dir_2,
             &dir_3,
@@ -1466,38 +1501,46 @@ mod tests {
                 [OrbitalId::new(1)],
             ),
         ];
-        let mut model = Model::<true, 2>::tb_model(lat, orb, Some(atoms)).unwrap();
-        model.set_onsite(&arr1(&[delta, -delta]), None);
+        let mut model = Model::<true, 2>::new(lat, orb, Some(atoms)).unwrap();
+        model.set_onsite(&arr1(&[delta, -delta]), None).unwrap();
         let R0: Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(t, 0, 1, &R, None);
+            model.set_hop(t, 0, 1, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(soc * li, 0, 0, &R, SpinDirection::Z);
+            model.set_hop(soc * li, 0, 0, &R, SpinDirection::Z).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(soc * li, 1, 1, &R, SpinDirection::Z);
+            model.set_hop(soc * li, 1, 1, &R, SpinDirection::Z).unwrap();
         }
         //加入rashba项
         let R0: Array2<isize> = arr2(&[[1, 0], [-1, 1], [0, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
             let r0 = R.map(|x| *x as f64).dot(&model.lat);
-            model.add_hop(rashba * li * r0[[1]], 0, 0, &R, SpinDirection::X);
-            model.add_hop(rashba * li * r0[[0]], 0, 0, &R, SpinDirection::Y);
+            model
+                .add_hop(rashba * li * r0[[1]], 0, 0, &R, SpinDirection::X)
+                .unwrap();
+            model
+                .add_hop(rashba * li * r0[[0]], 0, 0, &R, SpinDirection::Y)
+                .unwrap();
         }
 
         let R0: Array2<isize> = arr2(&[[-1, 0], [1, -1], [0, 1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
             let r0 = R.map(|x| *x as f64).dot(&model.lat);
-            model.add_hop(-rashba * li * r0[[1]], 1, 1, &R, SpinDirection::X);
-            model.add_hop(-rashba * li * r0[[0]], 1, 1, &R, SpinDirection::Y);
+            model
+                .add_hop(-rashba * li * r0[[1]], 1, 1, &R, SpinDirection::X)
+                .unwrap();
+            model
+                .add_hop(-rashba * li * r0[[0]], 1, 1, &R, SpinDirection::Y)
+                .unwrap();
         }
         let nk: usize = 101;
         let path = [
@@ -1508,24 +1551,28 @@ mod tests {
             [0.0, 0.0],
         ];
         let path = arr2(&path);
-        let (k_vec, _k_dist, _k_node) = model.k_path(&path, nk).unwrap();
-        let (_eval, _evec) = model.solve_all_parallel(&k_vec).unwrap();
+        let sampled_path = model.kpath(&path, nk).unwrap();
+        let states = model.eigenpairs(on(&sampled_path).parallel()).unwrap();
         let label = vec!["G", "K", "M", "K'", "G"];
-        model
-            .show_band(&path, &label, nk, "target/test-output/kane")
-            .unwrap();
+        plot::bands(
+            &sampled_path,
+            &states.energies,
+            &label,
+            "target/test-output/kane",
+        )
+        .unwrap();
         //开始计算超胞
 
         let super_model = model.cut_piece(50, 0).unwrap();
         let path = [[0.0, 0.0], [0.0, 0.5], [0.0, 1.0]];
         let path = arr2(&path);
         let label = vec!["G", "M", "G"];
-        super_model
-            .show_band(&path, &label, nk, "target/test-output/kane_super")
-            .unwrap();
+        let band_path = super_model.kpath(&path, nk).unwrap();
+        let bands = super_model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(&band_path, &bands, &label, "target/test-output/kane_super").unwrap();
         //开始计算表面态
         let nk = 101;
-        let green = SurfGreen::from_Model(&model, 0, 1e-3, None).unwrap();
+        let green = SurfGreen::from_model(&model, 0, 1e-3, None).unwrap();
         let E_min = -1.0;
         let E_max = 1.0;
         let E_n = 101;
@@ -1535,12 +1582,9 @@ mod tests {
         green
             .show_surf_state(
                 "target/test-output/kane",
-                &path,
+                &green.kpath(&path, nk).unwrap(),
                 &label,
-                nk,
-                E_min,
-                E_max,
-                E_n,
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
             )
             .unwrap();
 
@@ -1615,7 +1659,7 @@ mod tests {
         let kmesh = arr1(&[nk, nk]);
         let start = Instant::now(); // 开始计时
         let conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -1631,7 +1675,7 @@ mod tests {
         let kmesh = arr1(&[nk, nk]);
         let start = Instant::now(); // 开始计时
         let conductivity = hall_value(
-            |p, directions| model.hall_conductivity(p, directions, eta, spin),
+            |p, directions| model.response(p).hall(directions, eta, spin),
             &kmesh,
             &dir_1,
             &dir_2,
@@ -1644,7 +1688,13 @@ mod tests {
         println!("{}", conductivity * (2.0 * PI));
         println!("function_a took {} seconds", duration.as_secs_f64()); // 输出执行时间
 
-        let (E0, dos) = model.dos(&kmesh, E_min, E_max, E_n, 1e-2).unwrap();
+        let (E0, dos) = model
+            .dos(
+                &KMesh::new([nk, nk]).unwrap(),
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
+                1e-2,
+            )
+            .unwrap();
         //开始绘制dos
         let mut fg = Figure::new();
         let x: Vec<f64> = E0.to_vec();
@@ -1681,19 +1731,28 @@ mod tests {
         draw_heatmap(
             &(-data).map(|x| (x + 1.0).log(10.0)),
             "target/test-output/kane/berry_curvature_distribution.pdf",
-        );
+        )
+        .unwrap();
 
         //开始考虑磁场, 加入磁性
         let B = 0.1 + 0.0 * li;
         let tha = 0.0 / 180.0 * PI;
 
-        model.add_hop(B * tha.cos(), 0, 0, &array![0, 0], SpinDirection::X);
-        model.add_hop(B * tha.cos(), 1, 1, &array![0, 0], SpinDirection::X);
-        model.add_hop(B * tha.sin(), 0, 0, &array![0, 0], SpinDirection::Y);
-        model.add_hop(B * tha.sin(), 1, 1, &array![0, 0], SpinDirection::Y);
+        model
+            .add_hop(B * tha.cos(), 0, 0, &array![0, 0], SpinDirection::X)
+            .unwrap();
+        model
+            .add_hop(B * tha.cos(), 1, 1, &array![0, 0], SpinDirection::X)
+            .unwrap();
+        model
+            .add_hop(B * tha.sin(), 0, 0, &array![0, 0], SpinDirection::Y)
+            .unwrap();
+        model
+            .add_hop(B * tha.sin(), 1, 1, &array![0, 0], SpinDirection::Y)
+            .unwrap();
         //考虑添加onsite 项破坏空间反演和mirror
 
-        let green = SurfGreen::from_Model(&model, 0, 1e-3, None).unwrap();
+        let green = SurfGreen::from_model(&model, 0, 1e-3, None).unwrap();
         let E_min = -1.0;
         let E_max = 1.0;
         let E_n = nk;
@@ -1703,12 +1762,9 @@ mod tests {
         green
             .show_surf_state(
                 "target/test-output/kane/magnetic",
-                &path,
+                &green.kpath(&path, nk).unwrap(),
                 &label,
-                nk,
-                E_min,
-                E_max,
-                E_n,
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
             )
             .unwrap();
 
@@ -1783,11 +1839,12 @@ mod tests {
         let _s = 0;
         let start = Instant::now();
         let (band, evec) = new_model
-            .solve_range_onek(&arr1(&[0.0, 0.0]), (-0.3, 0.3), 1e-5)
-            .unwrap();
+            .eigenpairs(at(&arr1(&[0.0, 0.0])).window(-0.3, 0.3, 1e-5))
+            .unwrap()
+            .into_parts();
         let end = Instant::now(); // 结束计时
         let duration = end.duration_since(start); // 计算执行时间
-        println!("solve_band_all took {} seconds", duration.as_secs_f64()); // 输出执行时间
+        println!("energies took {} seconds", duration.as_secs_f64()); // 输出执行时间
         let nresults = band.len();
         let show_evec = evec.to_owned().map(|x| x.norm_sqr());
         let mut size = Array2::<f64>::zeros((new_model.nsta(), new_model.natom()));
@@ -1828,26 +1885,26 @@ mod tests {
             [0.0, 0.0, 1.0],
         ]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0, 0.0], [2.0 / 3.0, 2.0 / 3.0, 0.0]]);
-        let mut model = Model::<false>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[delta, -delta]), None);
+        let mut model = Model::<false>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[delta, -delta]), None).unwrap();
         let R0: Array2<isize> = arr2(&[[0, 0, 0], [-1, 0, 0], [0, -1, 0]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(t1, 0, 1, &R, None);
+            model.set_hop(t1, 0, 1, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[1, 0, 1], [-1, 1, 1], [0, -1, 1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(t2, 0, 0, &R, None);
+            model.set_hop(t2, 0, 0, &R, None).unwrap();
         }
         let R0: Array2<isize> = arr2(&[[1, 0, -1], [-1, 1, -1], [0, -1, -1]]);
         for (_i, R) in R0.axis_iter(Axis(0)).enumerate() {
             let R = R.to_owned();
-            model.set_hop(t2, 1, 1, &R, None);
+            model.set_hop(t2, 1, 1, &R, None).unwrap();
         }
         let R = arr1(&[0, 0, 1]);
-        model.set_hop(t3, 0, 0, &R, None);
-        model.set_hop(t3, 1, 1, &R, None);
+        model.set_hop(t3, 0, 0, &R, None).unwrap();
+        model.set_hop(t3, 1, 1, &R, None).unwrap();
         let path = array![
             [0.0, 0.0, 0.0],
             [1.0 / 3.0, 2.0 / 3.0, 0.0],
@@ -1863,9 +1920,9 @@ mod tests {
         ];
         let label = vec!["G", "K", "M", "G", "K", "H", "G", "A", "H", "L", "A"];
         let nk = 101;
-        model
-            .show_band(&path, &label, nk, "target/test-output/Enonlinear")
-            .unwrap();
+        let band_path = model.kpath(&path, nk).unwrap();
+        let bands = model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(&band_path, &bands, &label, "target/test-output/Enonlinear").unwrap();
 
         //开始计算非线性霍尔电导
         let dir_1 = arr1(&[1.0, 0.0, 0.0]);
@@ -1880,7 +1937,9 @@ mod tests {
         let T = 30.0;
         let sigma = extrinsic_nonlinear_values(
             |p, directions, broadening, spin, field_symmetry| {
-                model.extrinsic_nonlinear_hall(p, directions, broadening, spin, field_symmetry)
+                model
+                    .response(p)
+                    .extrinsic_hall(directions, broadening, spin, field_symmetry)
             },
             &kmesh,
             &dir_1,
@@ -1937,7 +1996,13 @@ mod tests {
         fg.set_terminal("pdfcairo", &pdf_name);
         fg.show().expect("failed to draw gnuplot figure");
 
-        let (E0, dos) = model.dos(&kmesh, E_min, E_max, E_n, 1e-2).unwrap();
+        let (E0, dos) = model
+            .dos(
+                &KMesh::new([nk, nk, nk]).unwrap(),
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
+                1e-2,
+            )
+            .unwrap();
         //开始绘制dos
         let mut fg = Figure::new();
         let x: Vec<f64> = E0.to_vec();
@@ -1958,21 +2023,21 @@ mod tests {
         let _t2 = 0.1 + 0.0 * li;
         let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
         let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 0.0], [0.0, 1.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
         //最近邻hopping
-        model.add_hop(t1, 0, 1, &array![0, 0], None);
-        model.add_hop(t1, 2, 0, &array![0, 0], None);
-        model.add_hop(t1, 1, 2, &array![0, 0], None);
-        model.add_hop(t1, 0, 2, &array![0, -1], None);
-        model.add_hop(t1, 0, 1, &array![-1, 0], None);
-        model.add_hop(t1, 2, 1, &array![-1, 1], None);
+        model.add_hop(t1, 0, 1, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 2, 0, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 1, 2, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 0, 2, &array![0, -1], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![-1, 0], None).unwrap();
+        model.add_hop(t1, 2, 1, &array![-1, 1], None).unwrap();
         let nk: usize = 101;
         let path = [[0.0, 0.0], [2.0 / 3.0, 1.0 / 3.0], [0.5, 0.], [0.0, 0.0]];
         let path = arr2(&path);
         let label = vec!["G", "K", "M", "G"];
-        model
-            .show_band(&path, &label, nk, "target/test-output/kagome/")
-            .unwrap();
+        let band_path = model.kpath(&path, nk).unwrap();
+        let bands = model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(&band_path, &bands, &label, "target/test-output/kagome/").unwrap();
         //start to draw the band structure
         //Starting to calculate the edge state, first is the zigzag state
         let nk: usize = 101;
@@ -1981,14 +2046,12 @@ mod tests {
         let zig_model = super_model.cut_piece(30, 0).unwrap();
         let path = [[0.0, 0.0], [0.0, 0.5], [0.0, 1.0]];
         let path = arr2(&path);
-        let (k_vec, _k_dist, _k_node) = super_model.k_path(&path, nk).unwrap();
-        let (_eval, _evec) = super_model.solve_all_parallel(&k_vec).unwrap();
+        let band_path = zig_model.kpath(&path, nk).unwrap();
+        let bands = zig_model.energies(on(&band_path).parallel()).unwrap();
         let label = vec!["G", "M", "G"];
-        zig_model
-            .show_band(&path, &label, nk, "target/test-output/kagome_zig/")
-            .unwrap();
+        plot::bands(&band_path, &bands, &label, "target/test-output/kagome_zig/").unwrap();
 
-        let green = SurfGreen::from_Model(&super_model, 0, 1e-3, None).unwrap();
+        let green = SurfGreen::from_model(&super_model, 0, 1e-3, None).unwrap();
         let E_min = -2.0;
         let E_max = 4.0;
         let E_n = nk;
@@ -1998,22 +2061,21 @@ mod tests {
         green
             .show_surf_state(
                 "target/test-output/kagome_zig",
-                &path,
+                &green.kpath(&path, nk).unwrap(),
                 &label,
-                nk,
-                E_min,
-                E_max,
-                E_n,
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
             )
             .unwrap();
 
         //Starting to calculate the DOS of kagome
         let nk: usize = 51;
-        let kmesh = arr1(&[nk, nk]);
+        let kmesh = KMesh::new([nk, nk]).unwrap();
         let E_min = -3.0;
         let E_max = 3.0;
         let E_n = 1000;
-        let (E0, dos) = model.dos(&kmesh, E_min, E_max, E_n, 1e-2).unwrap();
+        let (E0, dos) = model
+            .dos(&kmesh, &EnergyGrid::new(E_min, E_max, E_n).unwrap(), 1e-2)
+            .unwrap();
         //start to show DOS
         let mut fg = Figure::new();
         let x: Vec<f64> = E0.to_vec();
@@ -2036,21 +2098,24 @@ mod tests {
         let Delta = 0.0;
         let lat = arr2(&[[1.0]]);
         let orb = arr2(&[[0.3], [0.5]]);
-        let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-        model.add_hop(t1, 0, 1, &array![0], None);
-        model.add_hop(t2, 0, 1, &array![-1], None);
-        model.add_onsite(&array![Delta, -Delta], None);
+        let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+        model.add_hop(t1, 0, 1, &array![0], None).unwrap();
+        model.add_hop(t2, 0, 1, &array![-1], None).unwrap();
+        model.add_onsite(&array![Delta, -Delta], None).unwrap();
 
         let nk: usize = 101;
         let path = [[0.0], [0.5], [1.0]];
         let path = arr2(&path);
         let label = vec!["G", "M", "G"];
-        model
-            .show_band(&path, &label, nk, "target/test-output/SSH/")
-            .unwrap();
+        let band_path = model.kpath(&path, nk).unwrap();
+        let bands = model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(&band_path, &bands, &label, "target/test-output/SSH/").unwrap();
         let super_model = model.cut_piece(5, 0).unwrap();
 
-        let (band, _evec) = super_model.solve_onek(&array![0.0]).unwrap();
+        let (band, _evec) = super_model
+            .eigenpairs(at(&array![0.0]))
+            .unwrap()
+            .into_parts();
         println!("{}", band);
     }
     #[test]
@@ -2068,22 +2133,22 @@ mod tests {
             Atom::with_orbitals(arr1(&[0.5, 0.5]), AtomType::C, [OrbitalId::new(2)]),
             Atom::with_orbitals(arr1(&[0.0, 0.5]), AtomType::C, [OrbitalId::new(3)]),
         ];
-        let mut model = Model::<false, 2>::tb_model(lat, orb, Some(atoms)).unwrap();
-        model.add_hop(t1, 0, 1, &array![0, 0], None);
-        model.add_hop(t1, 1, 2, &array![0, 0], None);
-        model.add_hop(t1, 2, 3, &array![0, 0], None);
-        model.add_hop(i0 * t1, 3, 0, &array![0, 0], None);
-        model.add_hop(t2, 0, 1, &array![-1, 0], None);
-        model.add_hop(i0 * t2, 0, 3, &array![0, -1], None);
-        model.add_hop(t2, 2, 3, &array![1, 0], None);
-        model.add_hop(t2, 2, 1, &array![0, 1], None);
+        let mut model = Model::<false, 2>::new(lat, orb, Some(atoms)).unwrap();
+        model.add_hop(t1, 0, 1, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 1, 2, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 2, 3, &array![0, 0], None).unwrap();
+        model.add_hop(i0 * t1, 3, 0, &array![0, 0], None).unwrap();
+        model.add_hop(t2, 0, 1, &array![-1, 0], None).unwrap();
+        model.add_hop(i0 * t2, 0, 3, &array![0, -1], None).unwrap();
+        model.add_hop(t2, 2, 3, &array![1, 0], None).unwrap();
+        model.add_hop(t2, 2, 1, &array![0, 1], None).unwrap();
         let nk: usize = 101;
         let path = [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.0]];
         let path = arr2(&path);
         let label = vec!["G", "X", "M", "G"];
-        model
-            .show_band(&path, &label, nk, "target/test-output/BBH/")
-            .unwrap();
+        let band_path = model.kpath(&path, nk).unwrap();
+        let bands = model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(&band_path, &bands, &label, "target/test-output/BBH/").unwrap();
         model
             .output_hr("target/test-output/BBH/", "wannier90")
             .unwrap();
@@ -2126,7 +2191,7 @@ mod tests {
         fg.set_terminal("pdfcairo", &pdf_name);
         fg.show().expect("failed to draw gnuplot figure");
         //算一下边界态
-        let green = SurfGreen::from_Model(&model, 0, 1e-3, None).unwrap();
+        let green = SurfGreen::from_model(&model, 0, 1e-3, None).unwrap();
         let E_min = -2.0;
         let E_max = 2.0;
         let E_n = nk;
@@ -2136,12 +2201,9 @@ mod tests {
         green
             .show_surf_state(
                 "target/test-output/BBH",
-                &path,
+                &green.kpath(&path, nk).unwrap(),
                 &label,
-                nk,
-                E_min,
-                E_max,
-                E_n,
+                &EnergyGrid::new(E_min, E_max, E_n).unwrap(),
             )
             .unwrap();
 
@@ -2151,7 +2213,10 @@ mod tests {
         let new_model = model_1.cut_piece(2 * num, 1).unwrap();
         let _s = 0;
         let start = Instant::now();
-        let (band, evec) = new_model.solve_onek(&arr1(&[0.0, 0.0])).unwrap();
+        let (band, evec) = new_model
+            .eigenpairs(at(&arr1(&[0.0, 0.0])))
+            .unwrap()
+            .into_parts();
         println!(
             "band shape is {:?}, evec shape is {:?}",
             band.shape(),
@@ -2159,7 +2224,7 @@ mod tests {
         );
         let end = Instant::now(); // 结束计时
         let duration = end.duration_since(start); // 计算执行时间
-        println!("solve_band_all took {} seconds", duration.as_secs_f64()); // 输出执行时间
+        println!("energies took {} seconds", duration.as_secs_f64()); // 输出执行时间
         let _nresults = band.len();
         let show_evec = evec.to_owned().map(|x| x.norm_sqr());
         let _norb = new_model.norb();
@@ -2174,7 +2239,6 @@ mod tests {
 
     #[test]
     fn graphene_magnetic_field() {
-        use crate::{MagneticField, Model};
         use ndarray::{Axis, arr1, arr2};
         use num_complex::Complex;
         // 如果你在其他地方定义了画图函数，请确保 use 进来，例如：
@@ -2189,13 +2253,13 @@ mod tests {
         // 轨道的相对分数坐标 (Fractional Coordinates)
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
 
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
 
         // 添加最近邻跃迁
         let r0: ndarray::Array2<isize> = arr2(&[[0, 0], [-1, 0], [0, -1]]);
         for r in r0.axis_iter(Axis(0)) {
-            model.add_hop(t, 0, 1, &r.to_owned(), None);
+            model.add_hop(t, 0, 1, &r.to_owned(), None).unwrap();
         }
 
         // 2. 施加磁场
@@ -2210,16 +2274,28 @@ mod tests {
         let nk = 1001;
 
         // 4. 绘制折叠态下的超胞能带 (Hofstadter 蝴蝶状能带切片)
-        magnetic_model
-            .show_band(&path, &label, nk, "target/test-output/graphene_magnetic")
-            .unwrap();
+        let band_path = magnetic_model.kpath(&path, nk).unwrap();
+        let bands = magnetic_model.energies(on(&band_path).parallel()).unwrap();
+        plot::bands(
+            &band_path,
+            &bands,
+            &label,
+            "target/test-output/graphene_magnetic",
+        )
+        .unwrap();
 
         // 5. 展开能带 (Unfold) 回到原胞 Brillouin 区
         let u_matrix = arr2(&[[9.0, 0.0], [0.0, 9.0]]);
 
         // 生成对应的谱函数 (Spectral Weight)
         let a_spectral = magnetic_model
-            .unfold(&u_matrix, &path, nk, -3.0, 3.0, nk, 1e-3, 1e-5)
+            .unfold(
+                &u_matrix,
+                &model.kpath(&path, nk).unwrap(),
+                &EnergyGrid::new(-3., 3., nk).unwrap(),
+                1e-3,
+                1e-5,
+            )
             .unwrap();
 
         // 将谱函数输出为热力图
@@ -2227,7 +2303,8 @@ mod tests {
         draw_heatmap(
             &a_spectral.reversed_axes(),
             "target/test-output/graphene_magnetic/unfold_band.pdf",
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2242,13 +2319,13 @@ mod tests {
         // 单轨道坐标位于原点
         let orb = arr2(&[[0.0, 0.0]]);
 
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.set_onsite(&arr1(&[0.0]), None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&arr1(&[0.0]), None).unwrap();
 
         // 加上最近邻跃迁 (上下左右4个方向)
         let r0: ndarray::Array2<isize> = arr2(&[[1, 0], [-1, 0], [0, 1], [0, -1]]);
         for r in r0.axis_iter(Axis(0)) {
-            model.add_hop(t, 0, 0, &r.to_owned(), None);
+            model.add_hop(t, 0, 0, &r.to_owned(), None).unwrap();
         }
 
         // 2. 准备扫描磁通并记录坐标
@@ -2332,13 +2409,13 @@ mod tests {
         let t1 = 1.0 + 0.0 * li;
         let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
         let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.add_hop(t1, 0, 1, &array![0, 0], None);
-        model.add_hop(t1, 0, 1, &array![-1, 0], None);
-        model.add_hop(t1, 0, 1, &array![0, -1], None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.add_hop(t1, 0, 1, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![-1, 0], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![0, -1], None).unwrap();
 
         // E_F = 0.1 slightly above Dirac point → small Fermi pockets around K, K'
-        let k_mesh = arr1(&[100, 100]);
+        let k_mesh = KMesh::new([100, 100]).unwrap();
         model
             .show_fermi_surface(&k_mesh, 0.1, "target/test-output/graphene")
             .expect("Fermi surface plot failed");
@@ -2351,16 +2428,16 @@ mod tests {
         let t1 = 1.0 + 0.0 * li;
         let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
         let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 0.0], [0.0, 1.0 / 3.0]]);
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.add_hop(t1, 0, 1, &array![0, 0], None);
-        model.add_hop(t1, 2, 0, &array![0, 0], None);
-        model.add_hop(t1, 1, 2, &array![0, 0], None);
-        model.add_hop(t1, 0, 2, &array![0, -1], None);
-        model.add_hop(t1, 0, 1, &array![-1, 0], None);
-        model.add_hop(t1, 2, 1, &array![-1, 1], None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.add_hop(t1, 0, 1, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 2, 0, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 1, 2, &array![0, 0], None).unwrap();
+        model.add_hop(t1, 0, 2, &array![0, -1], None).unwrap();
+        model.add_hop(t1, 0, 1, &array![-1, 0], None).unwrap();
+        model.add_hop(t1, 2, 1, &array![-1, 1], None).unwrap();
 
         // E_F = -1.0 (flat band) — should show a Fermi surface contour
-        let k_mesh = arr1(&[80, 80]);
+        let k_mesh = KMesh::new([80, 80]).unwrap();
         model
             .show_fermi_surface(&k_mesh, -1.0, "target/test-output/kagome")
             .expect("Fermi surface plot failed");
@@ -2370,39 +2447,39 @@ mod tests {
     fn build_h_wave_am_model() -> Model<false, 3> {
         let lat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let orb = array![[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]];
-        let mut model = Model::<false, 3>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
         let t = 1.0;
         let j = 1.0;
-        model.add_hop(t, 0, 1, &array![0, 0, 0], None);
-        model.add_hop(t, 0, 1, &array![-1, 0, 0], None);
-        model.add_hop(t, 0, 1, &array![0, -1, 0], None);
-        model.add_hop(t, 0, 1, &array![-1, -1, 0], None);
-        model.add_hop(t, 0, 1, &array![0, 0, -1], None);
-        model.add_hop(t, 0, 1, &array![-1, 0, -1], None);
-        model.add_hop(t, 0, 1, &array![0, -1, -1], None);
-        model.add_hop(t, 0, 1, &array![-1, -1, -1], None);
+        model.add_hop(t, 0, 1, &array![0, 0, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![-1, 0, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0, -1, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![-1, -1, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0, 0, -1], None).unwrap();
+        model.add_hop(t, 0, 1, &array![-1, 0, -1], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0, -1, -1], None).unwrap();
+        model.add_hop(t, 0, 1, &array![-1, -1, -1], None).unwrap();
 
         let t0 = Complex::new(0.0, 0.5);
-        model.add_hop(t0, 0, 0, &array![2, 1, 1], None);
-        model.add_hop(-t0, 0, 0, &array![2, 1, -1], None);
-        model.add_hop(-t0, 0, 0, &array![2, -1, 1], None);
-        model.add_hop(t0, 0, 0, &array![2, -1, -1], None);
-        model.add_hop(-t0, 0, 0, &array![1, 2, 1], None);
-        model.add_hop(t0, 0, 0, &array![1, 2, -1], None);
-        model.add_hop(t0, 0, 0, &array![-1, 2, 1], None);
-        model.add_hop(-t0, 0, 0, &array![-1, 2, -1], None);
+        model.add_hop(t0, 0, 0, &array![2, 1, 1], None).unwrap();
+        model.add_hop(-t0, 0, 0, &array![2, 1, -1], None).unwrap();
+        model.add_hop(-t0, 0, 0, &array![2, -1, 1], None).unwrap();
+        model.add_hop(t0, 0, 0, &array![2, -1, -1], None).unwrap();
+        model.add_hop(-t0, 0, 0, &array![1, 2, 1], None).unwrap();
+        model.add_hop(t0, 0, 0, &array![1, 2, -1], None).unwrap();
+        model.add_hop(t0, 0, 0, &array![-1, 2, 1], None).unwrap();
+        model.add_hop(-t0, 0, 0, &array![-1, 2, -1], None).unwrap();
 
         let t0 = -t0;
-        model.add_hop(t0, 1, 1, &array![2, 1, 1], None);
-        model.add_hop(-t0, 1, 1, &array![2, 1, -1], None);
-        model.add_hop(-t0, 1, 1, &array![2, -1, 1], None);
-        model.add_hop(t0, 1, 1, &array![2, -1, -1], None);
-        model.add_hop(-t0, 1, 1, &array![1, 2, 1], None);
-        model.add_hop(t0, 1, 1, &array![1, 2, -1], None);
-        model.add_hop(t0, 1, 1, &array![-1, 2, 1], None);
-        model.add_hop(-t0, 1, 1, &array![-1, 2, -1], None);
+        model.add_hop(t0, 1, 1, &array![2, 1, 1], None).unwrap();
+        model.add_hop(-t0, 1, 1, &array![2, 1, -1], None).unwrap();
+        model.add_hop(-t0, 1, 1, &array![2, -1, 1], None).unwrap();
+        model.add_hop(t0, 1, 1, &array![2, -1, -1], None).unwrap();
+        model.add_hop(-t0, 1, 1, &array![1, 2, 1], None).unwrap();
+        model.add_hop(t0, 1, 1, &array![1, 2, -1], None).unwrap();
+        model.add_hop(t0, 1, 1, &array![-1, 2, 1], None).unwrap();
+        model.add_hop(-t0, 1, 1, &array![-1, 2, -1], None).unwrap();
 
-        model.add_onsite(&array![j, -j], None);
+        model.add_onsite(&array![j, -j], None).unwrap();
         model
     }
 
@@ -2430,14 +2507,12 @@ mod tests {
             integration: Integration::Direct,
         };
         let public = model
-            .intrinsic_nonlinear_hall(
-                &params,
-                [
-                    fixed_direction(&current),
-                    fixed_direction(&field_1),
-                    fixed_direction(&field_2),
-                ],
-            )
+            .response(&params)
+            .intrinsic_hall([
+                fixed_direction(&current),
+                fixed_direction(&field_1),
+                fixed_direction(&field_2),
+            ])
             .unwrap()
             .conductivity;
 
@@ -2469,16 +2544,16 @@ mod tests {
         let delta = 0.7;
         let lat = arr2(&[[1.0, 0.0], [0.5, 3.0_f64.sqrt() / 2.0]]);
         let orb = arr2(&[[1.0 / 3.0, 1.0 / 3.0], [2.0 / 3.0, 2.0 / 3.0]]);
-        let mut m = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        m.set_onsite(&arr1(&[-delta, delta]), None);
+        let mut m = Model::<false, 2>::new(lat, orb, None).unwrap();
+        m.set_onsite(&arr1(&[-delta, delta]), None).unwrap();
         for &(i, j) in &[(0, 0), (-1, 0), (0, -1)] {
-            m.add_hop(t, 0, 1, &arr1(&[i, j]), None);
+            m.add_hop(t, 0, 1, &arr1(&[i, j]), None).unwrap();
         }
         for &(i, j) in &[(1, 0), (-1, 1), (0, -1)] {
-            m.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None);
+            m.add_hop(t2 * li, 0, 0, &arr1(&[i, j]), None).unwrap();
         }
         for &(i, j) in &[(-1, 0), (1, -1), (0, 1)] {
-            m.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None);
+            m.add_hop(t2 * li, 1, 1, &arr1(&[i, j]), None).unwrap();
         }
         m
     }
@@ -2514,14 +2589,12 @@ mod tests {
         };
         assert!(
             model
-                .intrinsic_nonlinear_hall(
-                    &zero_temperature,
-                    [
-                        fixed_direction(&dx),
-                        fixed_direction(&dy),
-                        fixed_direction(&dz),
-                    ],
-                )
+                .response(&zero_temperature)
+                .intrinsic_hall([
+                    fixed_direction(&dx),
+                    fixed_direction(&dy),
+                    fixed_direction(&dz),
+                ])
                 .is_err()
         );
     }
@@ -2537,7 +2610,7 @@ mod tests {
         let t = 1.0;
         let j0 = 1.0;
         let build = |j_sign: f64| {
-            let mut m = Model::<false, 3>::tb_model(lat.clone(), orb.clone(), None).unwrap();
+            let mut m = Model::<false, 3>::new(lat.clone(), orb.clone(), None).unwrap();
             for &(i, j, k) in &[
                 (0, 0, 0),
                 (-1, 0, 0),
@@ -2548,7 +2621,7 @@ mod tests {
                 (0, -1, -1),
                 (-1, -1, -1),
             ] {
-                m.add_hop(t, 0, 1, &array![i, j, k], None);
+                m.add_hop(t, 0, 1, &array![i, j, k], None).unwrap();
             }
             let t0 = Complex::new(0.0, 0.2);
             let nnn: [(f64, (isize, isize, isize)); 8] = [
@@ -2562,10 +2635,13 @@ mod tests {
                 (-1.0, (-1, 2, -1)),
             ];
             for &(s, (i, j, k)) in &nnn {
-                m.add_hop(t0.scale(s), 0, 0, &array![i, j, k], None);
-                m.add_hop(t0.scale(-s), 1, 1, &array![i, j, k], None);
+                m.add_hop(t0.scale(s), 0, 0, &array![i, j, k], None)
+                    .unwrap();
+                m.add_hop(t0.scale(-s), 1, 1, &array![i, j, k], None)
+                    .unwrap();
             }
-            m.add_onsite(&array![j0 * j_sign, -j0 * j_sign], None);
+            m.add_onsite(&array![j0 * j_sign, -j0 * j_sign], None)
+                .unwrap();
             m
         };
         let model_up = build(1.0);
@@ -2627,7 +2703,7 @@ mod tests {
     }
     // ── Simplex vs direct-sum comparison tests ──────────────────────────
 
-    /// 8. Berry-curvature trait vs gauge-invariant velocity kernel.
+    /// 8. Berry-curvature method vs gauge-invariant velocity kernel.
     ///
     /// Compares the **per‑k‑point integrand** Ω^{xy}_n(k) produced by the
     /// public band-resolved result against the gauge‑invariant kernel
@@ -2647,7 +2723,7 @@ mod tests {
         let mut max_err = 0.0f64;
         for ik in 0..nkt {
             let kv = kvec.row(ik).to_owned();
-            // Band-resolved Berry curvature from the public trait.
+            // Band-resolved Berry curvature from the public method.
             let omega_n_old =
                 band_berry_curvature(&model, &kv, &dx, &dy, None, eta).berry_curvature;
             // Gauge-invariant K_nm must produce the same Ω_n.
@@ -2747,7 +2823,7 @@ mod tests {
         for &nk in &[31, 51, 71, 101] {
             let kmesh = arr1(&[nk, nk]);
             let direct = hall_values(
-                |p, directions| model.hall_conductivity(p, directions, eta, None),
+                |p, directions| model.response(p).hall(directions, eta, None),
                 &kmesh,
                 &dx,
                 &dy,
@@ -2757,7 +2833,7 @@ mod tests {
             )
             .unwrap();
             let ec = hall_values(
-                |p, directions| model.hall_conductivity(p, directions, eta, None),
+                |p, directions| model.response(p).hall(directions, eta, None),
                 &kmesh,
                 &dx,
                 &dy,
@@ -2786,7 +2862,7 @@ mod tests {
         let kmesh = arr1(&[51, 51]);
 
         let d_dir = hall_values(
-            |p, directions| model.hall_conductivity(p, directions, eta, None),
+            |p, directions| model.response(p).hall(directions, eta, None),
             &kmesh,
             &dx,
             &dy,
@@ -2796,7 +2872,7 @@ mod tests {
         )
         .unwrap();
         let d_ec = hall_values(
-            |p, directions| model.hall_conductivity(p, directions, eta, None),
+            |p, directions| model.response(p).hall(directions, eta, None),
             &kmesh,
             &dx,
             &dy,
@@ -2806,7 +2882,7 @@ mod tests {
         )
         .unwrap();
         let tr_dir = hall_values(
-            |p, directions| model_tr.hall_conductivity(p, directions, eta, None),
+            |p, directions| model_tr.response(p).hall(directions, eta, None),
             &kmesh,
             &dx,
             &dy,
@@ -2816,7 +2892,7 @@ mod tests {
         )
         .unwrap();
         let tr_ec = hall_values(
-            |p, directions| model_tr.hall_conductivity(p, directions, eta, None),
+            |p, directions| model_tr.response(p).hall(directions, eta, None),
             &kmesh,
             &dx,
             &dy,
@@ -2858,7 +2934,9 @@ mod tests {
 
         let d_dir = extrinsic_nonlinear_values(
             |p, directions, broadening, spin, field_symmetry| {
-                model.extrinsic_nonlinear_hall(p, directions, broadening, spin, field_symmetry)
+                model
+                    .response(p)
+                    .extrinsic_hall(directions, broadening, spin, field_symmetry)
             },
             &kmesh,
             &dx,
@@ -2875,7 +2953,9 @@ mod tests {
         .unwrap();
         let d_tr = extrinsic_nonlinear_values(
             |p, directions, broadening, spin, field_symmetry| {
-                model_tr.extrinsic_nonlinear_hall(p, directions, broadening, spin, field_symmetry)
+                model_tr
+                    .response(p)
+                    .extrinsic_hall(directions, broadening, spin, field_symmetry)
             },
             &kmesh,
             &dx,
@@ -2953,80 +3033,96 @@ mod tests {
     fn build_nlh_3d(m: f64, lambda: f64) -> Model<false, 3> {
         let lat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let orb = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-        let mut model = Model::<false, 3>::tb_model(lat, orb, None).unwrap();
-        model.add_onsite(&array![m, -m], None);
+        let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
+        model.add_onsite(&array![m, -m], None).unwrap();
 
         // R = (1,0,0): 0.1 σ₀ − i/2 σ_x + 0.5 σ_z
         let i2 = Complex::new(0.0, -0.5);
-        model.add_hop(0.1, 0, 0, &array![1, 0, 0], None);
-        model.add_hop(0.1, 1, 1, &array![1, 0, 0], None);
-        model.add_hop(i2, 0, 1, &array![1, 0, 0], None);
-        model.add_hop(i2, 1, 0, &array![1, 0, 0], None);
-        model.add_hop(0.5, 0, 0, &array![1, 0, 0], None);
-        model.add_hop(-0.5, 1, 1, &array![1, 0, 0], None);
+        model.add_hop(0.1, 0, 0, &array![1, 0, 0], None).unwrap();
+        model.add_hop(0.1, 1, 1, &array![1, 0, 0], None).unwrap();
+        model.add_hop(i2, 0, 1, &array![1, 0, 0], None).unwrap();
+        model.add_hop(i2, 1, 0, &array![1, 0, 0], None).unwrap();
+        model.add_hop(0.5, 0, 0, &array![1, 0, 0], None).unwrap();
+        model.add_hop(-0.5, 1, 1, &array![1, 0, 0], None).unwrap();
 
         // R = (0,1,0): 0.04 σ₀ − 0.15i σ_x − 0.5i σ_y + 0.325 σ_z
-        model.add_hop(0.04, 0, 0, &array![0, 1, 0], None);
-        model.add_hop(0.04, 1, 1, &array![0, 1, 0], None);
-        model.add_hop(Complex::new(0.0, -0.15), 0, 1, &array![0, 1, 0], None);
-        model.add_hop(Complex::new(0.0, -0.15), 1, 0, &array![0, 1, 0], None);
+        model.add_hop(0.04, 0, 0, &array![0, 1, 0], None).unwrap();
+        model.add_hop(0.04, 1, 1, &array![0, 1, 0], None).unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.15), 0, 1, &array![0, 1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.15), 1, 0, &array![0, 1, 0], None)
+            .unwrap();
         // −0.5i σ_y → H[0,1]=−0.5, H[1,0]=0.5
-        model.add_hop(-0.5, 0, 1, &array![0, 1, 0], None);
-        model.add_hop(0.5, 1, 0, &array![0, 1, 0], None);
-        model.add_hop(0.325, 0, 0, &array![0, 1, 0], None);
-        model.add_hop(-0.325, 1, 1, &array![0, 1, 0], None);
+        model.add_hop(-0.5, 0, 1, &array![0, 1, 0], None).unwrap();
+        model.add_hop(0.5, 1, 0, &array![0, 1, 0], None).unwrap();
+        model.add_hop(0.325, 0, 0, &array![0, 1, 0], None).unwrap();
+        model.add_hop(-0.325, 1, 1, &array![0, 1, 0], None).unwrap();
 
         // R = (0,0,1): 0.03 σ₀ + (0.05λ − 0.10i)σ_x − 0.125i σ_y + 0.225 σ_z
-        model.add_hop(0.03, 0, 0, &array![0, 0, 1], None);
-        model.add_hop(0.03, 1, 1, &array![0, 0, 1], None);
-        model.add_hop(
-            Complex::new(0.05 * lambda, -0.10),
-            0,
-            1,
-            &array![0, 0, 1],
-            None,
-        );
-        model.add_hop(
-            Complex::new(0.05 * lambda, -0.10),
-            1,
-            0,
-            &array![0, 0, 1],
-            None,
-        );
+        model.add_hop(0.03, 0, 0, &array![0, 0, 1], None).unwrap();
+        model.add_hop(0.03, 1, 1, &array![0, 0, 1], None).unwrap();
+        model
+            .add_hop(
+                Complex::new(0.05 * lambda, -0.10),
+                0,
+                1,
+                &array![0, 0, 1],
+                None,
+            )
+            .unwrap();
+        model
+            .add_hop(
+                Complex::new(0.05 * lambda, -0.10),
+                1,
+                0,
+                &array![0, 0, 1],
+                None,
+            )
+            .unwrap();
         // σ_y: −0.125i [[0,−i],[i,0]] → H[0,1]=−0.125, H[1,0]=0.125
-        model.add_hop(-0.125, 0, 1, &array![0, 0, 1], None);
-        model.add_hop(0.125, 1, 0, &array![0, 0, 1], None);
-        model.add_hop(0.225, 0, 0, &array![0, 0, 1], None);
-        model.add_hop(-0.225, 1, 1, &array![0, 0, 1], None);
+        model.add_hop(-0.125, 0, 1, &array![0, 0, 1], None).unwrap();
+        model.add_hop(0.125, 1, 0, &array![0, 0, 1], None).unwrap();
+        model.add_hop(0.225, 0, 0, &array![0, 0, 1], None).unwrap();
+        model.add_hop(-0.225, 1, 1, &array![0, 0, 1], None).unwrap();
 
         // R = (1,1,0): 0.125λ σ_x
-        model.add_hop(0.125 * lambda, 0, 1, &array![1, 1, 0], None);
-        model.add_hop(0.125 * lambda, 1, 0, &array![1, 1, 0], None);
+        model
+            .add_hop(0.125 * lambda, 0, 1, &array![1, 1, 0], None)
+            .unwrap();
+        model
+            .add_hop(0.125 * lambda, 1, 0, &array![1, 1, 0], None)
+            .unwrap();
 
         // R = (1,0,−1): (0.10λ − 0.075i) σ_y
         let _hop10m1 = Complex::new(0.10 * lambda, -0.075);
         // σ_y gives: H[0,1] = −i·hop, H[1,0] = i·hop
         // −i·hop = −i(0.10λ−0.075i) = −0.10iλ + 0.075i² = −0.075−0.10iλ
         // i·hop = i(0.10λ−0.075i) = 0.10iλ − 0.075i² = 0.075+0.10iλ
-        model.add_hop(
-            Complex::new(-0.075, -0.10 * lambda),
-            0,
-            1,
-            &array![1, 0, -1],
-            None,
-        );
-        model.add_hop(
-            Complex::new(0.075, 0.10 * lambda),
-            1,
-            0,
-            &array![1, 0, -1],
-            None,
-        );
+        model
+            .add_hop(
+                Complex::new(-0.075, -0.10 * lambda),
+                0,
+                1,
+                &array![1, 0, -1],
+                None,
+            )
+            .unwrap();
+        model
+            .add_hop(
+                Complex::new(0.075, 0.10 * lambda),
+                1,
+                0,
+                &array![1, 0, -1],
+                None,
+            )
+            .unwrap();
 
         // R = (1,1,1): −0.125iλ σ_z
         let hz = Complex::new(0.0, -0.125 * lambda);
-        model.add_hop(hz, 0, 0, &array![1, 1, 1], None);
-        model.add_hop(-hz, 1, 1, &array![1, 1, 1], None);
+        model.add_hop(hz, 0, 0, &array![1, 1, 1], None).unwrap();
+        model.add_hop(-hz, 1, 1, &array![1, 1, 1], None).unwrap();
 
         model
     }
@@ -3035,31 +3131,39 @@ mod tests {
     fn build_nlh_2d(m: f64, lambda: f64) -> Model<false, 2> {
         let lat = array![[1.0, 0.0], [0.0, 1.0]];
         let orb = array![[0.0, 0.0], [0.0, 0.0]];
-        let mut model = Model::<false, 2>::tb_model(lat, orb, None).unwrap();
-        model.add_onsite(&array![m, -m], None);
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.add_onsite(&array![m, -m], None).unwrap();
 
         // R = (1,0): 0.1 σ₀ − i/2 σ_x + 0.5 σ_z
         let i2 = Complex::new(0.0, -0.5);
-        model.add_hop(0.1, 0, 0, &array![1, 0], None);
-        model.add_hop(0.1, 1, 1, &array![1, 0], None);
-        model.add_hop(i2, 0, 1, &array![1, 0], None);
-        model.add_hop(i2, 1, 0, &array![1, 0], None);
-        model.add_hop(0.5, 0, 0, &array![1, 0], None);
-        model.add_hop(-0.5, 1, 1, &array![1, 0], None);
+        model.add_hop(0.1, 0, 0, &array![1, 0], None).unwrap();
+        model.add_hop(0.1, 1, 1, &array![1, 0], None).unwrap();
+        model.add_hop(i2, 0, 1, &array![1, 0], None).unwrap();
+        model.add_hop(i2, 1, 0, &array![1, 0], None).unwrap();
+        model.add_hop(0.5, 0, 0, &array![1, 0], None).unwrap();
+        model.add_hop(-0.5, 1, 1, &array![1, 0], None).unwrap();
 
         // R = (0,1): 0.04 σ₀ − 0.15i σ_x − 0.5i σ_y + 0.325 σ_z
-        model.add_hop(0.04, 0, 0, &array![0, 1], None);
-        model.add_hop(0.04, 1, 1, &array![0, 1], None);
-        model.add_hop(Complex::new(0.0, -0.15), 0, 1, &array![0, 1], None);
-        model.add_hop(Complex::new(0.0, -0.15), 1, 0, &array![0, 1], None);
-        model.add_hop(-0.5, 0, 1, &array![0, 1], None);
-        model.add_hop(0.5, 1, 0, &array![0, 1], None);
-        model.add_hop(0.325, 0, 0, &array![0, 1], None);
-        model.add_hop(-0.325, 1, 1, &array![0, 1], None);
+        model.add_hop(0.04, 0, 0, &array![0, 1], None).unwrap();
+        model.add_hop(0.04, 1, 1, &array![0, 1], None).unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.15), 0, 1, &array![0, 1], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.15), 1, 0, &array![0, 1], None)
+            .unwrap();
+        model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
+        model.add_hop(0.5, 1, 0, &array![0, 1], None).unwrap();
+        model.add_hop(0.325, 0, 0, &array![0, 1], None).unwrap();
+        model.add_hop(-0.325, 1, 1, &array![0, 1], None).unwrap();
 
         // R = (1,1): 0.125λ σ_x
-        model.add_hop(0.125 * lambda, 0, 1, &array![1, 1], None);
-        model.add_hop(0.125 * lambda, 1, 0, &array![1, 1], None);
+        model
+            .add_hop(0.125 * lambda, 0, 1, &array![1, 1], None)
+            .unwrap();
+        model
+            .add_hop(0.125 * lambda, 1, 0, &array![1, 1], None)
+            .unwrap();
 
         model
     }
@@ -3273,7 +3377,7 @@ mod tests {
         for &nk in &[8, 10] {
             let kmesh = arr1(&[nk, nk, nk]);
             let direct = hall_values(
-                |p, directions| model.hall_conductivity(p, directions, eta, None),
+                |p, directions| model.response(p).hall(directions, eta, None),
                 &kmesh,
                 &dx,
                 &dy,
@@ -3283,7 +3387,7 @@ mod tests {
             )
             .unwrap();
             let ec = hall_values(
-                |p, directions| model.hall_conductivity(p, directions, eta, None),
+                |p, directions| model.response(p).hall(directions, eta, None),
                 &kmesh,
                 &dx,
                 &dy,
@@ -3302,24 +3406,28 @@ mod tests {
     fn build_qwz_stacked_3d(m: f64) -> Model<false, 3> {
         let lat = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let orb = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-        let mut model = Model::<false, 3>::tb_model(lat, orb, None).unwrap();
-        model.add_onsite(&array![m, -m], None);
+        let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
+        model.add_onsite(&array![m, -m], None).unwrap();
         // sin(kx) σx: H_01 = (e^{ikx} - e^{-ikx}) / (2i)
-        model.add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0, 0], None);
-        model.add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0, 0], None);
+        model
+            .add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0, 0], None)
+            .unwrap();
         // sin(ky) σy: H_01 = -i sin(ky) = -(e^{iky} - e^{-iky})/2
-        model.add_hop(-0.5, 0, 1, &array![0, 1, 0], None);
-        model.add_hop(0.5, 0, 1, &array![0, -1, 0], None);
+        model.add_hop(-0.5, 0, 1, &array![0, 1, 0], None).unwrap();
+        model.add_hop(0.5, 0, 1, &array![0, -1, 0], None).unwrap();
         // cos(kx) σz: (e^{ikx} + e^{-ikx})/2 σz
-        model.add_hop(0.5, 0, 0, &array![1, 0, 0], None);
-        model.add_hop(0.5, 0, 0, &array![-1, 0, 0], None);
-        model.add_hop(-0.5, 1, 1, &array![1, 0, 0], None);
-        model.add_hop(-0.5, 1, 1, &array![-1, 0, 0], None);
+        model.add_hop(0.5, 0, 0, &array![1, 0, 0], None).unwrap();
+        model.add_hop(0.5, 0, 0, &array![-1, 0, 0], None).unwrap();
+        model.add_hop(-0.5, 1, 1, &array![1, 0, 0], None).unwrap();
+        model.add_hop(-0.5, 1, 1, &array![-1, 0, 0], None).unwrap();
         // cos(ky) σz
-        model.add_hop(0.5, 0, 0, &array![0, 1, 0], None);
-        model.add_hop(0.5, 0, 0, &array![0, -1, 0], None);
-        model.add_hop(-0.5, 1, 1, &array![0, 1, 0], None);
-        model.add_hop(-0.5, 1, 1, &array![0, -1, 0], None);
+        model.add_hop(0.5, 0, 0, &array![0, 1, 0], None).unwrap();
+        model.add_hop(0.5, 0, 0, &array![0, -1, 0], None).unwrap();
+        model.add_hop(-0.5, 1, 1, &array![0, 1, 0], None).unwrap();
+        model.add_hop(-0.5, 1, 1, &array![0, -1, 0], None).unwrap();
         model
     }
 
@@ -3337,7 +3445,7 @@ mod tests {
         for &nk in &[10, 14] {
             let kmesh = arr1(&[nk, nk, 4]); // fewer kz points (Ω is kz-independent)
             let direct = hall_values(
-                |p, directions| model.hall_conductivity(p, directions, eta, None),
+                |p, directions| model.response(p).hall(directions, eta, None),
                 &kmesh,
                 &dx,
                 &dy,
@@ -3347,7 +3455,7 @@ mod tests {
             )
             .unwrap();
             let ec = hall_values(
-                |p, directions| model.hall_conductivity(p, directions, eta, None),
+                |p, directions| model.response(p).hall(directions, eta, None),
                 &kmesh,
                 &dx,
                 &dy,
@@ -3378,15 +3486,15 @@ mod tests {
             [0.0, 0.0, 1.0]
         ];
         let orb = array![[1.0 / 3.0, 2.0 / 3.0, 0.0], [2.0 / 3.0, 1.0 / 3.0, 0.5]];
-        let mut model = Model::<false, 3>::tb_model(lat, orb, None).unwrap();
+        let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
 
         let t = 1.0;
-        model.add_hop(t, 0, 1, &array![0, 0, 0], None);
-        model.add_hop(t, 0, 1, &array![-1, 0, 0], None);
-        model.add_hop(t, 0, 1, &array![0, 1, 0], None);
-        model.add_hop(t, 0, 1, &array![0, 0, -1], None);
-        model.add_hop(t, 0, 1, &array![-1, 0, -1], None);
-        model.add_hop(t, 0, 1, &array![0, 1, -1], None);
+        model.add_hop(t, 0, 1, &array![0, 0, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![-1, 0, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0, 1, 0], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0, 0, -1], None).unwrap();
+        model.add_hop(t, 0, 1, &array![-1, 0, -1], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0, 1, -1], None).unwrap();
 
         let t2 = Complex::new(0.0, 0.5);
         let r_pairs: [(isize, isize, isize, Complex<f64>); 6] = [
@@ -3398,15 +3506,23 @@ mod tests {
             (1, 3, 1, t2),
         ];
         for (a, b, c, val) in &r_pairs {
-            model.set_hop(*val, 0, 0, &array![*a, *b, *c], None);
-            model.set_hop(-val, 0, 0, &array![*a, *b, -1], None);
+            model
+                .set_hop(*val, 0, 0, &array![*a, *b, *c], None)
+                .unwrap();
+            model
+                .set_hop(-val, 0, 0, &array![*a, *b, -1], None)
+                .unwrap();
         }
         for (a, b, c, val) in &r_pairs {
-            model.set_hop(-val, 1, 1, &array![*a, *b, *c], None);
-            model.set_hop(*val, 1, 1, &array![*a, *b, -1], None);
+            model
+                .set_hop(-val, 1, 1, &array![*a, *b, *c], None)
+                .unwrap();
+            model
+                .set_hop(*val, 1, 1, &array![*a, *b, -1], None)
+                .unwrap();
         }
 
-        model.add_onsite(&array![j, -j], None);
+        model.add_onsite(&array![j, -j], None).unwrap();
         model
     }
 
