@@ -119,6 +119,7 @@ mod thermal_tests {
     };
     use super::occupancy::thermal_convolution;
     use super::*;
+    use crate::response::kernel::{IntrinsicRow, prepare_intrinsic_row};
     use crate::response::types::{
         NonlinearKernel, SimplexDiagnostics, TrackedSimplex, VertexKernel,
     };
@@ -192,7 +193,7 @@ mod thermal_tests {
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
         let mut e_buf = [0.0; 2];
         let mut k_buf = [Complex::new(0.0, 0.0); 2];
-        let mut row = Vec::new();
+        let mut row = IntrinsicRow::default();
         for (width, expected_dipole, expected_intrinsic) in [
             (
                 0.0,
@@ -276,7 +277,7 @@ mod thermal_tests {
             diag: SimplexDiagnostics::default(),
         };
         let mu = array![-5.0, -0.2, 0.8, 2.2, 3.4, 4.4, 8.0];
-        let mut row = Vec::new();
+        let mut row = IntrinsicRow::default();
         for (width, expected) in [
             (
                 0.0,
@@ -364,12 +365,20 @@ mod thermal_tests {
             (0.0, 0.0, 0.0, 0.0)
         );
         assert!(energy_gradient_3d(&tetrahedron, [f64::MAX; 3]).3.is_nan());
-        let row = band.map(|energy| {
-            std::array::from_fn(|_| crate::response::kernel::IntrinsicTerm {
-                energy,
-                kernels: [kernel[[0, 1]]; 3],
-            })
-        });
+        let intrinsic = Array2::from_elem((2, 2), kernel[[0, 1]]);
+        let vertex = VertexKernel {
+            band: Array1::from_vec(band.to_vec()),
+            k_ab: intrinsic.clone(),
+            nonlinear: Some(NonlinearKernel {
+                k_bc: intrinsic.clone(),
+                k_ac: intrinsic,
+                vdiag: Array1::ones(2),
+                vdiag_a: Array1::zeros(2),
+                vdiag_b: Array1::zeros(2),
+            }),
+        };
+        let mut row = IntrinsicRow::default();
+        prepare_intrinsic_row([&vertex; 4], 0, &mut row);
         let order = [0, 1, 2, 3];
         let surface = kquad_surface_cut_intrinsic(
             &tetrahedron,

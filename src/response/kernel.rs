@@ -260,66 +260,76 @@ pub(crate) fn eval_intrinsic_G_at_lam(
     g_sum
 }
 
-/// One column of the three intrinsic kernel rows at a simplex vertex.
-/// Packed once per active band, then streamed in m order for every cut.
-pub(crate) struct IntrinsicTerm {
-    pub energy: f64,
-    pub kernels: [Complex<f64>; 3], // ab, bc, ac
+/// One intrinsic row, shared by all cuts of the active band in a simplex.
+/// Each vertex stores [E, Re(ab, bc, ac), Im(ab, bc, ac)] in that order.
+#[derive(Default)]
+pub(super) struct IntrinsicRow<const NV: usize> {
+    columns: Vec<[[f64; 7]; NV]>,
+    bounded: bool,
 }
 
-pub(crate) fn prepare_intrinsic_row<const NV: usize>(
+pub(super) fn prepare_intrinsic_row<const NV: usize>(
     vertices: [&VertexKernel; NV],
     n: usize,
-    row: &mut Vec<[IntrinsicTerm; NV]>,
+    row: &mut IntrinsicRow<NV>,
 ) {
-    row.clear();
-    row.extend((0..vertices[0].band.len()).map(|m| {
+    row.columns.clear();
+    row.bounded = NV <= 4;
+    row.columns.extend((0..vertices[0].band.len()).map(|m| {
         vertices.map(|v| {
             let nl = v.nonlinear.as_ref().expect("nonlinear primitives required");
-            IntrinsicTerm {
-                energy: v.band[m],
-                kernels: [v.k_ab[[n, m]], nl.k_bc[[n, m]], nl.k_ac[[n, m]]],
-            }
+            let [ab, bc, ac] = [v.k_ab[[n, m]], nl.k_bc[[n, m]], nl.k_ac[[n, m]]];
+            let data = [v.band[m], ab.re, bc.re, ac.re, ab.im, bc.im, ac.im];
+            row.bounded &= data.iter().fold(true, |ok, x| ok & (x.abs() <= 1e300));
+            data
         })
     }));
 }
 
-/// Interpolate and validate one column at a time, without writing and
-/// rereading three scratch rows. Unlike Berry, the intrinsic gap cutoff
-/// is applied after interpolating both absolute energies.
+/// Unlike Berry, apply the intrinsic gap cutoff *after* interpolating both
+/// absolute energies. Keep vertex and band sums in their original order.
 #[inline]
-pub(crate) fn intrinsic_g3<const NV: usize>(
-    row: &[[IntrinsicTerm; NV]],
+pub(super) fn intrinsic_g3<const NV: usize>(
+    row: &IntrinsicRow<NV>,
     n: usize,
     lam: &[f64; NV],
 ) -> [f64; 3] {
     let mut en = 0.0;
-    for (vertex, &w) in row[n].iter().zip(lam) {
+    for (vertex, &w) in row.columns[n].iter().zip(lam) {
         if w != 0.0 {
-            en += vertex.energy * w;
+            en += vertex[0] * w;
         }
     }
+    // At most four terms of magnitude <= 2e300: the interpolated components
+    // (including imaginary and diagonal) and energy differences cannot overflow.
+    // The final products and sums are still checked by the caller.
+    let bounded = row.bounded && lam.iter().all(|w| *w != 0.0 && w.abs() <= 2.0);
     let mut g = [0.0; 3];
-    for (m, terms) in row.iter().enumerate() {
-        let mut em = 0.0;
-        let mut k = [Complex::new(0.0, 0.0); 3];
-        for (vertex, &w) in terms.iter().zip(lam) {
-            if w != 0.0 {
-                em += vertex.energy * w;
-                for (dst, src) in k.iter_mut().zip(vertex.kernels) {
-                    *dst += src * w;
+    for (m, terms) in row.columns.iter().enumerate() {
+        let mut data = [0.0; 7];
+        if bounded {
+            for (vertex, &w) in terms.iter().zip(lam) {
+                for j in 0..4 {
+                    data[j] += vertex[j] * w;
+                }
+            }
+        } else {
+            for (vertex, &w) in terms.iter().zip(lam) {
+                if w != 0.0 {
+                    for j in 0..7 {
+                        data[j] += vertex[j] * w;
+                    }
                 }
             }
         }
-        // Include the diagonal and imaginary components in the overflow check.
-        let gap = en - em;
-        if !gap.is_finite() || k.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+        let gap = en - data[0];
+        if !bounded && (!gap.is_finite() || data[1..].iter().any(|x| !x.is_finite())) {
             return [f64::NAN; 3];
         }
         if m != n {
             let inv_de3 = intrinsic_inverse_gap(gap).powi(3);
-            for (sum, x) in g.iter_mut().zip(k) {
-                *sum += x.re * inv_de3;
+            for j in 0..3 {
+                g[j] += data[j + 1] * inv_de3;
             }
         }
     }
@@ -687,7 +697,7 @@ mod tests {
                 })
             })
         });
-        let vertices: [_; 3] = std::array::from_fn(|v| VertexKernel {
+        let mut vertices: [_; 3] = std::array::from_fn(|v| VertexKernel {
             band: Array1::from_vec(bands[v].clone()),
             k_ab: matrices[0][v].clone(),
             nonlinear: Some(crate::response::types::NonlinearKernel {
@@ -698,18 +708,66 @@ mod tests {
                 vdiag_b: Array1::zeros(5),
             }),
         });
-        let mut row = Vec::new();
+        let mut row = IntrinsicRow::default();
         for n in 0..5 {
             prepare_intrinsic_row(vertices.each_ref(), n, &mut row);
+            assert!(row.bounded);
             for lam in [[1., 0., 0.], [0.2, 0.3, 0.5]] {
                 let expected = matrices
                     .each_ref()
                     .map(|k| eval_intrinsic_G_at_lam(n, &bands, k, &lam, 5));
-                assert_eq!(intrinsic_g3(&row, n, &lam), expected);
+                assert_eq!(
+                    intrinsic_g3(&row, n, &lam).map(f64::to_bits),
+                    expected.map(f64::to_bits)
+                );
             }
-            row[n][2].kernels[1].im = f64::INFINITY;
+            vertices[2].nonlinear.as_mut().unwrap().k_bc[[n, n]].im = f64::INFINITY;
+            prepare_intrinsic_row(vertices.each_ref(), n, &mut row);
+            assert!(!row.bounded);
             assert!(intrinsic_g3(&row, n, &[0., 0., 1.])[0].is_nan());
             assert!(intrinsic_g3(&row, n, &[1., 0., 0.])[0].is_finite());
+            assert!(intrinsic_g3(&row, n, &[0.2, 0.3, 0.5])[0].is_nan());
+            vertices[2].nonlinear.as_mut().unwrap().k_bc[[n, n]].im = matrices[1][2][[n, n]].im;
+        }
+        // Each input is finite, but the last imaginary lane overflows even
+        // though the three weights sum to 1.0 in floating-point arithmetic.
+        for v in &mut vertices {
+            v.nonlinear.as_mut().unwrap().k_ac[[0, 0]].im = f64::MAX;
+        }
+        prepare_intrinsic_row(vertices.each_ref(), 0, &mut row);
+        let lam = [0.5, 0.5, f64::EPSILON / 2.];
+        assert!(intrinsic_g3(&row, 0, &lam).iter().all(|g| g.is_nan()));
+    }
+
+    #[test]
+    fn bounded_intrinsic_interpolation_does_not_clamp_the_final_product() {
+        let mut row = IntrinsicRow::default();
+        for (exponent, gap, bounded, expected) in [
+            (996, -9, true, -2_f64.powi(1023)),
+            (996, -10, true, f64::NEG_INFINITY),
+            (998, -8, false, -2_f64.powi(1022)),
+        ] {
+            let vertices = [0., 1., 1., 1.].map(|e| {
+                let mut ac = Array2::zeros((2, 2));
+                ac[[0, 1]] = Complex::new(2_f64.powi(exponent), 0.);
+                VertexKernel {
+                    band: array![e, e + 2_f64.powi(gap)],
+                    k_ab: Array2::zeros((2, 2)),
+                    nonlinear: Some(crate::response::types::NonlinearKernel {
+                        k_bc: Array2::zeros((2, 2)),
+                        k_ac: ac,
+                        vdiag: Array1::zeros(2),
+                        vdiag_a: Array1::zeros(2),
+                        vdiag_b: Array1::zeros(2),
+                    }),
+                }
+            });
+            prepare_intrinsic_row(vertices.each_ref(), 0, &mut row);
+            assert_eq!(row.bounded, bounded);
+            assert_eq!(
+                intrinsic_g3(&row, 0, &[0.25, 0.125, 0.125, 0.5]),
+                [0., 0., expected]
+            );
         }
     }
 
