@@ -376,7 +376,10 @@ fn sub_tet_k_quad(
     if sub_vol < 1e-30 {
         return 0.0;
     }
-    let lambda = TET_QUAD_PTS_4.map(|alpha| combine_bary_4(&alpha, sub_lam));
+    let mut lambda = [[0.0; 4]; 4];
+    for q in 0..4 {
+        lambda[q] = combine_bary_4(&TET_QUAD_PTS_4[q], sub_lam);
+    }
     let berry = berry_quadrature(row, &lambda, eta);
     let mut total = 0.0;
     for (value, weight) in berry.into_iter().zip(TET_QUAD_WTS_4) {

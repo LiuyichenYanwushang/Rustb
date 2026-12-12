@@ -8,7 +8,8 @@ use super::{
     ENERGY_CUT_EPS, ThermalQuadrature, tet_vol_from_pts, thermal_quadrature, triangle_area,
 };
 use crate::response::kernel::{
-    IntrinsicRow, eval_berry_complex_at_lam_buf, intrinsic_g3, prepare_intrinsic_row,
+    BerryTransition, IntrinsicRow, berry_quadrature, eval_berry_complex_at_lam_buf, intrinsic_g3,
+    prepare_berry_row, prepare_intrinsic_row,
 };
 use crate::response::quadrature::{TRI_QUAD_PTS_3, TRI_QUAD_WTS_3};
 use crate::response::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d_diagavg};
@@ -86,30 +87,9 @@ fn line_cut_near_a_vertex_rejects_spurious_edges() {
     assert_eq!(length2, 0.3125); // genuine vertex and opposite edge
 }
 
-/// K‑quadrature line‑cut for the Berry curvature dipole amplitude
-/// $A_n = v^c_n \cdot \Omega_n$ along the $E_n=\mu$ line.
-///
-/// Uses 2‑point Gauss‑Legendre quadrature along the line segment, with
-/// barycentric interpolation of $K^{ab}_{nm}$, $E_m$, and $v^c_n$.
-pub(super) fn kquad_line_cut_dipole(
-    coords: &[[f64; 3]; 3],
-    energy_v: [f64; 3],
-    bands: &[&[f64]],
-    kmats: &[&Array2<Complex<f64>>],
-    vdiag_v: [f64; 3],
-    energy: f64,
-    eta: f64,
-    n: usize,
-    nsta: usize,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
-) -> f64 {
-    let (best_l2, [lam0, lam1]) = line_segment(coords, energy_v, energy);
-    if !best_l2.is_finite() || best_l2 == 0.0 {
-        return best_l2;
-    }
-
-    // |∇E|
+/// The affine energy gradient is constant throughout a triangle. Its
+/// nonfinite sentinel matters only when the plane actually cuts the band.
+fn energy_gradient_2d(coords: &[[f64; 3]; 3], energy_v: [f64; 3]) -> f64 {
     let [[x0, y0, _], [x1, y1, _], [x2, y2, _]] = *coords;
     let det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if !det.is_finite() {
@@ -129,36 +109,104 @@ pub(super) fn kquad_line_cut_dipole(
     {
         return f64::NAN;
     }
-    if grad_norm < ENERGY_CUT_EPS {
-        return 0.0;
-    }
+    grad_norm
+}
 
-    if best_l2 <= ENERGY_CUT_EPS * ENERGY_CUT_EPS {
+/// Reuse the occupied-Berry rule for both Gauss points. Only extreme rows
+/// need the full complex scratch (including the diagonal) for validation.
+#[derive(Default)]
+pub(super) struct DipoleRow {
+    transitions: Vec<BerryTransition<3>>,
+    gaps: Vec<f64>,
+    kernels: Vec<Complex<f64>>,
+}
+
+impl DipoleRow {
+    fn prepare(&mut self, vertices: [&VertexKernel; 3], n: usize) {
+        // A cut interpolates three vertices with weights in [0, 1] up to
+        // rounding. Even a difference of two such energies, and either
+        // component of any kernel (including the diagonal), stay finite.
+        let bounded = vertices.iter().all(|v| {
+            v.band.iter().all(|e| e.abs() <= 1e300)
+                && v.k_ab
+                    .row(n)
+                    .iter()
+                    .all(|z| z.re.abs() <= 1e300 && z.im.abs() <= 1e300)
+        });
+        if bounded {
+            self.gaps.clear();
+            prepare_berry_row(vertices, n, &mut self.transitions);
+        } else {
+            let nsta = vertices[0].band.len();
+            self.gaps.resize(nsta, 0.);
+            self.kernels.resize(nsta, Complex::default());
+        }
+    }
+}
+
+/// Two-point Gauss-Legendre integral of $v^c_n \Omega_n$ along a cut.
+pub(super) fn kquad_line_cut_dipole(
+    coords: &[[f64; 3]; 3],
+    energy_v: [f64; 3],
+    vertices: [&VertexKernel; 3],
+    vdiag_v: [f64; 3],
+    energy: f64,
+    eta: f64,
+    n: usize,
+    gradient: &mut Option<f64>,
+    row: &mut DipoleRow,
+) -> f64 {
+    let (best_l2, [lam0, lam1]) = line_segment(coords, energy_v, energy);
+    if !best_l2.is_finite() || best_l2 == 0.0 {
+        return best_l2;
+    }
+    // Prepare both caches together, only on the first actual cut of this band.
+    let grad_norm = *gradient.get_or_insert_with(|| {
+        row.prepare(vertices, n);
+        energy_gradient_2d(coords, energy_v)
+    });
+    if !grad_norm.is_finite() {
+        return f64::NAN;
+    }
+    if grad_norm < ENERGY_CUT_EPS || best_l2 <= ENERGY_CUT_EPS * ENERGY_CUT_EPS {
         return 0.0;
     }
     let length = best_l2.sqrt();
-
-    // 2-point Gauss-Legendre along [0,1]
     const SQ3: f64 = 0.5773502691896257; // 1/√3
-    let t_vals = [0.5 * (1.0 - SQ3), 0.5 * (1.0 + SQ3)];
-
+    let points = [0.5 * (1.0 - SQ3), 0.5 * (1.0 + SQ3)]
+        .map(|t| std::array::from_fn(|v| (1.0 - t) * lam0[v] + t * lam1[v]));
+    let curvature = if row.gaps.is_empty() {
+        berry_quadrature(&row.transitions, &points, eta)
+    } else {
+        let bands = vertices.map(|v| v.band.as_slice().unwrap());
+        let kmats = vertices.map(|v| &v.k_ab);
+        points.map(|lam| {
+            let (_, berry) = eval_berry_complex_at_lam_buf(
+                n,
+                &bands,
+                &kmats,
+                &lam,
+                eta,
+                bands[0].len(),
+                &mut row.gaps,
+                &mut row.kernels,
+            );
+            if row.gaps.iter().any(|x| !x.is_finite())
+                || row
+                    .kernels
+                    .iter()
+                    .any(|x| !x.re.is_finite() || !x.im.is_finite())
+            {
+                f64::NAN
+            } else {
+                berry
+            }
+        })
+    };
     let mut amp_sum = 0.0;
-    for t in &t_vals {
-        let lam = [
-            (1.0 - t) * lam0[0] + t * lam1[0],
-            (1.0 - t) * lam0[1] + t * lam1[1],
-            (1.0 - t) * lam0[2] + t * lam1[2],
-        ];
-        let (_metric, berry) =
-            eval_berry_complex_at_lam_buf(n, bands, kmats, &lam, eta, nsta, e_buf, k_buf);
+    for (lam, berry) in points.into_iter().zip(curvature) {
         let vc = lam[0] * vdiag_v[0] + lam[1] * vdiag_v[1] + lam[2] * vdiag_v[2];
-        if !berry.is_finite()
-            || !vc.is_finite()
-            || e_buf[..nsta].iter().any(|x| !x.is_finite())
-            || k_buf[..nsta]
-                .iter()
-                .any(|x| !x.re.is_finite() || !x.im.is_finite())
-        {
+        if !berry.is_finite() || !vc.is_finite() {
             return f64::NAN;
         }
         amp_sum += vc * berry;
@@ -170,6 +218,61 @@ pub(super) fn kquad_line_cut_dipole(
     } else {
         f64::NAN
     }
+}
+
+#[test]
+fn dipole_checks_both_gauss_points_and_resets_masked_rows() {
+    let xy = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    let mut row = DipoleRow::default();
+    let mut cut = |vertices: &[VertexKernel; 3], gradient: &mut Option<f64>, mu, velocity| {
+        kquad_line_cut_dipole(
+            &xy,
+            vertices.each_ref().map(|v| v.band[0]),
+            vertices.each_ref(),
+            [velocity; 3],
+            mu,
+            1.,
+            0,
+            gradient,
+            &mut row,
+        )
+    };
+    let mut vertices = [0., 0., 1.].map(|e| {
+        let mut k_ab = Array2::zeros((2, 2));
+        k_ab[[0, 1]] = Complex::new(0., -1.);
+        VertexKernel {
+            band: array![e, e + 1.],
+            k_ab,
+            nonlinear: None,
+        }
+    });
+    // A real component that overflows only at the first Gauss point must
+    // poison the result, even on the diagonal. The segment is just above EPS.
+    let near = 1. - 10011. * (f64::EPSILON / 2.);
+    assert_eq!(cut(&vertices, &mut None, near, 1.), 1. - near);
+    for m in [0, 1] {
+        for v in &mut vertices {
+            v.k_ab[[0, m]].re = f64::MAX;
+        }
+        vertices[0].k_ab[[0, m]].re *= 1. - 1. / 8192.;
+        assert!(cut(&vertices, &mut None, near, 1.).is_nan());
+        vertices.swap(0, 1); // Now only the second Gauss point overflows.
+        assert!(cut(&vertices, &mut None, near, 1.).is_nan());
+        for v in &mut vertices {
+            v.k_ab[[0, m]].re = 0.;
+        }
+    }
+    // Overflowing vertex gap: the same checked row must work on the
+    // opposite edge, where this vertex has exactly zero weight.
+    vertices[2].band = array![f64::MAX, -f64::MAX];
+    let mut gradient = None;
+    assert!(cut(&vertices, &mut gradient, f64::MAX / 2., 1.).is_nan());
+    assert_eq!(cut(&vertices, &mut gradient, 0., f64::MAX / 4.), 0.25);
+    vertices[2].band = array![1., 2.];
+    for v in &mut vertices {
+        v.k_ab[[0, 1]].im = 2.;
+    }
+    assert_eq!(cut(&vertices, &mut None, 0.5, 1.), -1.);
 }
 
 /// Line and surface cuts vanish outside the closed vertex energy range.
@@ -250,8 +353,7 @@ pub(super) fn accumulate_triangle_dipole_kquad(
     mu: &Array1<f64>,
     thermal: Option<&ThermalQuadrature>,
     acc: &mut Array1<f64>,
-    e_buf: &mut [f64],
-    k_buf: &mut [Complex<f64>],
+    row: &mut DipoleRow,
 ) {
     let area = triangle_area(&sim.coords);
     if area < ENERGY_CUT_EPS {
@@ -264,28 +366,23 @@ pub(super) fn accumulate_triangle_dipole_kquad(
     let nonlinear = sim
         .vertices
         .map(|v| v.nonlinear.as_ref().expect("nonlinear primitives required"));
-    let bands = sim.vertices.map(|v| v.band.as_slice().unwrap());
-    let kmats = sim.vertices.map(|v| &v.k_ab);
-    let vdiags = nonlinear.map(|n| n.vdiag.as_slice().unwrap());
     for n in 0..nsta {
         let e_v = sim.vertices.map(|v| v.band[n]);
-        let vdiag_v = [vdiags[0][n], vdiags[1][n], vdiags[2][n]];
-
+        let vdiag_v = nonlinear.map(|v| v.vdiag[n]);
+        let mut gradient = None;
         for im in 0..mu.len() {
             acc[im] += volume_scale
                 * thermal_cut(thermal, mu[im], e_v, |energy| {
                     kquad_line_cut_dipole(
                         &sim.coords,
                         e_v,
-                        &bands,
-                        &kmats,
+                        sim.vertices,
                         vdiag_v,
                         energy,
                         eta,
                         n,
-                        nsta,
-                        e_buf,
-                        k_buf,
+                        &mut gradient,
+                        row,
                     )
                 });
         }
@@ -322,19 +419,11 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
     let inv_nx = 1.0 / nx as f64;
     let inv_ny = 1.0 / ny as f64;
     let n_mu = mu.len();
-    let nsta = all_pts.first().map_or(0, |v| v.band.len());
     let (acc, unsafe_count) = (0..nx * ny)
         .into_par_iter()
         .fold(
-            || {
-                (
-                    Array1::<f64>::zeros(n_mu),
-                    0usize,
-                    vec![0.; nsta],
-                    vec![Complex::default(); nsta],
-                )
-            },
-            |(mut local_acc, mut local_us, mut e_buf, mut k_buf), idx| {
+            || (Array1::<f64>::zeros(n_mu), 0usize, DipoleRow::default()),
+            |(mut local_acc, mut local_us, mut row), idx| {
                 let iy = idx % ny;
                 let ix = idx / ny;
                 let sims = build_triangles_2d_diagavg(ix, iy, nx, ny, inv_nx, inv_ny, all_pts);
@@ -348,14 +437,13 @@ pub(crate) fn integrate_dipole_energy_cut_2d(
                         mu,
                         thermal.as_ref(),
                         &mut local_acc,
-                        &mut e_buf,
-                        &mut k_buf,
+                        &mut row,
                     );
                 }
-                (local_acc, local_us, e_buf, k_buf)
+                (local_acc, local_us, row)
             },
         )
-        .map(|(acc, count, _, _)| (acc, count))
+        .map(|(acc, count, _)| (acc, count))
         .reduce(
             || (Array1::zeros(n_mu), 0),
             |(mut a1, u1), (a2, u2)| {
@@ -454,25 +542,7 @@ pub(super) fn accumulate_triangle_intrinsic_kquad(
         let e_min = e_v.iter().fold(f64::INFINITY, |a, &b| a.min(b));
         let e_max = e_v.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
 
-        // Precompute |∇E| once per band.
-        let [[x0, y0, _], [x1, y1, _], [x2, y2, _]] = sim.coords;
-        let det_grad = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-        if det_grad.abs() < ENERGY_CUT_EPS {
-            continue;
-        }
-        let de1 = e_v[1] - e_v[0];
-        let de2 = e_v[2] - e_v[0];
-        let gx = (de1 * (y2 - y0) - de2 * (y1 - y0)) / det_grad;
-        let gy = ((x1 - x0) * de2 - (x2 - x0) * de1) / det_grad;
-        let norm = gx.hypot(gy);
-        let grad_norm = if [det_grad, de1, de2, gx, gy, norm]
-            .iter()
-            .all(|x| x.is_finite())
-        {
-            norm
-        } else {
-            f64::NAN
-        };
+        let grad_norm = energy_gradient_2d(&sim.coords, e_v);
 
         let mu_slice = mu.as_slice().unwrap();
         let window = thermal.map_or(0.0, |t| t.window);
