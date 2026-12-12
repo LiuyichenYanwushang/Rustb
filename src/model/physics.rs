@@ -421,38 +421,83 @@ pub(crate) fn density_of_states(
     sigma: f64,
 ) -> Result<(Array1<f64>, Array1<f64>)> {
     let grid = energy.values();
-    let mut dos = Array1::zeros(grid.len());
+    let mut dos = Array1::<f64>::zeros(grid.len());
     let peak = (2.0 * PI).sqrt().recip() / sigma;
     // exp(-39²/2) < 2^-1075: the unscaled term rounds to zero even with
-    // subnormals. For broad peaks a single bound avoids testing every term.
+    // subnormals. Disjoint energy tiles preserve the logical band order
+    // at each bin while allowing a narrow peak to skip whole tiles.
     const ZERO_TAIL: f64 = 39.0;
+    let chunk = grid
+        .len()
+        .div_ceil(4 * rayon::current_num_threads())
+        .min(1024);
+    // Very short tiles spend more time finding the interval and writing
+    // adjacent bins than they save. Accumulate such bins in registers.
+    // Use that same scalar fallback if a subtraction could overflow:
+    // switching to e/σ − centre/σ need not preserve monotonic rounding.
     let largest = bands.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
-    // Independent energy bins keep the summation order fixed across thread counts.
-    Zip::from(&mut dos).and(grid).par_for_each(|density, &e| {
-        let mut sum = 0.0;
-        if (e.abs() + largest) / sigma < ZERO_TAIL {
-            // The finite upper bound also rules out subtraction overflow.
-            for &centre in bands {
-                let delta = (e - centre) / sigma;
-                sum += (-0.5 * delta * delta).exp();
-            }
-        } else {
-            for &centre in bands {
-                let difference = e - centre;
-                let delta = if difference.is_finite() {
-                    difference / sigma
-                } else {
-                    // Opposite finite extremes can overflow before division.
-                    e / sigma - centre / sigma
-                };
-                if delta.abs() >= ZERO_TAIL {
-                    continue; // NaNs still reach the final finite check.
+    let bound = largest + grid[0].abs().max(grid[grid.len() - 1].abs());
+    if chunk < 16 || !bound.is_finite() {
+        Zip::from(&mut dos).and(grid).par_for_each(|density, &e| {
+            let mut sum = 0.0;
+            if (e.abs() + largest) / sigma < ZERO_TAIL {
+                for &centre in bands {
+                    let delta = (e - centre) / sigma;
+                    sum += (-0.5 * delta * delta).exp();
                 }
-                sum += (-0.5 * delta * delta).exp();
+            } else {
+                for &centre in bands {
+                    let difference = e - centre;
+                    let delta = if difference.is_finite() {
+                        difference / sigma
+                    } else {
+                        e / sigma - centre / sigma
+                    };
+                    if delta.abs() >= ZERO_TAIL {
+                        continue; // Keep NaNs for the final check.
+                    }
+                    sum += (-0.5 * delta * delta).exp();
+                }
             }
-        }
-        *density = sum / bands.nrows() as f64 * peak;
-    });
+            *density = sum / bands.nrows() as f64 * peak;
+        });
+    } else {
+        dos.as_slice_mut()
+            .unwrap()
+            .par_chunks_mut(chunk)
+            .zip(grid.as_slice().unwrap().par_chunks(chunk))
+            .for_each(|(values, samples)| {
+                let first = samples[0];
+                let last = samples[samples.len() - 1];
+                for &centre in bands {
+                    // Nondecreasing even on repeated grid values. Compare
+                    // rounded deltas directly, never centre ± 39σ. If a band
+                    // is NaN both bounds are false and it reaches the sum.
+                    let lo = (first - centre) / sigma;
+                    let hi = (last - centre) / sigma;
+                    if lo >= ZERO_TAIL || hi <= -ZERO_TAIL {
+                        continue;
+                    }
+                    let start = if lo <= -ZERO_TAIL {
+                        samples.partition_point(|&e| (e - centre) / sigma <= -ZERO_TAIL)
+                    } else {
+                        0
+                    };
+                    let end = if hi >= ZERO_TAIL {
+                        samples.partition_point(|&e| (e - centre) / sigma < ZERO_TAIL)
+                    } else {
+                        samples.len()
+                    };
+                    for (sum, &e) in values[start..end].iter_mut().zip(&samples[start..end]) {
+                        let delta = (e - centre) / sigma;
+                        *sum += (-0.5 * delta * delta).exp();
+                    }
+                }
+                for sum in values {
+                    *sum = *sum / bands.nrows() as f64 * peak;
+                }
+            });
+    }
     if dos.iter().any(|x| !x.is_finite()) {
         return Err(TbError::Other("DOS contains nonfinite values".into()));
     }
@@ -608,6 +653,29 @@ mod tests {
         check(&Array2::zeros((1, 3)), &tails, 1.0);
         let huge = EnergyGrid::new(1e308, 1.2e308, 3).unwrap();
         check(&array![[-f64::MAX, -1e308]], &huge, f64::MAX);
+        // Both sides of the subtraction-overflow boundary in the same grid.
+        let mixed = EnergyGrid::new(1e307, 1.7e308, 513).unwrap();
+        check(&array![[-1e308, 1e308]], &mixed, 1e308);
+
+        // Here centre ± 39σ both round to centre; every copy of the
+        // repeated centre must still receive the full peak.
+        let centre = 2.0_f64.powi(53);
+        let repeated = EnergyGrid::new(centre - 8., centre + 8., 4097).unwrap();
+        check(&array![[centre, centre + 2.]], &repeated, 0.01);
+
+        // The same bins take different paths in single- and multi-worker pools.
+        let strided = bands.slice_move(s![.., ..;-1]);
+        for workers in [1, 4] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| {
+                    check(&strided, &grid, 0.01);
+                    check(&strided, &grid, 1.0);
+                    assert!(density_of_states(&array![[f64::NAN]], &grid, 0.01).is_err());
+                });
+        }
     }
 
     #[test]
