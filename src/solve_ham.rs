@@ -53,7 +53,9 @@ use crate::Model;
 use crate::RMatrixData;
 use crate::error::{Result, TbError, check_array_size};
 use crate::math::all_finite;
-use crate::ndarray_lapack::{eigh_full, eigh_r, eigvalsh_r, eigvalsh_v};
+use crate::ndarray_lapack::{
+    EigvalshWorkspace, eigh_full, eigh_packed_rows, eigh_r, eigvalsh_r, eigvalsh_v,
+};
 use crate::{Batch, Eigenpairs, EnergyWindow, Point};
 use ndarray::prelude::*;
 use ndarray::*;
@@ -68,9 +70,8 @@ use std::sync::OnceLock;
 // A fixed budget shrinks the per-GEMM batch on large nodes, because the batch is
 // `budget / (configured_threads * bytes_per_k)`. The budget is derived once per
 // process from cgroup headroom and the host's available memory, and split between
-// the processes sharing the node. It bounds the
-// Fourier buffers only: the process peak is roughly the budget plus one LAPACK
-// copy of H(k) per worker plus the returned arrays.
+// the processes sharing the node. LAPACK overwrites either the Fourier block
+// or the corresponding ket output, not a separate copy of H(k).
 const FOURIER_BUDGET_FALLBACK: usize = 128 * 1024 * 1024;
 
 // Parse a cgroup memory limit: bytes, or any unlimited spelling. The v2 `max`
@@ -566,14 +567,25 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let mut bands = Array2::zeros((points.nrows(), self.nsta()));
         let solve =
             |(points, mut energies): (ArrayView2<'_, f64>, ArrayViewMut2<'_, f64>)| -> Result<()> {
+                let mut solver = EigvalshWorkspace::new(UPLO::Upper);
                 for (batch, mut output) in points
                     .axis_chunks_iter(Axis(0), batch_size)
                     .zip(energies.axis_chunks_iter_mut(Axis(0), batch_size))
                 {
-                    let hams = self.gen_ham_batch(&batch, Gauge::Lattice);
-                    for (ham, mut row) in hams.outer_iter().zip(output.outer_iter_mut()) {
+                    let mut hams = self.gen_ham_batch(&batch, Gauge::Lattice);
+                    for (mut ham, mut row) in hams.outer_iter_mut().zip(output.outer_iter_mut()) {
                         check_finite_hamiltonian(&ham)?;
-                        row.assign(&eigvalsh_v(&ham, UPLO::Upper)?);
+                        // Transpose the disposable C-order block in place. Using
+                        // the other triangle instead would change LAPACK's result.
+                        let n = row.len();
+                        let data = ham.as_slice_mut().expect("contiguous Fourier output");
+                        for i in 0..n {
+                            for j in 0..i {
+                                data.swap(i * n + j, j * n + i);
+                            }
+                        }
+                        solver
+                            .solve_packed(data, row.as_slice_mut().expect("contiguous energies"))?;
                     }
                 }
                 Ok(())
@@ -626,9 +638,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     .zip(states.outer_iter_mut())
                 {
                     check_finite_hamiltonian(&ham)?;
-                    let (energies, eigenvectors) = eigh_full(&ham, UPLO::Lower)?;
-                    row.assign(&energies);
-                    state.assign(&eigenvectors);
+                    state.assign(&ham.t());
+                    row.assign(&eigh_packed_rows(state, UPLO::Lower)?);
                 }
             }
             Ok(())
@@ -1507,6 +1518,27 @@ mod tests {
                 ))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn batched_solvers_keep_the_logical_lapack_triangle() {
+        let mut model = Model::<false, 1>::new(array![[1.]], array![[0.], [0.]], None).unwrap();
+        // Deliberately distinguish the unused triangle: energies use Upper,
+        // whereas the eigenpair path uses Lower, both in the logical H.
+        model.ham[[0, 0, 1]] = Complex::new(0., 2.);
+        model.ham[[0, 1, 0]] = Complex::new(0., -3.);
+        let points = array![[0.], [0.2], [0.5]];
+        for batch in [on(&points), on(&points).parallel()] {
+            let energies = model.energies(batch).unwrap();
+            let pairs = model.eigenpairs(batch).unwrap();
+            for (bands, value) in [(energies, 2.), (pairs.energies, 3.)] {
+                assert_eq!(bands.dim(), (points.nrows(), 2));
+                for row in bands.rows() {
+                    assert!((row[0] + value).abs() < 1e-12);
+                    assert!((row[1] - value).abs() < 1e-12);
+                }
+            }
         }
     }
 
