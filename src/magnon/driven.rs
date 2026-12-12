@@ -3,14 +3,14 @@
 use super::{Magnon, SPIN_COMPONENTS};
 use crate::error::{Result, TbError};
 use crate::floquet::{
-    FloquetDrive, LightMode, bessel_peierls_coeffs, link_displacement_cartesian,
+    Driven, FloquetDrive, LightMode, bessel_peierls_coeffs, link_displacement_cartesian,
     validate_floquet_drive,
 };
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
-impl<const DIM: usize> Magnon<DIM> {
+impl<const DIM: usize> Driven<'_, Magnon<DIM>> {
     /// Dress each intersite isotropic exchange as second-order Floquet superexchange.
     ///
     /// Supply finite positive `u_ev` and a symmetric photon cutoff
@@ -25,8 +25,15 @@ impl<const DIM: usize> Magnon<DIM> {
     /// Rejects coupled poles in the retained window to floating-point accuracy.
     /// The caller must choose a physically off-resonant drive and converge the
     /// harmonic cutoff; neither perturbative validity nor reference stability
-    /// can be inferred from this input alone. See the [module theory](self).
-    pub fn floquet_superexchange(
+    /// can be inferred from this input alone. See the [module theory](crate::magnon::driven).
+    pub fn superexchange(&self, u_ev: f64, harmonic_max: isize) -> Result<Magnon<DIM>> {
+        self.model
+            .floquet_superexchange(self.drive, u_ev, harmonic_max)
+    }
+}
+
+impl<const DIM: usize> Magnon<DIM> {
+    pub(crate) fn floquet_superexchange(
         &self,
         drive: &FloquetDrive,
         u_ev: f64,

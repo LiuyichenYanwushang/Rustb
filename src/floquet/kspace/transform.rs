@@ -121,7 +121,7 @@ pub(super) fn slice_harmonic_into(
 
 /// Complete a paired half-window in place: mirror the nonnegative harmonics
 /// and symmetrize the zero mode.
-pub(super) fn pair_harmonics_into(mut out: ArrayViewMut4<'_, C>, nsta: usize, h: usize) {
+pub(super) fn pair_harmonics_into(out: ArrayViewMut4<'_, C>, nsta: usize, h: usize) {
     let (mut negative, mut nonnegative) = out.split_at(Axis(0), h);
     for (dst, src) in negative
         .outer_iter_mut()
@@ -528,22 +528,25 @@ mod tests {
     }
 
     fn one_dimensional_model() -> Model<false, 1> {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.35]], None).unwrap();
-        model.set_onsite(&array![0.2, -0.1], None);
-        model.set_hop(C::new(0.5, 0.2), 0, 1, &array![0_isize], None);
-        model.set_hop(C::new(-0.3, 0.4), 1, 0, &array![1_isize], None);
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.35]], None).unwrap();
+        model.set_onsite(&array![0.2, -0.1], None).unwrap();
+        model
+            .set_hop(C::new(0.5, 0.2), 0, 1, &array![0_isize], None)
+            .unwrap();
+        model
+            .set_hop(C::new(-0.3, 0.4), 1, 0, &array![1_isize], None)
+            .unwrap();
         model
     }
 
     fn two_dimensional_model() -> Model<false, 2> {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[1.0, 0.18], [-0.11, 1.2]],
             array![[0.02, 0.07], [0.31, 0.14], [0.67, 0.43]],
             None,
         )
         .unwrap();
-        model.set_onsite(&array![0.21, -0.33, 0.17], None);
+        model.set_onsite(&array![0.21, -0.33, 0.17], None).unwrap();
         for (i, j, r, re, im) in [
             (0_usize, 1_usize, [0_isize, 0_isize], 0.4, 0.19),
             (1, 2, [0, 0], -0.23, 0.31),
@@ -551,23 +554,33 @@ mod tests {
             (1, 2, [0, 1], 0.47, -0.36),
             (2, 0, [1, 1], 0.29, 0.14),
         ] {
-            model.set_hop(C::new(re, im), i, j, &arr1(&r), None);
+            model
+                .set_hop(C::new(re, im), i, j, &arr1(&r), None)
+                .unwrap();
         }
         model
     }
 
     fn three_dimensional_model() -> Model<false, 3> {
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             array![[1.0, 0.0, 0.0], [0.0, 1.2, 0.0], [0.0, 0.0, 0.8]],
             array![[0.0, 0.0, 0.0], [0.41, 0.13, 0.07]],
             None,
         )
         .unwrap();
-        model.set_onsite(&array![0.24, -0.31], None);
-        model.set_hop(C::new(0.42, 0.11), 0, 1, &array![0_isize, 0, 0], None);
-        model.set_hop(C::new(-0.27, 0.05), 0, 1, &array![1_isize, 0, 0], None);
-        model.set_hop(C::new(0.19, -0.21), 1, 0, &array![0_isize, 1, 0], None);
-        model.set_hop(C::new(0.13, 0.07), 0, 1, &array![0_isize, 0, 1], None);
+        model.set_onsite(&array![0.24, -0.31], None).unwrap();
+        model
+            .set_hop(C::new(0.42, 0.11), 0, 1, &array![0_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(C::new(-0.27, 0.05), 0, 1, &array![1_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(C::new(0.19, -0.21), 1, 0, &array![0_isize, 1, 0], None)
+            .unwrap();
+        model
+            .set_hop(C::new(0.13, 0.07), 0, 1, &array![0_isize, 0, 1], None)
+            .unwrap();
         model
     }
 

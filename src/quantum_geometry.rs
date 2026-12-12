@@ -8,9 +8,9 @@
 //! = g^{ab}_n(k)-\frac{i}{2}\Omega^{ab}_n(k).
 //! ```
 //!
-//! [`QuantumGeometry`] exposes reusable band-resolved kernels. The high-level
-//! [`Model::quantum_geometry`] method performs the Brillouin-zone integration
-//! from one [`Parameters`] value.
+//! [`Model::quantum_geometry_at`] and [`Model::quantum_geometry_on`] return
+//! band-resolved results. [`Response::quantum_geometry`] integrates over the
+//! Brillouin zone using the parameters borrowed by [`Model::response`].
 //!
 //! # Examples
 //!
@@ -21,9 +21,9 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
-//! model.set_onsite(&arr1(&[0.3, -0.3]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+//! model.set_onsite(&arr1(&[0.3, -0.3]), None)?;
 //!
 //! let k = arr1(&[0.2, 0.1]);
 //! let directions = [[1.0, 0.0], [0.0, 1.0]];
@@ -34,8 +34,8 @@
 //! assert_eq!(at_k.berry_curvature.len(), model.nsta());
 //!
 //! // The same quantity on a list of k-points.
-//! let points = gen_kmesh::<f64>(&arr1(&[5usize, 5]))?;
-//! let on_mesh = model.quantum_geometry_on(&points, directions, 1e-3)?;
+//! let mesh = KMesh::new([5, 5])?;
+//! let on_mesh = model.quantum_geometry_on(mesh.points(), directions, 1e-3)?;
 //! assert_eq!(on_mesh.metric.dim(), (25, model.nsta()));
 //!
 //! // The integrated entry point in `response` weights the bands by the
@@ -45,7 +45,7 @@
 //!     kmesh: [5, 5],
 //!     integration: Integration::Direct,
 //! };
-//! let integrated = model.quantum_geometry(&params, directions, 1e-3)?;
+//! let integrated = model.response(&params).quantum_geometry(directions, 1e-3)?;
 //! assert_eq!(integrated.metric.len(), 1);
 //! # Ok(())
 //! # }
@@ -61,14 +61,13 @@ use num_complex::Complex;
 use rayon::prelude::*;
 
 use crate::error::{Result, TbError};
-use crate::response::collect_tracked_vertices;
 use crate::response::config::{
-    Integration, IntegrationDiagnostics, Parameters, ResponseAxis, direction_matrix, mesh_array,
+    Integration, IntegrationDiagnostics, ResponseAxis, direction_matrix, mesh_array,
     occupation_for, validate_broadening, validate_direction_values,
 };
 use crate::response::linear::integrate_occupied_geometry;
+use crate::response::{Response, collect_tracked_vertices};
 use crate::thermodynamics::Occupation;
-use crate::velocity::Velocity;
 use crate::{Gauge, Model, RMatrixData};
 
 /// Band-resolved quantum geometry at one k-point.
@@ -113,28 +112,9 @@ pub struct QuantumGeometryResult {
 /// thermodynamic state or a k-mesh: they depend only on the supplied k-points,
 /// the two projection directions and the broadening. They are charge-response
 /// methods, so no spin current can be requested.
-pub trait QuantumGeometry<const DIM: usize>: Velocity {
-    /// Evaluate every band at one k-point.
-    fn quantum_geometry_at<S: Data<Elem = f64>>(
-        &self,
-        k: &ArrayBase<S, Ix1>,
-        directions: [[f64; DIM]; 2],
-        eta_ev: f64,
-    ) -> Result<BandQuantumGeometry>;
-
-    /// Evaluate every band on a list of k-points in parallel.
-    fn quantum_geometry_on<S: Data<Elem = f64> + Sync>(
-        &self,
-        k_points: &ArrayBase<S, Ix2>,
-        directions: [[f64; DIM]; 2],
-        eta_ev: f64,
-    ) -> Result<QuantumGeometryMap>;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> QuantumGeometry<DIM>
-    for Model<SPIN, DIM, R>
-{
-    fn quantum_geometry_at<S: Data<Elem = f64>>(
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Evaluate the quantum metric and Berry curvature of every band at one k-point.
+    pub fn quantum_geometry_at<S: Data<Elem = f64>>(
         &self,
         k: &ArrayBase<S, Ix1>,
         directions: [[f64; DIM]; 2],
@@ -153,7 +133,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> QuantumGeometry<DIM>
         self.quantum_geometry_at_impl(k, &direction, eta_ev)
     }
 
-    fn quantum_geometry_on<S: Data<Elem = f64> + Sync>(
+    /// Evaluate every band on a list of k-points in parallel.
+    pub fn quantum_geometry_on<S: Data<Elem = f64> + Sync>(
         &self,
         k_points: &ArrayBase<S, Ix2>,
         directions: [[f64; DIM]; 2],
@@ -173,14 +154,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> QuantumGeometry<DIM>
         let direction = direction_matrix(&directions);
         self.quantum_geometry_map_impl(k_points, &direction, eta_ev)
     }
-}
 
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Band-resolved quantum-geometry kernel without input validation.
     ///
     /// Callers must have already validated the direction rank and `eta`. The
     /// high-level entry points validate once and then reuse this per k-point;
-    /// the public trait methods are independent boundaries and validate before
+    /// the public per-k methods are independent boundaries and validate before
     /// delegating here.
     pub(crate) fn quantum_geometry_at_impl<S: Data<Elem = f64>>(
         &self,
@@ -323,7 +302,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             energies,
         })
     }
+}
 
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM, R> {
     /// Integrate occupation-weighted quantum geometry over the Brillouin zone.
     ///
     /// Reads `conditions` (at most one axis sampled), `kmesh` and `integration`
@@ -337,13 +318,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// small-gap simplices.
     pub fn quantum_geometry(
         &self,
-        params: &Parameters<DIM>,
         directions: [[f64; DIM]; 2],
         eta_ev: f64,
     ) -> Result<QuantumGeometryResult> {
+        let (model, params) = (self.model, self.params);
         let resolved = params.validate_grid_response()?;
         resolved.require_dc()?;
-        self.validate()?;
+        model.validate()?;
         validate_direction_values(&directions)?;
         validate_broadening(eta_ev)?;
         let direction = direction_matrix(&directions);
@@ -362,7 +343,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         }
         let eta = eta_ev;
         let k_mesh = mesh_array(&params.kmesh);
-        let determinant = self.lat.det()?;
+        let determinant = model.lat.det()?;
         if !determinant.is_finite() || determinant == 0.0 {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "lattice_volume",
@@ -374,7 +355,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let (metric, berry_curvature, diagnostics) = match params.integration {
             Integration::Direct => {
                 let k_points = crate::kpoints::gen_kmesh::<f64>(&k_mesh)?;
-                let geometry = self.quantum_geometry_map_impl(&k_points, &direction, eta)?;
+                let geometry = model.quantum_geometry_map_impl(&k_points, &direction, eta)?;
                 let normalization = 1.0 / k_points.nrows() as f64 / determinant;
                 let values: Vec<(f64, f64)> = (0..samples)
                     .into_par_iter()
@@ -384,7 +365,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                         let mut metric_sum = 0.0;
                         let mut berry_sum = 0.0;
                         for k in 0..k_points.nrows() {
-                            for band in 0..self.nsta() {
+                            for band in 0..model.nsta() {
                                 let occ =
                                     occupation.value_unchecked(geometry.energies[[k, band]], mu);
                                 metric_sum += geometry.metric[[k, band]] * occ;
@@ -404,7 +385,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 let vertices: Vec<Result<_>> = (0..k_points.nrows())
                     .into_par_iter()
                     .map(|index| {
-                        self.compute_velocity_kernel(
+                        model.compute_velocity_kernel(
                             &k_points.row(index).to_owned(),
                             &direction_a,
                             &direction_b,
@@ -419,8 +400,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 // ponytail: Simplex divides unscaled interpolated primitives.
                 // Certify denominator bounds for every convex vertex mixture;
                 // use Direct outside this range rather than silently clipping to zero.
-                for band in 0..self.nsta() {
-                    for other in band + 1..self.nsta() {
+                for band in 0..model.nsta() {
+                    for other in band + 1..model.nsta() {
                         let mut minimum = f64::INFINITY;
                         let mut maximum = f64::NEG_INFINITY;
                         for vertex in &vertices {
@@ -506,43 +487,46 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::response::config::{Conditions, Sampling};
+    use crate::response::config::{Conditions, Parameters, Sampling};
     use ndarray::array;
 
     fn massive_dirac_model() -> Model<false, 2> {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[1.0, 0.0], [0.0, 1.0]],
             array![[0.0, 0.0], [0.0, 0.0]],
             None,
         )
         .unwrap();
-        model.set_onsite(&array![-0.5, 0.5], None);
+        model.set_onsite(&array![-0.5, 0.5], None).unwrap();
         model
     }
 
     fn qwz_model(mass: f64) -> Model<false, 2> {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[1.0, 0.0], [0.0, 1.0]],
             array![[0.0, 0.0], [0.0, 0.0]],
             None,
         )
         .unwrap();
-        model.add_onsite(&array![mass, -mass], None);
-        model.add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None);
-        model.add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None);
-        model.add_hop(-0.5, 0, 1, &array![0, 1], None);
-        model.add_hop(0.5, 0, 1, &array![0, -1], None);
+        model.add_onsite(&array![mass, -mass], None).unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None)
+            .unwrap();
+        model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
+        model.add_hop(0.5, 0, 1, &array![0, -1], None).unwrap();
         for displacement in [array![1, 0], array![-1, 0], array![0, 1], array![0, -1]] {
-            model.add_hop(0.5, 0, 0, &displacement, None);
-            model.add_hop(-0.5, 1, 1, &displacement, None);
+            model.add_hop(0.5, 0, 0, &displacement, None).unwrap();
+            model.add_hop(-0.5, 1, 1, &displacement, None).unwrap();
         }
         model
     }
 
     fn atomic_dimer(t: f64) -> Model<false, 1> {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.5]], None).unwrap();
-        model.add_hop(t, 0, 1, &array![0], None);
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.5]], None).unwrap();
+        model.add_hop(t, 0, 1, &array![0], None).unwrap();
         model
     }
 
@@ -582,7 +566,10 @@ mod tests {
                     assert!(map.berry_curvature.iter().all(|value| value.abs() < 2e-13));
                     assert!(map.energies.iter().all(|value| value.is_finite()));
                     // At zero chemical potential only the lower band is occupied.
-                    let integrated = model.quantum_geometry(&params, directions, eta).unwrap();
+                    let integrated = model
+                        .response(&params)
+                        .quantum_geometry(directions, eta)
+                        .unwrap();
                     assert!((integrated.metric[0] - expected).abs() < 2e-13);
                     assert!(integrated.berry_curvature[0].abs() < 2e-13);
                 }
@@ -613,7 +600,8 @@ mod tests {
                     .quantum_geometry_on(&array![[0.0]], directions, 0.0)
                     .unwrap_err(),
                 model
-                    .quantum_geometry(&params, directions, 0.0)
+                    .response(&params)
+                    .quantum_geometry(directions, 0.0)
                     .unwrap_err(),
             ];
             for error in errors {
@@ -673,10 +661,14 @@ mod tests {
     fn simplex_preserves_small_gaps_at_nonzero_energy_origin() {
         let gap = f64::from_bits(8.0_f64.to_bits() + 1) - 8.0;
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![8.0, 8.0 + gap], None);
-        model.add_hop(Complex::new(0.0, -gap / 8.0), 0, 1, &array![1, 0], None);
-        model.add_hop(Complex::new(0.0, gap / 8.0), 0, 1, &array![-1, 0], None);
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![8.0, 8.0 + gap], None).unwrap();
+        model
+            .add_hop(Complex::new(0.0, -gap / 8.0), 0, 1, &array![1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, gap / 8.0), 0, 1, &array![-1, 0], None)
+            .unwrap();
         for mu in [8.0, 8.0 + gap, 10.0] {
             let expected = (Occupation::ZeroTemperature.value_unchecked(8.0, mu)
                 + Occupation::ZeroTemperature.value_unchecked(8.0 + gap, mu))
@@ -692,7 +684,8 @@ mod tests {
                     integration,
                 };
                 let result = model
-                    .quantum_geometry(&params, [[1.0, 0.0], [1.0, 0.0]], 0.0)
+                    .response(&params)
+                    .quantum_geometry([[1.0, 0.0], [1.0, 0.0]], 0.0)
                     .unwrap();
                 assert!(
                     (result.metric[0] - expected).abs() < 1e-12,
@@ -705,11 +698,15 @@ mod tests {
     #[test]
     fn geometry_rejects_asymmetric_scaled_velocity_underflow() {
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![-5e199, 5e199], None);
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![-5e199, 5e199], None).unwrap();
         for (amplitude, r) in [(1e-200, array![1, 0]), (1e300, array![0, 1])] {
-            model.add_hop(Complex::new(0.0, -amplitude / 2.0), 0, 1, &r, None);
-            model.add_hop(Complex::new(0.0, amplitude / 2.0), 0, 1, &(-&r), None);
+            model
+                .add_hop(Complex::new(0.0, -amplitude / 2.0), 0, 1, &r, None)
+                .unwrap();
+            model
+                .add_hop(Complex::new(0.0, amplitude / 2.0), 0, 1, &(-&r), None)
+                .unwrap();
         }
         // True g_xy is about 1e-300, not zero; an uncertifiable ratio must
         // fail explicitly rather than losing its small but finite factor.
@@ -722,8 +719,8 @@ mod tests {
         ));
         // Also reject loss of just the real component while an imaginary
         // scaled component survives (vx gains a unit sigma_y term).
-        model.add_hop(-0.5, 0, 1, &array![1, 0], None);
-        model.add_hop(0.5, 0, 1, &array![-1, 0], None);
+        model.add_hop(-0.5, 0, 1, &array![1, 0], None).unwrap();
+        model.add_hop(0.5, 0, 1, &array![-1, 0], None).unwrap();
         assert!(matches!(
             model.quantum_geometry_at(&array![0.0, 0.0], [[1.0, 0.0], [0.0, 1.0]], 0.0),
             Err(TbError::InvalidResponseParameter {
@@ -740,10 +737,14 @@ mod tests {
             (7.3742943614684275e152, 1.3387513260980761e154),
         ] {
             let mut model =
-                Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-            model.set_onsite(&array![0.0, gap], None);
-            model.add_hop(Complex::new(0.0, -gap / 8.0), 0, 1, &array![1, 0], None);
-            model.add_hop(Complex::new(0.0, gap / 8.0), 0, 1, &array![-1, 0], None);
+                Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+            model.set_onsite(&array![0.0, gap], None).unwrap();
+            model
+                .add_hop(Complex::new(0.0, -gap / 8.0), 0, 1, &array![1, 0], None)
+                .unwrap();
+            model
+                .add_hop(Complex::new(0.0, gap / 8.0), 0, 1, &array![-1, 0], None)
+                .unwrap();
             let params = Parameters {
                 conditions: Conditions {
                     t_kelvin: Sampling::Fixed(0.0),
@@ -758,7 +759,9 @@ mod tests {
                 .unwrap();
             assert!(direct.metric.iter().all(|g| g.is_finite() && *g > 0.0));
             assert!(matches!(
-                model.quantum_geometry(&params, [[1.0, 0.0], [1.0, 0.0]], eta),
+                model
+                    .response(&params)
+                    .quantum_geometry([[1.0, 0.0], [1.0, 0.0]], eta),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "quantum_geometry",
                     ..
@@ -770,15 +773,15 @@ mod tests {
     #[test]
     fn simplex_rejects_partial_raw_velocity_product_underflow() {
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![0.0, 1e-15], None);
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![0.0, 1e-15], None).unwrap();
         for (r, amplitude) in [
             (array![1, 0], Complex::new(-0.5, -0.5e-165)),
             (array![-1, 0], Complex::new(0.5, 0.5e-165)),
             (array![0, 1], Complex::new(0.0, -0.5e-165)),
             (array![0, -1], Complex::new(0.0, 0.5e-165)),
         ] {
-            model.add_hop(amplitude, 0, 1, &r, None);
+            model.add_hop(amplitude, 0, 1, &r, None).unwrap();
         }
         let k = array![0.0, 0.0];
         let direct = model
@@ -810,11 +813,15 @@ mod tests {
         assert!((raw_quotient / (va / 3.0) - 1.0).abs() < 1e-12);
         assert!((va * vb).is_normal() && (gap * gap).is_normal() && raw_quotient.is_normal());
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![0.0, gap], None);
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![0.0, gap], None).unwrap();
         for (amplitude, r) in [(va, array![1, 0]), (vb, array![0, 1])] {
-            model.add_hop(Complex::new(0.0, -amplitude / 2.0), 0, 1, &r, None);
-            model.add_hop(Complex::new(0.0, amplitude / 2.0), 0, 1, &(-&r), None);
+            model
+                .add_hop(Complex::new(0.0, -amplitude / 2.0), 0, 1, &r, None)
+                .unwrap();
+            model
+                .add_hop(Complex::new(0.0, amplitude / 2.0), 0, 1, &(-&r), None)
+                .unwrap();
         }
         assert!(matches!(
             model.quantum_geometry_at(&array![0.0, 0.0], [[1.0, 0.0], [0.0, 1.0]], 0.0),
@@ -830,22 +837,26 @@ mod tests {
         let gap = 2.0_f64.powi(-48);
         let velocity = 2.0_f64.powi(-536);
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-        model.set_onsite(&array![0.0, gap], None);
-        model.add_hop(
-            Complex::new(0.0, -velocity / 2.0),
-            0,
-            1,
-            &array![1, 0],
-            None,
-        );
-        model.add_hop(
-            Complex::new(0.0, velocity / 2.0),
-            0,
-            1,
-            &array![-1, 0],
-            None,
-        );
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![0.0, gap], None).unwrap();
+        model
+            .add_hop(
+                Complex::new(0.0, -velocity / 2.0),
+                0,
+                1,
+                &array![1, 0],
+                None,
+            )
+            .unwrap();
+        model
+            .add_hop(
+                Complex::new(0.0, velocity / 2.0),
+                0,
+                1,
+                &array![-1, 0],
+                None,
+            )
+            .unwrap();
         let k = array![0.0, 0.0];
         let direct = model
             .quantum_geometry_at(&k, [[1.0, 0.0], [1.0, 0.0]], 0.0)
@@ -859,7 +870,9 @@ mod tests {
             integration: Integration::Simplex,
         };
         assert!(matches!(
-            model.quantum_geometry(&params, [[1.0, 0.0], [1.0, 0.0]], 0.0),
+            model
+                .response(&params)
+                .quantum_geometry([[1.0, 0.0], [1.0, 0.0]], 0.0),
             Err(TbError::InvalidResponseParameter {
                 parameter: "velocity_kernel",
                 ..
@@ -883,7 +896,7 @@ mod tests {
         };
         // The Cartesian normalization makes the otherwise finite metric overflow.
         assert!(matches!(
-            dimer.quantum_geometry(&params, directions, 0.0),
+            dimer.response(&params).quantum_geometry(directions, 0.0),
             Err(TbError::InvalidResponseParameter {
                 parameter: "quantum_geometry",
                 ..
@@ -891,9 +904,8 @@ mod tests {
         ));
 
         let mut large =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None)
-                .unwrap();
-        large.add_hop(1e200, 0, 1, &array![0, 0], None);
+            Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None).unwrap();
+        large.add_hop(1e200, 0, 1, &array![0, 0], None).unwrap();
         let params = Parameters::<2> {
             conditions: Conditions::fixed(0.0, 0.0, 0.0),
             kmesh: [2, 2],
@@ -902,9 +914,11 @@ mod tests {
         // Simplex still uses raw products/denominators: unsupported scales
         // must be errors, including finite-but-wrong zeros and huge eta².
         for (hopping, eta) in [(1e200, 0.0), (1e-200, 0.0), (1e-20, 0.0), (1e150, 1e200)] {
-            large.set_hop(hopping, 0, 1, &array![0, 0], None);
+            large.set_hop(hopping, 0, 1, &array![0, 0], None).unwrap();
             assert!(matches!(
-                large.quantum_geometry(&params, [[1.0, 0.0], [1.0, 0.0]], eta),
+                large
+                    .response(&params)
+                    .quantum_geometry([[1.0, 0.0], [1.0, 0.0]], eta),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "quantum_geometry" | "velocity_kernel",
                     ..
@@ -912,7 +926,7 @@ mod tests {
             ));
         }
         // A genuine zero projected velocity must not count as underflow.
-        large.set_hop(1e-200, 0, 1, &array![0, 0], None);
+        large.set_hop(1e-200, 0, 1, &array![0, 0], None).unwrap();
         let zero = large
             .compute_velocity_kernel(
                 &array![0.0, 0.0],
@@ -929,7 +943,9 @@ mod tests {
         for scale in [1e-200, 1e200] {
             large.lat = Array2::eye(2) * scale;
             assert!(matches!(
-                large.quantum_geometry(&params, [[1.0, 0.0], [1.0, 0.0]], 0.0),
+                large
+                    .response(&params)
+                    .quantum_geometry([[1.0, 0.0], [1.0, 0.0]], 0.0),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "lattice_volume",
                     ..
@@ -958,10 +974,16 @@ mod tests {
             integration: Integration::Direct,
         };
         let directions = [[1.0, 0.0], [0.0, 1.0]];
-        let direct = model.quantum_geometry(&params, directions, 0.1).unwrap();
+        let direct = model
+            .response(&params)
+            .quantum_geometry(directions, 0.1)
+            .unwrap();
 
         params.integration = Integration::Simplex;
-        let simplex = model.quantum_geometry(&params, directions, 0.1).unwrap();
+        let simplex = model
+            .response(&params)
+            .quantum_geometry(directions, 0.1)
+            .unwrap();
         assert!(simplex.diagnostics.is_some());
         assert!((direct.metric[0] - simplex.metric[0]).abs() < 5e-3);
         assert!((direct.berry_curvature[0] - simplex.berry_curvature[0]).abs() < 5e-3);

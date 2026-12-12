@@ -648,7 +648,7 @@ fn workspace_schedule_limit(
 
 // One line per process at the schedule actually executed, on request, so an
 // idle-CPU launch can be diagnosed without a profiler.
-pub(super) fn report_schedule(grid: &KspaceGrid, nsta: usize, schedule: Schedule, requests: usize) {
+fn report_schedule(grid: &KspaceGrid, nsta: usize, schedule: Schedule, requests: usize) {
     use std::io::Write;
     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     if !ONCE.swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -778,9 +778,9 @@ pub(super) use recursive::checks::formal_effective;
 #[test]
 fn recursive_paired_fft_does_not_hide_a_nonfinite_negative_cache_entry() {
     let mut model =
-        Model::<false, 1>::tb_model(ndarray::array![[1.0]], ndarray::array![[0.0], [0.5]], None)
+        Model::<false, 1>::new(ndarray::array![[1.0]], ndarray::array![[0.0], [0.5]], None)
             .unwrap();
-    model.set_hop(1.0, 0, 1, &ndarray::array![0], None);
+    model.set_hop(1.0, 0, 1, &ndarray::array![0], None).unwrap();
     let drive = FloquetDrive::with_modes(
         2.0,
         vec![LightMode::new(1, ndarray::array![C::new(0.2, 0.0)])],

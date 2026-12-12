@@ -1,6 +1,65 @@
 # Changelog
 
-## 0.7.3 — Unreleased
+## 0.8.0 — Unreleased
+
+### Migration from 0.7
+
+This is a breaking API change, not a compatibility layer. Start with
+`use Rustb::prelude::*;` and select exactly one BLAS/LAPACK backend.
+The model's const parameters, physical units and spin-major basis are unchanged.
+
+| Previous call | 0.8 call |
+| --- | --- |
+| `Model::tb_model(lat, orb, atoms)` | `Model::new(lat, orb, atoms)?` |
+| `Model::tb_model_with_state_centres(...)` | `Model::from_state_centres(...)?` |
+| `m.k_path(&nodes, nk)` | `let path = m.kpath(&nodes, nk)?;` then `path.points`, `path.distance`, `path.nodes` |
+| `m.solve_band_onek(&k)` / `m.solve_onek(&k)` | `m.energies(at(&k))?` / `m.eigenpairs(at(&k))?` |
+| `m.solve_band_range_onek(&k, (lo, hi), tol)` | `m.energies(at(&k).window(lo, hi, tol))?` (also `eigenpairs`) |
+| `m.solve_all(&ks)` / `m.solve_band_all_parallel(&ks)` | `m.eigenpairs(on(&ks))?` / `m.energies(on(&ks).parallel())?` |
+| `m.gen_ham(&k, gauge)` / `m.gen_v_batch(&ks, gauge)` | `m.hamiltonian(at(&k), gauge)?` / `m.velocity(on(&ks), gauge)?` |
+| `m.gen_v_projected(...)` | `m.velocity_projected(at(&k), gauge, &directions)?` |
+| `m.build_spin_matrix(dir)` / `m.orb_angular()` | `m.spin(dir)?` (spinful only) / `m.orbital_angular()?` (local) |
+| `m.spin_expectation_onek(&k)` / `m.orbital_angular_momentum_onek(&k)` | `m.spin_expectation(at(&k))?` / `m.orbital_angular_momentum(at(&k))?` |
+| `m.dos(&shape, lo, hi, n, sigma)` | `m.dos(&KMesh::new(shape)?, &EnergyGrid::new(lo, hi, n)?, sigma)?` with `shape: [usize; DIM]` |
+| `m.show_band(&nodes, &labels, nk, dir)` | `let bands = m.energies(on(&path).parallel())?; plot::bands(&path, &bands, &labels, dir)?;` |
+| `m.hall_conductivity(&params, dirs, eta, spin)` | `m.response(&params).hall(dirs, eta, spin)?` |
+| `m.floquet_model(&drive, &trunc)` | `m.driven(&drive).sambe(&trunc)?` |
+| `m.floquet_effective_model(&drive, Some(&opts))` | `m.driven(&drive).effective(&opts)?` |
+| `magnon.floquet_superexchange(&drive, u, h)` | `magnon.driven(&drive).superexchange(u, h)?` |
+| `SurfGreen::from_Model(...)` / `surface.gen_ham_onek(&k)` | `SurfGreen::from_model(...)?` / `surface.principal_layer(&k)?` |
+
+- `Solve<Q>` is shared by electrons, magnons and collinear pairs. `Eigenpairs`
+  has `energies` and `vectors` fields, with one ket per row. For electrons,
+  `states.transform(&op)?` computes `conj(C) O Cᵀ`; `expectation` returns just
+  its diagonal. These operations are unavailable for bosonic Nambu states.
+  A window is `(lo, hi]`, single-point only. Batches are serial unless the
+  query requests parallelism, and retain input order. With reference Netlib,
+  batch linear algebra remains serial even if `.parallel()` is requested.
+- Collinear solves and `into_channels()` return `Channels { up, down }`.
+  Window lengths may differ. Use `try_map_channels` for independent fallible
+  computations; paired sweeps, symmetry and exchange keep their own contracts.
+- Electronic hopping, on-site and projection edits return `Result<()>`;
+  propagate errors with `?`. `set_projection` takes a slice of `norb()` labels.
+  Use `shift_to_atom` and `remove_atom` instead of their redundant aliases;
+  `remove_atoms_only` keeps the orbitals.
+- The borrowed response also offers `quantum_geometry`, `optical`,
+  `optical_tensor`, `intrinsic_hall` and `extrinsic_hall`. `Parameters` retains
+  its fixed-size k-mesh shape, integration choice and thermodynamic axes.
+  The borrowed drive exposes `sweep`, `mode_resolved` and `effective_q` only
+  on supported models. Neither context caches a solve across calls.
+- Use `surface.spectrum_at(&k, e)`, `spectrum_on(&k, &energies)` or
+  `spectrum(&path, &grid)` and read `SurfaceSpectrum { left, right, bulk }`.
+  Use `KMesh` and `KPlane` for Fermi-surface plots. `draw_heatmap` is fallible;
+  POSCAR export is now `output_poscar`.
+- Wannier90 I/O, geometry, magnetic fields, unfolding, Fermi surfaces,
+  velocity and optional crystal symmetry are inherent methods, not import-only
+  traits. Use `model::physics` and `model::utils` rather than the old hidden
+  module aliases. Prefer `Magnon::from_model`; method syntax for `to_magnon`
+  now requires `ToMagnon` (included in the prelude).
+
+## 0.7.3 — Historical development notes (unreleased)
+
+The following notes describe the pre-0.8 API. For current names see above.
 
 ### Breaking changes
 

@@ -1,7 +1,7 @@
 use super::CollinearModel;
 use crate::{
-    Atom, AtomType, FloquetDrive, FloquetEffectiveOptions, Gauge, HasRMatrix, Kpath, LightMode,
-    Model, OrbProj, OrbitalId, Solve, TbError,
+    Atom, AtomType, Channels, Eigenpairs, Floquet, FloquetDrive, FloquetEffectiveOptions, Gauge,
+    HasRMatrix, KPath, Kpath, LightMode, Model, OrbProj, OrbitalId, Solve, TbError, at, on,
 };
 use ndarray::{Array2, ArrayView1, ArrayView2, Axis, array};
 use num_complex::Complex64 as C;
@@ -18,22 +18,25 @@ fn channels() -> [Channel; 2] {
     ];
     atoms[0].set_magnetic_moment([0.0, 0.0, 1.0]).unwrap();
     let make = |x| {
-        let mut model = Channel::tb_model(
+        let mut model = Channel::new(
             array![[1.0, 0.0], [0.25, 1.0]],
             array![[0.0, 0.0], [0.0, 0.0], [x, 0.25]],
             Some(atoms.clone()),
         )
         .unwrap();
-        model.set_hop(0.35_f64, 0, 2, &array![0, 0], None);
+        model.set_hop(0.35_f64, 0, 2, &array![0, 0], None).unwrap();
         model
     };
     let mut up = make(0.25);
     let mut down = make(0.28);
-    up.set_onsite(&array![-0.4, 0.3, 0.7], None);
-    down.set_onsite(&array![0.2, -0.6, 0.9], None);
-    up.set_hop(C::new(-0.4, 0.11), 0, 2, &array![1, 0], None);
-    down.set_hop(C::new(0.6, -0.2), 0, 2, &array![0, 1], None);
-    down.set_hop(C::new(0.18, 0.08), 1, 2, &array![1, 0], None);
+    up.set_onsite(&array![-0.4, 0.3, 0.7], None).unwrap();
+    down.set_onsite(&array![0.2, -0.6, 0.9], None).unwrap();
+    up.set_hop(C::new(-0.4, 0.11), 0, 2, &array![1, 0], None)
+        .unwrap();
+    down.set_hop(C::new(0.6, -0.2), 0, 2, &array![0, 1], None)
+        .unwrap();
+    down.set_hop(C::new(0.18, 0.08), 1, 2, &array![1, 0], None)
+        .unwrap();
     for (model, dipole) in [
         (&mut up, C::new(0.12, 0.04)),
         (&mut down, C::new(-0.09, 0.02)),
@@ -71,7 +74,8 @@ fn assert_channel(actual: &Channel, expected: &Channel, tol: f64) {
 #[test]
 fn test_to_spinful_preserves_complex_blocks_centres_and_common_metadata() {
     let [mut up, mut down] = channels();
-    up.set_hop(C::new(-0.23, 0.17), 1, 2, &array![1, -1], None);
+    up.set_hop(C::new(-0.23, 0.17), 1, 2, &array![1, -1], None)
+        .unwrap();
     down.orb = array![[0.12, -0.07], [-0.04, 0.16], [0.39, 0.22]];
     for (spin, model) in [&mut up, &mut down].into_iter().enumerate() {
         model.orb_projection = vec![OrbProj::px, OrbProj::py, OrbProj::pz];
@@ -158,10 +162,10 @@ fn test_to_spinful_preserves_complex_blocks_centres_and_common_metadata() {
                 }
             }
         }
-        let mut expected = pair.up().solve_band_onek(&k).unwrap().to_vec();
-        expected.extend(pair.down().solve_band_onek(&k).unwrap());
+        let mut expected = pair.up().energies(at(&k)).unwrap().to_vec();
+        expected.extend(pair.down().energies(at(&k)).unwrap());
         expected.sort_by(f64::total_cmp);
-        let actual = spinful.solve_band_onek(&k).unwrap();
+        let actual = spinful.energies(at(&k)).unwrap();
         assert_eq!(actual.len(), expected.len());
         assert!(
             actual
@@ -176,11 +180,12 @@ fn test_to_spinful_preserves_complex_blocks_centres_and_common_metadata() {
 
 #[test]
 fn test_to_spinful_without_atoms_or_position_storage() {
-    let mut up = Model::<false, 1>::tb_model(array![[1.7]], array![[-0.1], [0.2]], None).unwrap();
-    let mut down =
-        Model::<false, 1>::tb_model(array![[1.7]], array![[0.35], [-0.25]], None).unwrap();
-    up.set_hop(C::new(-0.3, 0.1), 0, 1, &array![1], None);
-    down.set_hop(C::new(0.4, 0.2), 1, 0, &array![2], None);
+    let mut up = Model::<false, 1>::new(array![[1.7]], array![[-0.1], [0.2]], None).unwrap();
+    let mut down = Model::<false, 1>::new(array![[1.7]], array![[0.35], [-0.25]], None).unwrap();
+    up.set_hop(C::new(-0.3, 0.1), 0, 1, &array![1], None)
+        .unwrap();
+    down.set_hop(C::new(0.4, 0.2), 1, 0, &array![2], None)
+        .unwrap();
     // A valid model need not store the origin at all.
     for model in [&mut up, &mut down] {
         model.hamR = model.hamR.select(Axis(0), &[2, 1]);
@@ -217,7 +222,7 @@ fn test_to_spinful_without_atoms_or_position_storage() {
 
 #[test]
 fn test_to_spinful_empty_support_and_coalescing_overflow() {
-    let mut empty = Model::<false, 1>::tb_model(array![[1.0]], array![[0.2]], None).unwrap();
+    let mut empty = Model::<false, 1>::new(array![[1.0]], array![[0.2]], None).unwrap();
     empty.hamR = empty.hamR.select(Axis(0), &[]);
     empty.ham = empty.ham.select(Axis(0), &[]);
     let pair = CollinearModel::new(empty.clone(), empty).unwrap();
@@ -319,7 +324,10 @@ fn test_new_keeps_both_channels_independent() {
     assert_atoms(pair.atoms(), &up.atoms);
     assert_channel(pair.up(), &up, 0.0);
     assert_channel(pair.down(), &down, 0.0);
-    let (actual_up, actual_down) = pair.into_channels();
+    let Channels {
+        up: actual_up,
+        down: actual_down,
+    } = pair.into_channels();
     assert_channel(&actual_up, &up, 0.0);
     assert_channel(&actual_down, &down, 0.0);
 }
@@ -352,8 +360,8 @@ fn test_queries_use_common_metadata_and_single_channel_size() {
 
 #[test]
 fn test_queries_keep_no_rmatrix_single_channel_size() {
-    let up = Model::<false, 1>::tb_model(array![[2.0]], array![[0.0]], None).unwrap();
-    let down = Model::<false, 1>::tb_model(array![[2.0]], array![[0.25]], None).unwrap();
+    let up = Model::<false, 1>::new(array![[2.0]], array![[0.0]], None).unwrap();
+    let down = Model::<false, 1>::new(array![[2.0]], array![[0.25]], None).unwrap();
     let pair = CollinearModel::new(up, down).unwrap();
     let pair: &CollinearModel<1> = &pair;
     assert_eq!(pair.dim_r(), 1);
@@ -368,11 +376,11 @@ fn test_queries_keep_no_rmatrix_single_channel_size() {
     assert_eq!(pair.rec_lat().unwrap(), array![[std::f64::consts::PI]]);
 
     let path = array![[0.0], [0.5]];
-    let sampled = pair.k_path(&path, 3).unwrap();
-    assert_eq!(sampled, pair.up().k_path(&path, 3).unwrap());
-    assert_eq!(sampled.0, array![[0.0], [0.25], [0.5]]);
-    assert_eq!(sampled.1, array![0.0, 0.125, 0.25]);
-    assert_eq!(sampled.2, array![0.0, 0.25]);
+    let sampled = pair.kpath(&path, 3).unwrap();
+    assert_eq!(sampled, pair.up().kpath(&path, 3).unwrap());
+    assert_eq!(sampled.points, array![[0.0], [0.25], [0.5]]);
+    assert_eq!(sampled.distance, array![0.0, 0.125, 0.25]);
+    assert_eq!(sampled.nodes, array![0.0, 0.25]);
 }
 
 #[test]
@@ -386,8 +394,7 @@ fn test_new_rejects_orbital_count_and_projection_mismatches() {
         )]),
     ] {
         let make = |n| {
-            Model::<false, 1>::tb_model(array![[2.0]], Array2::zeros((n, 1)), atoms.clone())
-                .unwrap()
+            Model::<false, 1>::new(array![[2.0]], Array2::zeros((n, 1)), atoms.clone()).unwrap()
         };
         let mut up = make(2);
         up.orb_projection = vec![OrbProj::px, OrbProj::py];
@@ -431,10 +438,15 @@ fn test_k_path_preserves_short_nodes_and_skew_distances() {
     let x_length = 1.0625_f64.sqrt();
     let expected_nodes = array![0.0, 1e-9 * x_length, x_length, x_length + 1.0];
     for nk in [4, 9] {
-        let sampled = pair.k_path(&path, nk).unwrap();
-        assert_eq!(sampled, pair.up().k_path(&path, nk).unwrap());
-        assert_eq!(sampled, pair.down().k_path(&path, nk).unwrap());
-        let (points, distances, nodes) = sampled;
+        let sampled = pair.kpath(&path, nk).unwrap();
+        assert_eq!(sampled, pair.up().kpath(&path, nk).unwrap());
+        assert_eq!(sampled, pair.down().kpath(&path, nk).unwrap());
+        let KPath {
+            points,
+            distance: distances,
+            nodes,
+            ..
+        } = sampled;
         assert_eq!(points.dim(), (nk, 2));
         assert_eq!(distances.len(), nk);
         assert_eq!(nodes.len(), path.nrows());
@@ -453,7 +465,7 @@ fn test_k_path_rejects_invalid_nodes_and_sample_counts() {
     let [up, down] = channels();
     let pair = CollinearModel::new(up, down).unwrap();
     assert!(matches!(
-        pair.k_path(&array![[0.0], [1.0]], 3),
+        pair.kpath(&array![[0.0], [1.0]], 3),
         Err(TbError::PathLengthMismatch {
             expected: 2,
             actual: 1
@@ -466,11 +478,11 @@ fn test_k_path_rejects_invalid_nodes_and_sample_counts() {
         array![[0.0, 0.0], [f64::NAN, 0.0]],
         array![[0.0, 0.0], [0.0, f64::INFINITY]],
     ] {
-        assert!(matches!(pair.k_path(&path, 3), Err(TbError::Other(_))));
+        assert!(matches!(pair.kpath(&path, 3), Err(TbError::Other(_))));
     }
     let path = array![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]];
     for nk in [0, 2, usize::MAX] {
-        assert!(matches!(pair.k_path(&path, nk), Err(TbError::Other(_))));
+        assert!(matches!(pair.kpath(&path, nk), Err(TbError::Other(_))));
     }
 }
 
@@ -520,9 +532,15 @@ fn test_bands_match_independent_solves_in_spin_and_k_order() {
     let [up, down] = channels();
     let pair = CollinearModel::new(up.clone(), down.clone()).unwrap();
     let points = array![[0.27, -0.13], [0.0, 0.0], [-0.31, 0.2], [0.27, -0.13]];
-    let (batch_up, batch_down) = pair.solve_band_all_parallel(&points).unwrap();
+    let Channels {
+        up: batch_up,
+        down: batch_down,
+    } = pair.energies(on(&points).parallel()).unwrap();
     for (row, k) in points.outer_iter().enumerate() {
-        let (single_up, single_down) = pair.solve_band_onek(&k).unwrap();
+        let Channels {
+            up: single_up,
+            down: single_down,
+        } = pair.energies(at(&k)).unwrap();
         for (spin, (model, single, batch)) in [
             (&up, &single_up, &batch_up),
             (&down, &single_down, &batch_down),
@@ -530,7 +548,7 @@ fn test_bands_match_independent_solves_in_spin_and_k_order() {
         .into_iter()
         .enumerate()
         {
-            let expected = model.solve_band_onek(&k).unwrap();
+            let expected = model.energies(at(&k)).unwrap();
             assert_eq!(single, &expected);
             assert_eq!(batch.dim(), (points.nrows(), model.norb()));
             for (&got, &want) in batch.row(row).iter().zip(&expected) {
@@ -562,31 +580,30 @@ fn test_floquet_pair_and_sweep_match_independent_channels() {
         let options = FloquetEffectiveOptions::new()
             .with_order(order)
             .with_harmonic_max(h);
-        [&up, &down].map(|m| m.floquet_effective_model(&drive, Some(&options)).unwrap())
+        [&up, &down].map(|m| m.driven(&drive).effective(Some(&options)).unwrap())
     });
     let options = FloquetEffectiveOptions::new()
         .with_order(2)
         .with_harmonic_max(2);
-    let fixed = pair
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let fixed = pair.driven(&drive).effective(Some(&options)).unwrap();
     assert_channel(fixed.up(), &refs[0][0], 2e-11);
     assert_channel(fixed.down(), &refs[0][1], 2e-11);
 
     let mut seen = Vec::new();
-    pair.floquet_effective_sweep(&drive, &REQUESTS, |key, actual| {
-        let i = seen.len();
-        assert_eq!(key, REQUESTS[i]);
-        assert_channel(actual.up(), &refs[i][0], 2e-11);
-        assert_channel(actual.down(), &refs[i][1], 2e-11);
-        assert_eq!(actual.norb(), 3);
-        assert_eq!(actual.nsta(), actual.norb());
-        assert_eq!(actual.nsta(), actual.up().nsta());
-        assert_eq!(actual.nsta(), actual.down().nsta());
-        seen.push(key);
-        Ok(())
-    })
-    .unwrap();
+    pair.driven(&drive)
+        .sweep(&REQUESTS, |key, actual| {
+            let i = seen.len();
+            assert_eq!(key, REQUESTS[i]);
+            assert_channel(actual.up(), &refs[i][0], 2e-11);
+            assert_channel(actual.down(), &refs[i][1], 2e-11);
+            assert_eq!(actual.norb(), 3);
+            assert_eq!(actual.nsta(), actual.norb());
+            assert_eq!(actual.nsta(), actual.up().nsta());
+            assert_eq!(actual.nsta(), actual.down().nsta());
+            seen.push(key);
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(seen, REQUESTS);
 }
 
@@ -595,16 +612,16 @@ fn test_floquet_sweep_rejects_bad_late_requests_and_skips_empty() {
     let [up, down] = channels();
     let pair = CollinearModel::new(up, down).unwrap();
     for invalid in [(usize::MAX, 0), (1000, 0), (1, -1), (3, isize::MAX)] {
-        let result =
-            pair.floquet_effective_sweep(&drive(), &[(0, 0), (1, 1), invalid], |key, _| {
+        let result = pair
+            .driven(&drive())
+            .sweep(&[(0, 0), (1, 1), invalid], |key, _| {
                 panic!("callback ran for {key:?} before rejecting {invalid:?}")
             });
         assert!(result.is_err(), "accepted {invalid:?}");
     }
-    pair.floquet_effective_sweep(&FloquetDrive::new(0.0), &[], |_, _| {
-        panic!("empty sweep called the callback")
-    })
-    .unwrap();
+    pair.driven(&FloquetDrive::new(0.0))
+        .sweep(&[], |_, _| panic!("empty sweep called the callback"))
+        .unwrap();
 }
 
 #[test]
@@ -612,7 +629,7 @@ fn test_floquet_sweep_returns_callback_error_and_stops() {
     let [up, down] = channels();
     let pair = CollinearModel::new(up, down).unwrap();
     let mut seen = Vec::new();
-    let result = pair.floquet_effective_sweep(&drive(), &REQUESTS, |key, _| {
+    let result = pair.driven(&drive()).sweep(&REQUESTS, |key, _| {
         seen.push(key);
         if seen.len() == 3 {
             return Err(TbError::Other("stop from collinear visitor".into()));
@@ -625,17 +642,19 @@ fn test_floquet_sweep_returns_callback_error_and_stops() {
 
 #[test]
 fn test_floquet_sweep_delivers_prefix_before_later_up_error() {
-    let down = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
+    let down = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
     let mut up = down.clone();
     // A valid sparse input whose order-3 static sumset overflows isize.
-    up.set_hop(0.5_f64, 0, 0, &array![isize::MAX / 2], None);
+    up.set_hop(0.5_f64, 0, 0, &array![isize::MAX / 2], None)
+        .unwrap();
     let pair = CollinearModel::new(up, down).unwrap();
     let drive = FloquetDrive::new(1.0);
     let requests = [(0, 0), (3, 1)];
 
     let mut seen = Vec::new();
     let err = pair
-        .floquet_effective_sweep(&drive, &requests, |key, _| {
+        .driven(&drive)
+        .sweep(&requests, |key, _| {
             seen.push(key);
             Ok(())
         })
@@ -644,7 +663,8 @@ fn test_floquet_sweep_delivers_prefix_before_later_up_error() {
     assert!(matches!(err, TbError::Other(s) if s.contains("translation overflows")));
 
     let err = pair
-        .floquet_effective_sweep(&drive, &requests, |key, _| {
+        .driven(&drive)
+        .sweep(&requests, |key, _| {
             assert_eq!(key, requests[0]);
             Err(TbError::Other("stop at first pair".into()))
         })
@@ -676,28 +696,44 @@ fn test_paired_solvers_keep_complex_row_kets_and_input_k_order() {
     let [up, down] = channels();
     let pair = CollinearModel::new(up, down).unwrap();
     let points = array![[0.27, -0.13], [0.0, 0.0], [-0.31, 0.2], [0.27, -0.13]];
-    let bands = pair.solve_band_all(&points).unwrap();
+    let bands = pair.energies(on(&points)).unwrap();
     let batches = [
-        pair.solve_all(&points).unwrap(),
-        pair.solve_all_parallel(&points).unwrap(),
+        pair.eigenpairs(on(&points)).unwrap(),
+        pair.eigenpairs(on(&points).parallel()).unwrap(),
     ];
     let window = (-1.0, 0.8);
     for (row, k) in points.outer_iter().enumerate() {
-        let single = pair.solve_onek(&k).unwrap();
-        let ranged = pair.solve_range_onek(&k, window, 0.0).unwrap();
-        let range_bands = pair.solve_band_range_onek(&k, window, 0.0).unwrap();
+        let single = pair.eigenpairs(at(&k)).unwrap();
+        let ranged = pair
+            .eigenpairs(at(&k).window(window.0, window.1, 0.0))
+            .unwrap();
+        let range_bands = pair
+            .energies(at(&k).window(window.0, window.1, 0.0))
+            .unwrap();
         for (spin, (model, bands, single, ranged, range_bands)) in [
-            (pair.up(), &bands.0, &single.0, &ranged.0, &range_bands.0),
-            (pair.down(), &bands.1, &single.1, &ranged.1, &range_bands.1),
+            (
+                pair.up(),
+                &bands.up,
+                &single.up,
+                &ranged.up,
+                &range_bands.up,
+            ),
+            (
+                pair.down(),
+                &bands.down,
+                &single.down,
+                &ranged.down,
+                &range_bands.down,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let expected = model.solve_band_onek(&k).unwrap();
+            let expected = model.energies(at(&k)).unwrap();
             let ham = model.gen_ham(&k, Gauge::Atom);
             assert!(ham.iter().any(|z| z.im.abs() > 1e-3));
             assert_eq!(bands.dim(), (points.nrows(), model.nsta()));
-            for energies in [bands.row(row), single.0.view()] {
+            for energies in [bands.row(row), single.energies.view()] {
                 assert_eq!(energies.len(), expected.len());
                 assert!(
                     energies
@@ -706,9 +742,9 @@ fn test_paired_solvers_keep_complex_row_kets_and_input_k_order() {
                         .all(|(a, b)| (a - b).abs() < 1e-11)
                 );
             }
-            assert_row_kets(&ham, single.0.view(), single.1.view());
+            assert_row_kets(&ham, single.energies.view(), single.vectors.view());
             for batch in &batches {
-                let (energies, vectors) = [&batch.0, &batch.1][spin];
+                let Eigenpairs { energies, vectors } = [&batch.up, &batch.down][spin];
                 assert_eq!(energies.dim(), (points.nrows(), model.nsta()));
                 assert_eq!(vectors.dim(), (points.nrows(), model.nsta(), model.nsta()));
                 assert!(
@@ -726,7 +762,7 @@ fn test_paired_solvers_keep_complex_row_kets_and_input_k_order() {
                 .filter(|&e| e > window.0 && e <= window.1)
                 .collect();
             assert!(!selected.is_empty());
-            for energies in [range_bands.view(), ranged.0.view()] {
+            for energies in [range_bands.view(), ranged.energies.view()] {
                 assert_eq!(energies.len(), selected.len());
                 assert!(
                     energies
@@ -735,7 +771,7 @@ fn test_paired_solvers_keep_complex_row_kets_and_input_k_order() {
                         .all(|(a, b)| (a - b).abs() < 1e-11)
                 );
             }
-            assert_row_kets(&ham, ranged.0.view(), ranged.1.view());
+            assert_row_kets(&ham, ranged.energies.view(), ranged.vectors.view());
         }
     }
 }
@@ -745,8 +781,8 @@ fn test_range_solvers_keep_unequal_selections_and_empty_channels() {
     let [mut up, mut down] = channels();
     up.ham.fill(C::new(0.0, 0.0));
     down.ham.fill(C::new(0.0, 0.0));
-    up.set_onsite(&array![-1.0, 0.0, 2.0], None);
-    down.set_onsite(&array![-2.0, 1.0, 3.0], None);
+    up.set_onsite(&array![-1.0, 0.0, 2.0], None).unwrap();
+    down.set_onsite(&array![-2.0, 1.0, 3.0], None).unwrap();
     let pair = CollinearModel::new(up, down).unwrap();
     let k = array![0.0, 0.0]; // Exact diagonal energies pin the open/closed endpoints.
     for (window, expected) in [
@@ -756,11 +792,15 @@ fn test_range_solvers_keep_unequal_selections_and_empty_channels() {
         ((4.0, 5.0), [vec![], vec![]]),
     ] {
         for tolerance in [-1.0, 0.0, 1e-12] {
-            let bands = pair.solve_band_range_onek(&k, window, tolerance).unwrap();
-            let states = pair.solve_range_onek(&k, window, tolerance).unwrap();
-            for (spin, (model, bands, (energies, vectors))) in [
-                (pair.up(), &bands.0, &states.0),
-                (pair.down(), &bands.1, &states.1),
+            let bands = pair
+                .energies(at(&k).window(window.0, window.1, tolerance))
+                .unwrap();
+            let states = pair
+                .eigenpairs(at(&k).window(window.0, window.1, tolerance))
+                .unwrap();
+            for (spin, (model, bands, Eigenpairs { energies, vectors })) in [
+                (pair.up(), &bands.up, &states.up),
+                (pair.down(), &bands.down, &states.down),
             ]
             .into_iter()
             .enumerate()
@@ -792,14 +832,14 @@ fn test_paired_solvers_reject_bad_inputs_and_down_overflow() {
         let mut points = Array2::zeros((2, k.len()));
         points.row_mut(1).assign(&k); // A bad later row must reject the whole batch.
         for result in [
-            pair.solve_band_onek(&k).map(|_| ()),
-            pair.solve_band_range_onek(&k, (-1.0, 1.0), 0.0).map(|_| ()),
-            pair.solve_onek(&k).map(|_| ()),
-            pair.solve_range_onek(&k, (-1.0, 1.0), 0.0).map(|_| ()),
-            pair.solve_band_all(&points).map(|_| ()),
-            pair.solve_band_all_parallel(&points).map(|_| ()),
-            pair.solve_all(&points).map(|_| ()),
-            pair.solve_all_parallel(&points).map(|_| ()),
+            pair.energies(at(&k)).map(|_| ()),
+            pair.energies(at(&k).window(-1.0, 1.0, 0.0)).map(|_| ()),
+            pair.eigenpairs(at(&k)).map(|_| ()),
+            pair.eigenpairs(at(&k).window(-1.0, 1.0, 0.0)).map(|_| ()),
+            pair.energies(on(&points)).map(|_| ()),
+            pair.energies(on(&points).parallel()).map(|_| ()),
+            pair.eigenpairs(on(&points)).map(|_| ()),
+            pair.eigenpairs(on(&points).parallel()).map(|_| ()),
         ] {
             let err = result.unwrap_err();
             if k.len() != 2 {
@@ -825,29 +865,30 @@ fn test_paired_solvers_reject_bad_inputs_and_down_overflow() {
     ] {
         let k = array![0.0, 0.0];
         for result in [
-            pair.solve_band_range_onek(&k, window, tolerance)
+            pair.energies(at(&k).window(window.0, window.1, tolerance))
                 .map(|_| ()),
-            pair.solve_range_onek(&k, window, tolerance).map(|_| ()),
+            pair.eigenpairs(at(&k).window(window.0, window.1, tolerance))
+                .map(|_| ()),
         ] {
             assert!(matches!(result, Err(TbError::Other(_))));
         }
     }
     let [up, mut down] = channels();
     // Each real-space block is finite; only down's Fourier sum at Gamma overflows.
-    down.set_hop(1e308, 0, 0, &array![1, 0], None);
+    down.set_hop(1e308, 0, 0, &array![1, 0], None).unwrap();
     let pair = CollinearModel::new(up, down).unwrap();
     let k = array![0.0, 0.0];
     let points = k.view().insert_axis(Axis(0));
-    assert!(pair.up().solve_onek(&k).is_ok());
+    assert!(pair.up().eigenpairs(at(&k)).is_ok());
     for result in [
-        pair.solve_band_onek(&k).map(|_| ()),
-        pair.solve_band_range_onek(&k, (-1.0, 1.0), 0.0).map(|_| ()),
-        pair.solve_onek(&k).map(|_| ()),
-        pair.solve_range_onek(&k, (-1.0, 1.0), 0.0).map(|_| ()),
-        pair.solve_band_all(&points).map(|_| ()),
-        pair.solve_band_all_parallel(&points).map(|_| ()),
-        pair.solve_all(&points).map(|_| ()),
-        pair.solve_all_parallel(&points).map(|_| ()),
+        pair.energies(at(&k)).map(|_| ()),
+        pair.energies(at(&k).window(-1.0, 1.0, 0.0)).map(|_| ()),
+        pair.eigenpairs(at(&k)).map(|_| ()),
+        pair.eigenpairs(at(&k).window(-1.0, 1.0, 0.0)).map(|_| ()),
+        pair.energies(on(&points)).map(|_| ()),
+        pair.energies(on(&points).parallel()).map(|_| ()),
+        pair.eigenpairs(on(&points)).map(|_| ()),
+        pair.eigenpairs(on(&points).parallel()).map(|_| ()),
     ] {
         assert!(
             matches!(result, Err(TbError::Other(message)) if message.contains("H(k) contains nonfinite"))
@@ -857,11 +898,10 @@ fn test_paired_solvers_reject_bad_inputs_and_down_overflow() {
 
 #[test]
 fn test_orbital_only_independent_bands_and_empty_batches() {
-    let mut up = Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-    let mut down =
-        Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
-    up.set_onsite(&array![0.5, 1.5], None);
-    down.set_onsite(&array![2.0, -1.0], None);
+    let mut up = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+    let mut down = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+    up.set_onsite(&array![0.5, 1.5], None).unwrap();
+    down.set_onsite(&array![2.0, -1.0], None).unwrap();
     let pair = CollinearModel::new(up, down).unwrap();
     assert!(pair.atoms().is_empty());
     assert_eq!(pair.nsta(), 2);
@@ -869,26 +909,39 @@ fn test_orbital_only_independent_bands_and_empty_batches() {
     let k = array![0.31, -0.11];
     // Equal basis sizes still allow unequal numbers of states in one window.
     let window = (-2.0, 1.75);
-    let bands = pair.solve_band_range_onek(&k, window, 0.0).unwrap();
-    assert_eq!(bands, (array![0.5, 1.5], array![-1.0]));
-    let states = pair.solve_range_onek(&k, window, 0.0).unwrap();
-    assert_eq!(states.0.0, bands.0);
-    assert_eq!(states.1.0, bands.1);
-    assert_eq!(states.0.1.dim(), (2, 2));
-    assert_eq!(states.1.1.dim(), (1, 2));
-    for (up_bands, down_bands) in [
-        pair.solve_band_onek(&k).unwrap(),
-        pair.solve_band_range_onek(&k, (-3.0, 3.0), 0.0).unwrap(),
+    let bands = pair
+        .energies(at(&k).window(window.0, window.1, 0.0))
+        .unwrap();
+    assert_eq!(
+        bands,
+        Channels {
+            up: array![0.5, 1.5],
+            down: array![-1.0]
+        }
+    );
+    let states = pair
+        .eigenpairs(at(&k).window(window.0, window.1, 0.0))
+        .unwrap();
+    assert_eq!(states.up.energies, bands.up);
+    assert_eq!(states.down.energies, bands.down);
+    assert_eq!(states.up.vectors.dim(), (2, 2));
+    assert_eq!(states.down.vectors.dim(), (1, 2));
+    for Channels {
+        up: up_bands,
+        down: down_bands,
+    } in [
+        pair.energies(at(&k)).unwrap(),
+        pair.energies(at(&k).window(-3.0, 3.0, 0.0)).unwrap(),
     ] {
         assert_eq!(up_bands, expected[0]);
         assert_eq!(down_bands, expected[1]);
     }
     for states in [
-        pair.solve_onek(&k).unwrap(),
-        pair.solve_range_onek(&k, (-3.0, 3.0), 0.0).unwrap(),
+        pair.eigenpairs(at(&k)).unwrap(),
+        pair.eigenpairs(at(&k).window(-3.0, 3.0, 0.0)).unwrap(),
     ] {
-        for (spin, (model, (energies, vectors))) in
-            [(pair.up(), &states.0), (pair.down(), &states.1)]
+        for (spin, (model, Eigenpairs { energies, vectors })) in
+            [(pair.up(), &states.up), (pair.down(), &states.down)]
                 .into_iter()
                 .enumerate()
         {
@@ -902,10 +955,10 @@ fn test_orbital_only_independent_bands_and_empty_batches() {
     }
     for points in [array![[0.31, -0.11], [0.0, 0.0]], Array2::zeros((0, 2))] {
         for bands in [
-            pair.solve_band_all(&points).unwrap(),
-            pair.solve_band_all_parallel(&points).unwrap(),
+            pair.energies(on(&points)).unwrap(),
+            pair.energies(on(&points).parallel()).unwrap(),
         ] {
-            for (bands, expected) in [(&bands.0, &expected[0]), (&bands.1, &expected[1])] {
+            for (bands, expected) in [(&bands.up, &expected[0]), (&bands.down, &expected[1])] {
                 assert_eq!(bands.dim(), (points.nrows(), expected.len()));
                 for row in bands.outer_iter() {
                     assert_eq!(&row, expected);
@@ -913,11 +966,11 @@ fn test_orbital_only_independent_bands_and_empty_batches() {
             }
         }
         for states in [
-            pair.solve_all(&points).unwrap(),
-            pair.solve_all_parallel(&points).unwrap(),
+            pair.eigenpairs(on(&points)).unwrap(),
+            pair.eigenpairs(on(&points).parallel()).unwrap(),
         ] {
-            for (spin, (model, (energies, vectors))) in
-                [(pair.up(), &states.0), (pair.down(), &states.1)]
+            for (spin, (model, Eigenpairs { energies, vectors })) in
+                [(pair.up(), &states.up), (pair.down(), &states.down)]
                     .into_iter()
                     .enumerate()
             {
@@ -937,10 +990,10 @@ fn test_orbital_only_independent_bands_and_empty_batches() {
     }
     let wrong_shape = Array2::<f64>::zeros((0, 3));
     for result in [
-        pair.solve_band_all(&wrong_shape).map(|_| ()),
-        pair.solve_band_all_parallel(&wrong_shape).map(|_| ()),
-        pair.solve_all(&wrong_shape).map(|_| ()),
-        pair.solve_all_parallel(&wrong_shape).map(|_| ()),
+        pair.energies(on(&wrong_shape)).map(|_| ()),
+        pair.energies(on(&wrong_shape).parallel()).map(|_| ()),
+        pair.eigenpairs(on(&wrong_shape)).map(|_| ()),
+        pair.eigenpairs(on(&wrong_shape).parallel()).map(|_| ()),
     ] {
         assert!(matches!(
             result,
@@ -1015,9 +1068,9 @@ fn test_make_supercell_expands_identically_to_the_spinful_order() {
 fn test_floquet_fifth_order_pair_and_sweep_match_rotating_two_level_systems() {
     let channel = |xi: f64, helicity: f64| {
         let mut model =
-            Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None)
+            Model::<false, 3, HasRMatrix>::new(Array2::eye(3), Array2::zeros((2, 3)), None)
                 .unwrap();
-        model.set_hop(0.0, 0, 1, &array![0, 0, 1], None);
+        model.set_hop(0.0, 0, 1, &array![0, 0, 1], None).unwrap();
         for (ir, row) in model.hamR.outer_iter().enumerate() {
             if row[2] != 0 {
                 model.rmatrix[[ir, 0, 0, 1]] = C::from(xi);
@@ -1067,21 +1120,36 @@ fn test_floquet_fifth_order_pair_and_sweep_match_rotating_two_level_systems() {
     let options = FloquetEffectiveOptions::new()
         .with_order(5)
         .with_harmonic_max(1);
-    check(
-        &pair
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap(),
-        5,
-    );
+    check(&pair.driven(&drive).effective(Some(&options)).unwrap(), 5);
 
     // Two distinct orders per channel-local batch, then reverse across the boundary.
     let requests = [(5, 1), (2, 1), (1, 1), (3, 1), (5, 1)];
     let mut seen = Vec::new();
-    pair.floquet_effective_sweep(&drive, &requests, |key, out| {
-        check(out, key.0);
-        seen.push(key);
-        Ok(())
-    })
-    .unwrap();
+    pair.driven(&drive)
+        .sweep(&requests, |key, out| {
+            check(out, key.0);
+            seen.push(key);
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(seen, requests);
+}
+
+#[test]
+fn channel_mapping_borrows_in_order_and_stops_on_error() {
+    let [up, down] = channels();
+    let pair = CollinearModel::new(up, down).unwrap();
+    let mapped = pair.try_map_channels(|model| Ok(&model.orb)).unwrap();
+    assert!(std::ptr::eq(mapped.up, &pair.up().orb));
+    assert!(std::ptr::eq(mapped.down, &pair.down().orb));
+    assert_eq!(pair.basis_dim(), pair.nsta());
+    assert_eq!(pair.nband(), pair.nsta());
+    let mut calls = 0;
+    let result: crate::Result<Channels<()>> = pair.try_map_channels(|m| {
+        calls += 1;
+        assert!(std::ptr::eq(m, pair.up()));
+        Err(TbError::Other("stop".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
 }

@@ -13,6 +13,18 @@ use ndarray::*;
 use num_complex::Complex;
 use std::collections::{HashMap, VecDeque};
 
+// The same integer matrix must define both the real-space lattice and
+// the reciprocal-space folding map. A nearly integer determinant alone is
+// not sufficient to make translations equivalent in the primitive cell.
+pub(crate) fn rounded_supercell_matrix(u: &Array2<f64>) -> Result<Array2<f64>> {
+    if u.iter()
+        .any(|&x| !x.is_finite() || (x - x.round()).abs() > 1e-8)
+    {
+        return Err(TbError::InvalidSupercellMatrix);
+    }
+    Ok(u.mapv(f64::round))
+}
+
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Build a supercell by applying an integer transformation matrix `U`.
     ///
@@ -68,16 +80,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 actual: U.len_of(Axis(0)),
             });
         }
-        if !U.iter().all(|value| value.is_finite())
-            || U.iter().any(|&value| (value - value.round()).abs() > 1e-8)
-        {
-            return Err(TbError::InvalidSupercellMatrix);
-        }
-
-        // Canonicalize values accepted within the integer tolerance. Using the
-        // rounded matrix consistently avoids building the lattice with U while
-        // enumerating images with round(U).
-        let rounded_u = U.mapv(f64::round);
+        let rounded_u = rounded_supercell_matrix(U)?;
         let mut integer_u = vec![vec![0_isize; DIM]; DIM];
         for row in 0..DIM {
             for column in 0..DIM {
@@ -874,15 +877,14 @@ pub(crate) fn normalized_to_atoms<const SPIN: bool, const DIM: usize, R: RMatrix
 #[cfg(test)]
 mod fold_tests {
     use super::*;
-    use crate::solve_ham::Solve;
-    use crate::{Atom, AtomType, Gauge, HasRMatrix, OrbitalId};
+    use crate::{Atom, AtomType, Gauge, HasRMatrix, OrbitalId, Solve, at};
     use std::collections::HashSet;
 
     /// 1D model whose orbital sits just across the cell boundary from its
     /// atom: atom at 0.99, orbital at `orbital_x`.  Both representatives
     /// (`1.01` and `0.01`) describe the same physical site.
     fn boundary_model(orbital_x: f64) -> Model<false, 1> {
-        let mut model = Model::<false, 1>::tb_model(
+        let mut model = Model::<false, 1>::new(
             array![[1.0]],
             array![[orbital_x]],
             Some(vec![Atom::with_orbitals(
@@ -892,7 +894,7 @@ mod fold_tests {
             )]),
         )
         .unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1], None);
+        model.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
         model
     }
 
@@ -904,13 +906,13 @@ mod fold_tests {
                 [OrbitalId::new(0)],
             )]
         });
-        let mut model = Model::<true, 2, R>::tb_model_with_state_centres(
+        let mut model = Model::<true, 2, R>::from_state_centres(
             array![[2.0, 0.4], [0.0, 1.5]],
             array![[1.1, 0.3], [-0.2, 1.7]],
             atoms,
         )
         .unwrap();
-        model.add_hop(-0.4, 0, 0, &array![1, 0], None);
+        model.add_hop(-0.4, 0, 0, &array![1, 0], None).unwrap();
         model
             .add_element(Complex::new(0.7, 0.2), 0, 1, &array![0, 0])
             .unwrap();
@@ -984,9 +986,9 @@ mod fold_tests {
         let normalized = normalized_to_atoms(&model).unwrap();
         let identity = model.make_supercell(&Array2::eye(2)).unwrap();
         for k in [array![0.0, 0.0], array![0.23, 0.41]] {
-            let original = model.gen_ham(&k, Gauge::Atom);
+            let original = model.hamiltonian(at(&k), Gauge::Atom).unwrap();
             for transformed in [&normalized, &identity] {
-                let actual = transformed.gen_ham(&k, Gauge::Atom);
+                let actual = transformed.hamiltonian(at(&k), Gauge::Atom).unwrap();
                 assert!((&actual - &original).iter().all(|x| x.norm() < 1e-12));
             }
         }
@@ -1003,28 +1005,27 @@ mod fold_tests {
 
     #[test]
     fn hopping_updates_are_independent_of_origin_row() {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
-        model.add_hop(0.2, 0, 0, &array![1], None);
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+        model.add_hop(0.2, 0, 0, &array![1], None).unwrap();
         let order = [1, 0, 2];
         model.ham = model.ham.select(Axis(0), &order);
         model.hamR = model.hamR.select(Axis(0), &order);
-        model.set_onsite(&array![0.5, 0.25], None);
-        model.add_onsite(&array![1.0, 1.0], None);
+        model.set_onsite(&array![0.5, 0.25], None).unwrap();
+        model.add_onsite(&array![1.0, 1.0], None).unwrap();
         assert_eq!(model.ham[[1, 0, 0]], Complex::new(1.5, 0.0));
         assert_eq!(model.ham[[1, 1, 1]], Complex::new(1.25, 0.0));
 
         // A nonzero translation in row zero still needs its conjugate.
         let value = Complex::new(0.3, 0.4);
-        model.set_hop(value, 0, 0, &array![1], None);
+        model.set_hop(value, 0, 0, &array![1], None).unwrap();
         assert_eq!(model.ham[[2, 0, 0]], value.conj());
-        model.add_hop(value, 0, 0, &array![1], None);
+        model.add_hop(value, 0, 0, &array![1], None).unwrap();
         assert_eq!(model.ham[[2, 0, 0]], 2.0 * value.conj());
         model.add_element(value, 0, 0, &array![1]).unwrap();
         assert_eq!(model.ham[[2, 0, 0]], value.conj());
 
         // Off-diagonal intracell terms must continue to update both entries.
-        model.add_hop(value, 0, 1, &array![0], None);
+        model.add_hop(value, 0, 1, &array![0], None).unwrap();
         assert_eq!(model.ham[[1, 0, 1]], value);
         assert_eq!(model.ham[[1, 1, 0]], value.conj());
     }
@@ -1102,8 +1103,7 @@ mod fold_tests {
         // The former rounded HNF loop stalled forever because round(1/3)=0.
         let atom = Atom::with_orbitals(array![0.5, 0.5], AtomType::C, [OrbitalId::new(0)]);
         let model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.5, 0.5]], Some(vec![atom]))
-                .unwrap();
+            Model::<false, 2>::new(Array2::eye(2), array![[0.5, 0.5]], Some(vec![atom])).unwrap();
         let supercell = model
             .make_supercell(&array![[3.0, 1.0], [0.0, 1.0]])
             .unwrap();
@@ -1122,8 +1122,7 @@ mod fold_tests {
         // positions for this matrix, silently omitting two physical images.
         let atom = Atom::with_orbitals(array![0.25, 0.25], AtomType::C, [OrbitalId::new(0)]);
         let model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.25, 0.25]], Some(vec![atom]))
-                .unwrap();
+            Model::<false, 2>::new(Array2::eye(2), array![[0.25, 0.25]], Some(vec![atom])).unwrap();
         let supercell = model
             .make_supercell(&array![[2.0, 4.0], [-1.0, 1.0]])
             .unwrap();
@@ -1145,10 +1144,9 @@ mod fold_tests {
 
     #[test]
     fn skew_supercell_spectrum_matches_primitive_band_folding() {
-        let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.13, 0.27]], None).unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-        model.add_hop(-0.4, 0, 0, &array![0, 1], None);
+        let mut model = Model::<false, 2>::new(Array2::eye(2), array![[0.13, 0.27]], None).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+        model.add_hop(-0.4, 0, 0, &array![0, 1], None).unwrap();
         let supercell = model
             .make_supercell(&array![[2.0, 1.0], [0.0, 1.0]])
             .unwrap();
@@ -1160,10 +1158,10 @@ mod fold_tests {
             .map(|reciprocal_image| {
                 let reciprocal_image = Array1::from_vec(reciprocal_image.to_vec());
                 let primitive_k = (&k_supercell + &reciprocal_image).dot(&u_inverse_transpose);
-                model.solve_band_onek(&primitive_k).unwrap()[0]
+                model.energies(at(&primitive_k)).unwrap()[0]
             })
             .collect::<Vec<_>>();
-        let mut actual = supercell.solve_band_onek(&k_supercell).unwrap().to_vec();
+        let mut actual = supercell.energies(at(&k_supercell)).unwrap().to_vec();
         expected.sort_by(f64::total_cmp);
         actual.sort_by(f64::total_cmp);
         for (actual, expected) in actual.into_iter().zip(expected) {
@@ -1175,7 +1173,7 @@ mod fold_tests {
     fn skew_supercell_preserves_spin_dependent_cartesian_rmatrix_offsets() {
         let lattice = array![[2.0, 0.4], [0.0, 1.5]];
         let mut model =
-            Model::<true, 2, HasRMatrix>::tb_model(lattice, array![[0.2, 0.3]], None).unwrap();
+            Model::<true, 2, HasRMatrix>::new(lattice, array![[0.2, 0.3]], None).unwrap();
         let old_cartesian = model.orb.dot(&model.lat);
         let up = [old_cartesian[[0, 0]] + 0.1, old_cartesian[[0, 1]] - 0.2];
         let down = [old_cartesian[[0, 0]] - 0.3, old_cartesian[[0, 1]] + 0.4];
@@ -1215,8 +1213,7 @@ mod fold_tests {
             Atom::with_orbitals(array![0.6, 0.7, 0.8], AtomType::H, []),
         ];
         let model =
-            Model::<false, 3>::tb_model(Array2::eye(3), array![[0.2, 0.3, 0.4]], Some(atoms))
-                .unwrap();
+            Model::<false, 3>::new(Array2::eye(3), array![[0.2, 0.3, 0.4]], Some(atoms)).unwrap();
         let supercell = model
             .make_supercell(&array![[2.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
             .unwrap();
@@ -1273,9 +1270,9 @@ mod fold_tests {
         // Band-folding check: the supercell spectrum at fractional k_sc must
         // equal the primitive spectrum at k = k_sc / 2 and k = k_sc / 2 + 1/2.
         let k_sc = 0.3;
-        let band_sc = sc_a.solve_band_onek(&array![k_sc]).unwrap();
-        let e_prim_1 = model_a.solve_band_onek(&array![k_sc / 2.0]).unwrap()[0];
-        let e_prim_2 = model_a.solve_band_onek(&array![k_sc / 2.0 + 0.5]).unwrap()[0];
+        let band_sc = sc_a.energies(at(&array![k_sc])).unwrap();
+        let e_prim_1 = model_a.energies(at(&array![k_sc / 2.0])).unwrap()[0];
+        let e_prim_2 = model_a.energies(at(&array![k_sc / 2.0 + 0.5])).unwrap()[0];
         let mut expected = vec![e_prim_1, e_prim_2];
         expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mut got: Vec<f64> = band_sc.to_vec();
@@ -1302,9 +1299,8 @@ mod fold_tests {
         // Orbital 0 sits just left of atom A (fold n_0 = -1), orbital 1
         // just right of atom B (fold n_1 = +1).
         let mut model =
-            Model::<false, 1>::tb_model(array![[1.0]], array![[-1.01], [1.99]], Some(atoms))
-                .unwrap();
-        model.add_hop(-0.7, 0, 1, &array![1], None);
+            Model::<false, 1>::new(array![[1.0]], array![[-1.01], [1.99]], Some(atoms)).unwrap();
+        model.add_hop(-0.7, 0, 1, &array![1], None).unwrap();
         model.validate().unwrap();
 
         let sc = model.make_supercell(&array![[1.0]]).unwrap();
@@ -1313,8 +1309,8 @@ mod fold_tests {
 
         // The identity supercell spectrum must equal the original spectrum.
         let k = array![0.3];
-        let mut expected: Vec<f64> = model.solve_band_onek(&k).unwrap().to_vec();
-        let mut got: Vec<f64> = sc.solve_band_onek(&k).unwrap().to_vec();
+        let mut expected: Vec<f64> = model.energies(at(&k)).unwrap().to_vec();
+        let mut got: Vec<f64> = sc.energies(at(&k)).unwrap().to_vec();
         expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
         got.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for (a, b) in expected.iter().zip(got.iter()) {
@@ -1329,7 +1325,7 @@ mod fold_tests {
     fn supercell_rejects_negative_non_integer_entries() {
         // Regression: fract(-0.5) = -0.5 passed the old `fract() > 1e-8`
         // test, so [[1, -0.5], [0, 1]] was accepted as a supercell matrix.
-        let model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.5, 0.5]], None).unwrap();
+        let model = Model::<false, 2>::new(Array2::eye(2), array![[0.5, 0.5]], None).unwrap();
         let result = model.make_supercell(&array![[1.0, -0.5], [0.0, 1.0]]);
         assert!(matches!(result, Err(TbError::InvalidSupercellMatrix)));
     }
@@ -1344,12 +1340,9 @@ mod fold_tests {
             Atom::with_orbitals(array![0.3, 0.3], AtomType::C, [OrbitalId::new(0)]),
             Atom::with_orbitals(array![0.5, 0.5], AtomType::O, [OrbitalId::new(1)]),
         ];
-        let mut model = Model::<false, 2>::tb_model(
-            Array2::eye(2),
-            array![[0.3, 0.3], [0.5, 0.5]],
-            Some(atoms),
-        )
-        .unwrap();
+        let mut model =
+            Model::<false, 2>::new(Array2::eye(2), array![[0.3, 0.3], [0.5, 0.5]], Some(atoms))
+                .unwrap();
         model
             .add_element(Complex::new(0.7, 0.0), 0, 1, &array![0, 0])
             .unwrap();
@@ -1362,7 +1355,7 @@ mod fold_tests {
         // survive the transform.
         assert_eq!(sc.norb(), 2);
         let k = array![0.0, 0.0];
-        let ham = sc.gen_ham(&k, Gauge::Lattice);
+        let ham = sc.hamiltonian(at(&k), Gauge::Lattice).unwrap();
         let mut found = false;
         for i in 0..sc.nsta() {
             for j in 0..sc.nsta() {
@@ -1387,9 +1380,8 @@ mod fold_tests {
             [OrbitalId::new(0)],
         )];
         let mut model =
-            Model::<false, 3>::tb_model(Array2::eye(3), array![[0.5, 0.5, 0.5]], Some(atoms))
-                .unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1, 0, 0], None);
+            Model::<false, 3>::new(Array2::eye(3), array![[0.5, 0.5, 0.5]], Some(atoms)).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![1, 0, 0], None).unwrap();
 
         let sc = model
             .make_supercell(&array![
@@ -1412,8 +1404,8 @@ mod fold_tests {
             Atom::new(array![0.7, 0.7], AtomType::O), // no orbitals
         ];
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.5, 0.5]], Some(atoms)).unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1, 0], None);
+            Model::<false, 2>::new(Array2::eye(2), array![[0.5, 0.5]], Some(atoms)).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
 
         let sc = model
             .make_supercell(&array![[2.0, 0.0], [0.0, 1.0]])
@@ -1435,9 +1427,9 @@ mod fold_tests {
             [OrbitalId::new(0)],
         )];
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.5, 0.5]], Some(atoms)).unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1, 0], None);
-        model.add_hop(-1.0, 0, 0, &array![0, 1], None);
+            Model::<false, 2>::new(Array2::eye(2), array![[0.5, 0.5]], Some(atoms)).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![1, 0], None).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![0, 1], None).unwrap();
 
         let sc = model
             .make_supercell(&array![[1.0, 100.0], [0.0, 1.0]])
@@ -1463,10 +1455,10 @@ mod fold_tests {
         // to both spin states via i % norb, scrambling distinct r↑↑/r↓↓
         // offsets into (r↑↑, r↑↑) under the identity supercell.
         let mut model =
-            Model::<true, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.5]], None).unwrap();
+            Model::<true, 1, HasRMatrix>::new(array![[1.0]], array![[0.5]], None).unwrap();
         model.rmatrix.as_array4_mut()[[0, 0, 0, 0]] = Complex::new(0.7, 0.0);
         model.rmatrix.as_array4_mut()[[0, 0, 1, 1]] = Complex::new(0.9, 0.0);
-        model.add_hop(-1.0, 0, 0, &array![1], None);
+        model.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
 
         let sc = model.make_supercell(&array![[1.0]]).unwrap();
         sc.validate().unwrap();
@@ -1491,9 +1483,9 @@ mod fold_tests {
         // tau·L, clobbering a legitimate custom offset from _r.dat data.
         // The identity supercell must preserve r_old(ss, 0) exactly.
         let mut model =
-            Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.5]], None).unwrap();
+            Model::<false, 1, HasRMatrix>::new(array![[1.0]], array![[0.5]], None).unwrap();
         model.rmatrix.as_array4_mut()[[0, 0, 0, 0]] = Complex::new(0.7, 0.0);
-        model.add_hop(-1.0, 0, 0, &array![1], None);
+        model.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
 
         let sc = model.make_supercell(&array![[1.0]]).unwrap();
         sc.validate().unwrap();
@@ -1521,8 +1513,8 @@ mod fold_tests {
             AtomType::C,
             [OrbitalId::new(0)],
         )];
-        let mut model = Model::<false, 1, HasRMatrix>::tb_model(lat, orb, Some(atoms)).unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1], None);
+        let mut model = Model::<false, 1, HasRMatrix>::new(lat, orb, Some(atoms)).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
 
         let sc = model.make_supercell(&array![[2.0]]).unwrap();
         sc.validate().unwrap();

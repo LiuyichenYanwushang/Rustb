@@ -14,11 +14,11 @@
 //! intraband Drude terms and exactly degenerate pairs are excluded. In the
 //! insulating, zero-broadening DC limit, for `det(lat) > 0`, its antisymmetric
 //! part is minus the occupied Berry-curvature integral returned by
-//! `hall_conductivity` (which retains a signed-determinant convention).
+//! [`Response::hall`] (which retains a signed-determinant convention).
 //!
 //! The algorithms share one [`Parameters`] input and one named
-//! [`OpticalConductivityResult`] output. [`Model::optical_conductivity`]
-//! computes one projected component; [`Model::optical_conductivity_tensor`]
+//! [`OpticalConductivityResult`] output. [`Response::optical`]
+//! computes one projected component; [`Response::optical_tensor`]
 //! computes the full Cartesian tensor. Both entry points share the same
 //! preparation and integration implementation.
 //!
@@ -31,11 +31,11 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
-//! model.set_onsite(&arr1(&[0.2, -0.2]), None);
+//! model.set_onsite(&arr1(&[0.2, -0.2]), None)?;
 //!
 //! // Optical response is the only entry point that may sample omega.
 //! let params: Parameters<2> = Parameters {
@@ -49,12 +49,12 @@
 //! };
 //!
 //! // One projected component; rows are components, columns are samples.
-//! let component = model.optical_conductivity(&params, [[1.0, 0.0], [0.0, 1.0]], 1e-2)?;
+//! let component = model.response(&params).optical([[1.0, 0.0], [0.0, 1.0]], 1e-2)?;
 //! assert_eq!(component.conductivity.ncols(), 9);
 //! assert!(component.component(0).is_some());
 //!
 //! // Full ordered Cartesian tensor from one shared preparation.
-//! let tensor = model.optical_conductivity_tensor(&params, 1e-2)?;
+//! let tensor = model.response(&params).optical_tensor(1e-2)?;
 //! assert_eq!(tensor.conductivity.nrows(), 4); // (0,0), (0,1), (1,0), (1,1)
 //! assert_eq!(tensor.conductivity.ncols(), 9);
 //! # Ok(())
@@ -79,7 +79,7 @@ use super::config::{
 use super::kernel::{OpticalQuadratureBuffers, eval_optical_kernel, quadrature_optical_simplex};
 use super::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d};
 use super::types::{SIMPLEX_GAP_TOL, VertexKernel};
-use super::{global_band_track, permute_vertex};
+use super::{Response, global_band_track, permute_vertex};
 
 /// Optical conductivity for one or more tensor components.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,10 +103,10 @@ impl OpticalConductivityResult {
     }
 }
 
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM, R> {
     /// Compute one projected component of the optical conductivity.
     ///
-    /// Use [`Self::optical_conductivity_tensor`] for the full Cartesian tensor.
+    /// Use [`Self::optical_tensor`] for the full Cartesian tensor.
     ///
     /// `directions[0]` and `directions[1]` are the two tensor indices and
     /// `eta_ev` broadens the denominators; the response is charge-only. The
@@ -119,29 +119,24 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Returns the interband conductivity with `e²/hbar` omitted; no Drude
     /// term is included. Positive `eta_ev` resolves optical resonances. A pole
     /// at `eta_ev = 0`, or nonfinite numerical output, returns an error.
-    pub fn optical_conductivity(
+    pub fn optical(
         &self,
-        params: &Parameters<DIM>,
         directions: [[f64; DIM]; 2],
         eta_ev: f64,
     ) -> Result<OpticalConductivityResult> {
         validate_direction_values(&directions)?;
-        self.optical_conductivity_impl(params, &[directions], eta_ev)
+        self.model
+            .optical_conductivity_impl(self.params, &[directions], eta_ev)
     }
 
     /// Compute the full ordered Cartesian optical tensor `sigma^{ab}`.
     ///
     /// Rows of the returned `conductivity` follow row-major order
     /// `(0,0), (0,1), ..., (DIM-1,DIM-1)`, exactly as
-    /// [`Self::optical_conductivity`] would produce them one component at a
-    /// time, but all components share one diagonalization and band-tracking
-    /// pass. See [`Self::optical_conductivity`] for the `params` and `eta_ev`
-    /// contract.
-    pub fn optical_conductivity_tensor(
-        &self,
-        params: &Parameters<DIM>,
-        eta_ev: f64,
-    ) -> Result<OpticalConductivityResult> {
+    /// [`Self::optical`] would produce them one component at a time, but all
+    /// components share one diagonalization and band-tracking pass. The same
+    /// conditions and broadening contract apply.
+    pub fn optical_tensor(&self, eta_ev: f64) -> Result<OpticalConductivityResult> {
         let mut pairs = Vec::with_capacity(DIM * DIM);
         for first in 0..DIM {
             for second in 0..DIM {
@@ -154,9 +149,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 pairs.push(directions);
             }
         }
-        self.optical_conductivity_impl(params, &pairs, eta_ev)
+        self.model
+            .optical_conductivity_impl(self.params, &pairs, eta_ev)
     }
+}
 
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Shared validation, preparation and integration of the optical response.
     fn optical_conductivity_impl(
         &self,
@@ -171,7 +169,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             Integration::EnergyCut => {
                 return Err(TbError::InvalidResponseParameter {
                     parameter: "integration",
-                    message: "optical_conductivity supports Integration::Direct or Simplex, not EnergyCut".into(),
+                    message: "optical and optical_tensor support Integration::Direct or Simplex, not EnergyCut".into(),
                 });
             }
         }
@@ -529,13 +527,13 @@ mod tests {
 
     #[test]
     fn tensor_and_component_reject_the_same_underflowed_raw_product() {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[2e-165, 0.0], [0.0, 1.0]],
             array![[0.0, 0.0], [0.5, 0.0]],
             None,
         )
         .unwrap();
-        model.set_hop(1.0, 0, 1, &array![0, 0], None);
+        model.set_hop(1.0, 0, 1, &array![0, 0], None).unwrap();
         // d² underflows, but d² / det = 5e-166 and the true conductivity
         // are normal, nonzero values. Neither entry point may invent zero.
         let z = Complex::new(1.0, 0.1);
@@ -548,14 +546,16 @@ mod tests {
                 integration,
             };
             assert!(matches!(
-                model.optical_conductivity(&params, [[1.0, 0.0], [1.0, 0.0]], 0.1),
+                model
+                    .response(&params)
+                    .optical([[1.0, 0.0], [1.0, 0.0]], 0.1),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "velocity_kernel",
                     ..
                 })
             ));
             assert!(matches!(
-                model.optical_conductivity_tensor(&params, 0.1),
+                model.response(&params).optical_tensor(0.1),
                 Err(TbError::InvalidResponseParameter {
                     parameter: "velocity_kernel",
                     ..
@@ -568,9 +568,8 @@ mod tests {
     fn optical_dimer_matches_analytic_absorption() {
         // Independent dimers: E=+-1, |v_x,-+|^2=1/4 at every k, no Drude term.
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None)
-                .unwrap();
-        model.set_hop(1.0, 0, 1, &array![0, 0], None);
+            Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None).unwrap();
+        model.set_hop(1.0, 0, 1, &array![0, 0], None).unwrap();
         let omegas = array![0.0, 0.3, -0.3, 2.0];
         let eta = 0.2;
         let mut params = Parameters::<2> {
@@ -586,7 +585,7 @@ mod tests {
             model.lat[[0, 0]] = handedness;
             for integration in [Integration::Direct, Integration::Simplex] {
                 params.integration = integration;
-                let result = model.optical_conductivity_tensor(&params, eta).unwrap();
+                let result = model.response(&params).optical_tensor(eta).unwrap();
                 for (index, &omega) in omegas.iter().enumerate() {
                     let z = Complex::new(omega, eta);
                     let expected = Complex::new(0.0, -0.25) * z / (4.0 - z * z);
@@ -609,13 +608,16 @@ mod tests {
         // H(q) = sin(q_x) sigma_x + sin(q_y) sigma_y + sigma_z.
         // At Gamma: gap=2, Kxx=Kyy=1, Kxy=-i for the occupied lower band.
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0], [0.0, 0.0]], None)
-                .unwrap();
-        model.set_onsite(&array![1.0, -1.0], None);
-        model.set_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None);
-        model.set_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None);
-        model.set_hop(-0.5, 0, 1, &array![0, 1], None);
-        model.set_hop(0.5, 0, 1, &array![0, -1], None);
+            Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0], [0.0, 0.0]], None).unwrap();
+        model.set_onsite(&array![1.0, -1.0], None).unwrap();
+        model
+            .set_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None)
+            .unwrap();
+        model
+            .set_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None)
+            .unwrap();
+        model.set_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
+        model.set_hop(0.5, 0, 1, &array![0, -1], None).unwrap();
         let omegas = array![0.0, 0.3, -0.3, 2.0];
         let eta = 0.2;
         let params = Parameters::<2> {
@@ -627,7 +629,7 @@ mod tests {
             kmesh: [1, 1],
             integration: Integration::Direct,
         };
-        let result = model.optical_conductivity_tensor(&params, eta).unwrap();
+        let result = model.response(&params).optical_tensor(eta).unwrap();
         for (index, &omega) in omegas.iter().enumerate() {
             let z = Complex::new(omega, eta);
             let diagonal = Complex::new(0.0, -1.0) * z / (4.0 - z * z);
@@ -641,9 +643,8 @@ mod tests {
     #[test]
     fn optical_unbroadened_poles_return_errors() {
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None)
-                .unwrap();
-        model.set_hop(1.0, 0, 1, &array![0, 0], None);
+            Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None).unwrap();
+        model.set_hop(1.0, 0, 1, &array![0, 0], None).unwrap();
         let mut params = Parameters::<2> {
             conditions: Conditions {
                 t_kelvin: Sampling::Fixed(0.0),
@@ -657,17 +658,11 @@ mod tests {
         for integration in [Integration::Direct, Integration::Simplex] {
             params.integration = integration;
             params.conditions.omega_ev = Sampling::Values(array![0.3]);
-            let regular = model
-                .optical_conductivity(&params, directions, 0.0)
-                .unwrap();
+            let regular = model.response(&params).optical(directions, 0.0).unwrap();
             let expected = Complex::new(0.0, -0.25 * 0.3 / (4.0 - 0.3 * 0.3));
             assert!((regular.conductivity[[0, 0]] - expected).norm() < 1e-12);
             params.conditions.omega_ev = Sampling::Values(array![2.0]);
-            assert!(
-                model
-                    .optical_conductivity(&params, directions, 0.0)
-                    .is_err()
-            );
+            assert!(model.response(&params).optical(directions, 0.0).is_err());
         }
     }
 
@@ -690,20 +685,24 @@ mod tests {
     }
 
     fn qwz_model(mass: f64) -> Model<false, 2> {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             array![[1.0, 0.0], [0.0, 1.0]],
             array![[0.0, 0.0], [0.0, 0.0]],
             None,
         )
         .unwrap();
-        model.add_onsite(&array![mass, -mass], None);
-        model.add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None);
-        model.add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None);
-        model.add_hop(-0.5, 0, 1, &array![0, 1], None);
-        model.add_hop(0.5, 0, 1, &array![0, -1], None);
+        model.add_onsite(&array![mass, -mass], None).unwrap();
+        model
+            .add_hop(Complex::new(0.0, -0.5), 0, 1, &array![1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, 0.5), 0, 1, &array![-1, 0], None)
+            .unwrap();
+        model.add_hop(-0.5, 0, 1, &array![0, 1], None).unwrap();
+        model.add_hop(0.5, 0, 1, &array![0, -1], None).unwrap();
         for displacement in [array![1, 0], array![-1, 0], array![0, 1], array![0, -1]] {
-            model.add_hop(0.5, 0, 0, &displacement, None);
-            model.add_hop(-0.5, 1, 1, &displacement, None);
+            model.add_hop(0.5, 0, 0, &displacement, None).unwrap();
+            model.add_hop(-0.5, 1, 1, &displacement, None).unwrap();
         }
         model
     }
@@ -711,7 +710,7 @@ mod tests {
     #[test]
     fn cartesian_request_has_dim_squared_components() {
         let model =
-            Model::<false, 2>::tb_model(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
+            Model::<false, 2>::new(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
                 .unwrap();
         // The full ordered Cartesian tensor is requested through its own entry
         // point; the empty-direction sentinel no longer exists.
@@ -724,7 +723,7 @@ mod tests {
             kmesh: [2, 2],
             integration: Integration::Direct,
         };
-        let result = model.optical_conductivity_tensor(&params, 1e-3).unwrap();
+        let result = model.response(&params).optical_tensor(1e-3).unwrap();
         assert_eq!(result.conductivity.dim(), (4, 2));
         assert_eq!(result.directions.len(), 4);
     }
@@ -744,11 +743,12 @@ mod tests {
         };
         for integration in [Integration::Direct, Integration::Simplex] {
             params.integration = integration;
-            let tensor = model.optical_conductivity_tensor(&params, 0.13).unwrap();
+            let tensor = model.response(&params).optical_tensor(0.13).unwrap();
             assert!(tensor.conductivity.iter().any(|z| z.norm() > 1e-8));
             for (component, directions) in tensor.directions.iter().enumerate() {
                 let projected = model
-                    .optical_conductivity(&params, direction_rows::<DIM>(directions), 0.13)
+                    .response(&params)
+                    .optical(direction_rows::<DIM>(directions), 0.13)
                     .unwrap();
                 assert_eq!(tensor.diagnostics, projected.diagnostics);
                 for (&full, &single) in tensor
@@ -764,9 +764,7 @@ mod tests {
             let arbitrary: [[f64; DIM]; 2] = std::array::from_fn(|row| {
                 std::array::from_fn(|axis| (axis + 1) as f64 * if row == 0 { 0.3 } else { -0.2 })
             });
-            let projected = model
-                .optical_conductivity(&params, arbitrary, 0.13)
-                .unwrap();
+            let projected = model.response(&params).optical(arbitrary, 0.13).unwrap();
             for frequency in 0..omegas.len() {
                 let mut expected = Complex::new(0.0, 0.0);
                 for a in 0..DIM {
@@ -783,7 +781,8 @@ mod tests {
                 let mut single_frequency = params.clone();
                 single_frequency.conditions.omega_ev = Sampling::Values(array![omegas[frequency]]);
                 let single = model
-                    .optical_conductivity(&single_frequency, arbitrary, 0.13)
+                    .response(&single_frequency)
+                    .optical(arbitrary, 0.13)
                     .unwrap();
                 assert!(
                     (single.conductivity[[0, 0]] - projected.conductivity[[0, frequency]]).norm()
@@ -796,13 +795,15 @@ mod tests {
     #[test]
     fn tensor_reuses_bands_without_changing_components_or_frequency_scans() {
         assert_tensor_components(&qwz_model(-0.7));
-        let mut spinful = Model::<true, 3, crate::HasRMatrix>::tb_model(
+        let mut spinful = Model::<true, 3, crate::HasRMatrix>::new(
             array![[1.0, 0.2, 0.1], [0.0, 1.3, 0.2], [0.1, 0.0, 0.9]],
             array![[0.1, 0.2, 0.3]],
             None,
         )
         .unwrap();
-        spinful.set_onsite(&array![0.8], Some(crate::SpinDirection::Z));
+        spinful
+            .set_onsite(&array![0.8], Some(crate::SpinDirection::Z))
+            .unwrap();
         for (axis, spin) in [
             crate::SpinDirection::X,
             crate::SpinDirection::Y,
@@ -813,13 +814,15 @@ mod tests {
         {
             let mut displacement = Array1::zeros(3);
             displacement[axis] = 1;
-            spinful.set_hop(
-                Complex::new(0.2, 0.1 * (axis + 1) as f64),
-                0,
-                0,
-                &displacement,
-                Some(spin),
-            );
+            spinful
+                .set_hop(
+                    Complex::new(0.2, 0.1 * (axis + 1) as f64),
+                    0,
+                    0,
+                    &displacement,
+                    Some(spin),
+                )
+                .unwrap();
         }
         assert_tensor_components(&spinful);
     }
@@ -908,14 +911,10 @@ mod tests {
             integration: Integration::Direct,
         };
         let directions = [[1.0, 0.0], [1.0, 0.0]];
-        let direct = model
-            .optical_conductivity(&params, directions, 0.1)
-            .unwrap();
+        let direct = model.response(&params).optical(directions, 0.1).unwrap();
 
         params.integration = Integration::Simplex;
-        let simplex = model
-            .optical_conductivity(&params, directions, 0.1)
-            .unwrap();
+        let simplex = model.response(&params).optical(directions, 0.1).unwrap();
         assert!(simplex.diagnostics.is_some());
         for (&direct_value, &simplex_value) in
             direct.conductivity.iter().zip(simplex.conductivity.iter())

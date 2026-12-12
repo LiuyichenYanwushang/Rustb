@@ -130,8 +130,8 @@
 //! |---|---|---|
 //! | one nonzero harmonic | `O(R + K)`: one ladder, then table lookups | `MAX_BESSEL_ARG_CLOSED_FORM` |
 //! | two carriers | `O(K·(2·min(M₁,M₂)+1))`, no working window | `MAX_BESSEL_ARG_CLOSED_FORM`, and `MAX_BESSEL_ENUM_WORK` iterations |
-//! | three or more carriers | `O(Σ_α(2M_α+1)·W)` with window `W = K + 2·Σ_α|L_α|M_α` | `MAX_BESSEL_ARG` per operand, `MAX_BESSEL_WINDOW` window |
-//! | beyond a cap | per-link time-grid DFT, `O(N·(N_carrier + K))` — it projects the AC field onto the link, folds DC into one phase, and evaluates one complex exponential per coherent carrier (a distinct `|L|` with nonzero projected amplitude) and sample | `N ≤ FALLBACK_GRID_MAX`, else the call is refused |
+//! | three or more carriers | `O(Σ_α(2M_α+1)·W)` with window `W = K + 2·Σ_α abs(L_α) M_α` | `MAX_BESSEL_ARG` per operand, `MAX_BESSEL_WINDOW` window |
+//! | beyond a cap | per-link time-grid DFT, `O(N·(N_carrier + K))` — it projects the AC field onto the link, folds DC into one phase, and evaluates one complex exponential per coherent carrier (a distinct `abs(L)` with nonzero projected amplitude) and sample | `N ≤ FALLBACK_GRID_MAX`, else the call is refused |
 //!
 //! Every `M_α` sweep comes from one backward recurrence whose length is
 //! `max(⌈R⌉, requested) + O(√R)`; the ladder evaluates no order in isolation,
@@ -158,7 +158,7 @@
 //! ```
 //!
 //! `Gauge::Lattice` returns this block directly.  `Gauge::Atom` applies the
-//! same orbital-position phase convention as [`Model::gen_ham`].
+//! same orbital-position phase convention as [`Model::hamiltonian`].
 //!
 //! # Sambe Hamiltonian
 //!
@@ -175,8 +175,8 @@
 //! The photon energy `W` is stored as `FloquetDrive::omega0_ev` in eV, so
 //! the returned Floquet eigenvalues are also in eV.
 //!
-//! Build the real-space Sambe model with [`Floquet::floquet_model`], then use
-//! [`crate::Solve::solve_band_onek`] or the ordinary batch solvers for unfolded
+//! Build the real-space model with `model.driven(&drive).sambe(&trunc)?`
+//! (import [`Floquet`]), then use [`crate::Solve::energies`] for unfolded
 //! eigenvalues. Apply [`fold_quasienergy`] to fold them into the first Floquet zone
 //! by
 //!
@@ -209,7 +209,7 @@
 //! ```
 //!
 //! This shows the expansion through `order = 2`. For higher finite orders,
-//! [`Model::floquet_effective_model`] continues the same van Vleck series
+//! [`Driven::effective`] continues the same van Vleck series
 //! using Bernoulli recursion, subject to index, memory, and arithmetic limits.
 //!
 //! The Fourier blocks `H^{(n)}(k)` follow the coupling selected by the input
@@ -219,16 +219,16 @@
 //! staying in the same photon sector but acquiring an effective hopping
 //! correction of order `1/W`.
 //!
-//! [`Model::floquet_effective_model`] uses a zero-aliasing spatial FFT to
+//! [`Driven::effective`] uses a zero-aliasing spatial FFT to
 //! assemble the full requested van Vleck polynomial from the driven Fourier
 //! blocks, and returns its real-space model. The separate Sambe construction
 //! uses the same blocks without an inverse-frequency expansion.
 //!
 //! # API overview
 //!
-//! Use [`Floquet::floquet_model`] when you want a reusable static tight-binding
-//! model for band plotting, cuts, or other existing `Model` workflows. Construct
-//! it once in real space, then use ordinary `Model` Hamiltonian and band solvers.
+//! Import [`Floquet`] and call [`model.driven(&drive)`](Floquet::driven) to borrow
+//! the model and field. Use [`Driven::sambe`] to build a reusable static
+//! tight-binding model for band plotting, cuts, or other `Model` workflows.
 //!
 //! | Type / method | Meaning |
 //! |---------------|---------|
@@ -237,9 +237,10 @@
 //! | [`FloquetTruncation`] | Photon cutoff `n_max` |
 //! | [`IncidentBasis`] | 3D transverse basis from an incident direction |
 //! | [`FloquetEffectiveOptions`] | Effective-model expansion order and harmonic cutoff |
-//! | [`Floquet::floquet_model`] | Build an enlarged static Sambe tight-binding model |
-//! | [`Model::floquet_effective_model`] | Build a same-size high-frequency effective model |
-//! | [`Model::gen_ham`] / [`crate::Solve`] | Use the constructed model's ordinary Hamiltonian and band solvers |
+//! | [`Driven::sambe`] | Build an enlarged static Sambe tight-binding model |
+//! | [`Driven::effective`] | Build a same-size high-frequency effective model |
+//! | [`Driven::sweep`] | Visit effective models for a list of `(order, harmonic_max)` pairs |
+//! | [`Model::hamiltonian`] / [`crate::Solve`] | Use the constructed model's ordinary Hamiltonian and band solvers |
 //! | [`fold_quasienergy`] | Fold solved energies into the first Floquet zone |
 //!
 //! # Example
@@ -260,10 +261,10 @@
 //!         [0.0, 0.0, 1.0],
 //!     ];
 //!     let orb = array![[0.0, 0.0, 0.0]];
-//!     let mut model = Model::<false, 3>::tb_model(lat, orb, None)?;
-//!     model.set_hop(-1.0, 0, 0, &arr1(&[1isize, 0, 0]), None);
-//!     model.set_hop(-1.0, 0, 0, &arr1(&[0isize, 1, 0]), None);
-//!     model.set_hop(-1.0, 0, 0, &arr1(&[0isize, 0, 1]), None);
+//!     let mut model = Model::<false, 3>::new(lat, orb, None)?;
+//!     model.set_hop(-1.0, 0, 0, &arr1(&[1isize, 0, 0]), None)?;
+//!     model.set_hop(-1.0, 0, 0, &arr1(&[0isize, 1, 0]), None)?;
+//!     model.set_hop(-1.0, 0, 0, &arr1(&[0isize, 0, 1]), None)?;
 //!
 //!     let incident = IncidentBasis::from_direction(&arr1(&[0.0, 0.0, 1.0]))?;
 //!     let circular = incident.polarization([
@@ -278,8 +279,8 @@
 //!     let trunc = FloquetTruncation::new(1);
 //!     let k = arr1(&[0.25, 0.0, 0.0]);
 //!
-//!     let floquet_model = model.floquet_model(&drive, &trunc)?;
-//!     let unfolded = floquet_model.solve_band_onek(&k)?;
+//!     let sambe = model.driven(&drive).sambe(&trunc)?;
+//!     let unfolded = sambe.energies(at(&k))?;
 //!     let mut quasienergies = unfolded.mapv(|energy| fold_quasienergy(energy, drive.omega0_ev));
 //!     quasienergies.as_slice_mut().unwrap().sort_by(f64::total_cmp);
 //!     println!("unfolded Sambe bands = {unfolded:?}");
@@ -295,10 +296,10 @@
 //!
 //! | Entry point | Returned basis | Intended regime |
 //! |---|---|---|
-//! | [`Floquet::floquet_model`] | `nsta * (2*n_max + 1)` | Sambe problem for the selected coupling, truncated in photon sectors |
-//! | [`Model::floquet_effective_model`] | `nsta` | Coherent, off-resonant van Vleck expansion |
-//! | [`Model::floquet_effective_mode_resolved_model`] | `nsta` | Mutually incoherent mode-diagonal correction sum |
-//! | [`Model::floquet_effective_q_model`] | `nsta` | One coherent long-wavelength correction through `O(A^2 q/W)` |
+//! | [`Driven::sambe`] | `nsta * (2*n_max + 1)` | Sambe problem for the selected coupling, truncated in photon sectors |
+//! | [`Driven::effective`] | `nsta` | Coherent, off-resonant van Vleck expansion |
+//! | [`Driven::mode_resolved`] | `nsta` | Mutually incoherent mode-diagonal correction sum |
+//! | [`Driven::effective_q`] | `nsta` | One coherent long-wavelength correction through `O(A^2 q/W)` |
 //!
 //! `LightMode::a_complex` is the complex amplitude of `eA/hbar` in inverse
 //! lattice-length units; its integer harmonic is measured relative to
@@ -320,9 +321,9 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
 //!
 //! // A two-component (circularly polarized) single-harmonic drive.
@@ -335,10 +336,11 @@
 //! );
 //!
 //! // Full Sambe model, then ordinary solvers plus folding.
-//! let sambe = model.floquet_model(&drive, &FloquetTruncation::new(1))?;
+//! let driven = model.driven(&drive);
+//! let sambe = driven.sambe(&FloquetTruncation::new(1))?;
 //! assert_eq!(sambe.nsta(), model.nsta() * 3);
 //! let k = arr1(&[0.2, 0.1]);
-//! let unfolded = sambe.solve_band_onek(&k)?;
+//! let unfolded = sambe.energies(at(&k))?;
 //! let mut folded: Vec<f64> = unfolded
 //!     .iter()
 //!     .map(|&e| fold_quasienergy(e, drive.omega0_ev))
@@ -346,21 +348,18 @@
 //! folded.sort_by(f64::total_cmp);
 //!
 //! // Same-size effective models: order 1 by default, order 3 on request.
-//! let first_order = model.floquet_effective_model(&drive, None)?;
-//! let third_order = model.floquet_effective_model(
-//!     &drive,
-//!     Some(&FloquetEffectiveOptions::new().with_order(3)),
-//! )?;
+//! let first_order = driven.effective(None)?;
+//! let third_order = driven.effective(&FloquetEffectiveOptions::new().with_order(3))?;
 //! assert_eq!(first_order.nsta(), model.nsta());
 //! assert_eq!(third_order.nsta(), model.nsta());
 //!
 //! // Incoherent modes: one correction per mode around the static H0.
-//! let incoherent = model.floquet_effective_mode_resolved_model(&drive, None)?;
+//! let incoherent = driven.mode_resolved(None)?;
 //! assert_eq!(incoherent.nsta(), model.nsta());
 //!
 //! // Coherent long-wavelength correction for one Cartesian q.
 //! let q = arr1(&[2.0e-3, 0.0]);
-//! let linear_q = model.floquet_effective_q_model(&drive, None, &q)?;
+//! let linear_q = driven.effective_q(None, &q)?;
 //! assert_eq!(linear_q.nsta(), model.nsta());
 //! # Ok(())
 //! # }
@@ -396,7 +395,7 @@ use crate::model::NoRMatrix;
 use crate::model::utils::find_R;
 #[cfg(test)]
 use crate::ndarray_lapack::eigvalsh_v;
-use crate::{Model, OrbitalId, RMatrixData};
+use crate::{CollinearModel, Model, OrbitalId, RMatrixData};
 use ndarray::parallel::prelude::IntoParallelIterator;
 use ndarray::prelude::*;
 #[cfg(test)]
@@ -601,13 +600,13 @@ impl IncidentBasis {
 }
 
 /// Inverse-frequency order and input harmonic cutoff for the same-size
-/// electronic effective Hamiltonian. [`Model::floquet_effective_model`]
+/// electronic effective Hamiltonian. [`Driven::effective`]
 /// determines the real-space support automatically.
 #[derive(Clone, Debug)]
 pub struct FloquetEffectiveOptions {
     /// Finite van Vleck order (default `1`); `0` gives the driven time average.
     /// Electronic models have no fixed order cap, but index, memory, and
-    /// floating-point limits apply. See [`Model::floquet_effective_model`].
+    /// floating-point limits apply. See [`Driven::effective`].
     pub order: usize,
     /// **Input** harmonic cutoff (default `2`): keep `H_m` for
     /// `|m| <= harmonic_max` and set the other input blocks to zero. Generated
@@ -673,7 +672,7 @@ fn coherent_positive_harmonic_amplitudes<const DIM: usize>(
         }
         if mode.harmonic <= 0 {
             return Err(TbError::Other(format!(
-                "floquet_effective_q_model requires positive temporal harmonics for nonzero q; \
+                "Driven::effective_q requires positive temporal harmonics for nonzero q; \
                  drive.modes[{mode_index}].harmonic = {}",
                 mode.harmonic
             )));
@@ -690,7 +689,7 @@ fn coherent_positive_harmonic_amplitudes<const DIM: usize>(
             .any(|value| !value.re.is_finite() || !value.im.is_finite())
         {
             return Err(TbError::Other(format!(
-                "floquet_effective_q_model coherent amplitude sum overflowed at harmonic {}",
+                "Driven::effective_q coherent amplitude sum overflowed at harmonic {}",
                 mode.harmonic
             )));
         }
@@ -777,7 +776,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             },
         ))
     }
+}
 
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Driven<'_, Model<SPIN, DIM, R>> {
     /// Build the coherent finite-wavevector effective model through first
     /// order in one common Cartesian light wavevector.
     ///
@@ -794,7 +795,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// ```
     ///
     /// The returned model starts from the ordinary `q = 0` result of
-    /// [`Model::floquet_effective_model`] through the requested finite van Vleck
+    /// [`Driven::effective`] through the requested finite van Vleck
     /// order and, when `order >= 1`, adds the weak-field correction
     ///
     /// ```math
@@ -825,37 +826,37 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// one common propagation wavevector through the retained `O(A^2 q / W)` term.
     /// Nonzero `q` is only supported for models without a position matrix;
     /// exactly zero `q` uses the uniform path for either model type.
-    pub fn floquet_effective_q_model(
+    pub fn effective_q<'o>(
         &self,
-        drive: &FloquetDrive,
-        options: Option<&FloquetEffectiveOptions>,
+        options: impl Into<Option<&'o FloquetEffectiveOptions>>,
         wavevector_cartesian: &Array1<f64>,
     ) -> Result<Model<SPIN, DIM, R>> {
+        let Self { model, drive } = *self;
+        let options = options.into();
         if wavevector_cartesian.len() != DIM {
             return Err(TbError::DimensionMismatch {
-                context: "floquet_effective_q_model wavevector_cartesian".to_string(),
+                context: "Driven::effective_q wavevector_cartesian".to_string(),
                 expected: DIM,
                 found: wavevector_cartesian.len(),
             });
         }
         if wavevector_cartesian.iter().any(|value| !value.is_finite()) {
             return Err(TbError::Other(
-                "floquet_effective_q_model wavevector_cartesian contains non-finite values"
-                    .to_string(),
+                "Driven::effective_q wavevector_cartesian contains non-finite values".to_string(),
             ));
         }
 
         if wavevector_cartesian.iter().all(|value| *value == 0.0) {
-            return self.floquet_effective_model(drive, options);
+            return self.effective(options);
         }
         if R::HAS_RMATRIX {
             return Err(TbError::Other(
-                "floquet_effective_q_model does not support nonzero q with HasRMatrix".into(),
+                "Driven::effective_q does not support nonzero q with HasRMatrix".into(),
             ));
         }
         let defaults = FloquetEffectiveOptions::default();
         let options = options.unwrap_or(&defaults);
-        let mut effective = self.floquet_effective_model(drive, Some(options))?;
+        let mut effective = self.effective(options)?;
         if options.order == 0 {
             return Ok(effective);
         }
@@ -864,27 +865,27 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             return Ok(effective);
         }
 
-        let nsta = self.nsta();
+        let nsta = model.nsta();
         let mut correction = RealSpaceBlockMap::new();
         for (harmonic, amplitude) in amplitudes {
             let conjugate = amplitude.mapv(|value| value.conj());
-            let gradient = self.cartesian_gradient_contraction_blocks(&amplitude)?;
-            let gradient_conjugate = self.cartesian_gradient_contraction_blocks(&conjugate)?;
+            let gradient = model.cartesian_gradient_contraction_blocks(&amplitude)?;
+            let gradient_conjugate = model.cartesian_gradient_contraction_blocks(&conjugate)?;
             let (mut jordan_blocks, jordan_r, restore) = kspace::kspace_anticommutator(
                 gradient.view(),
                 gradient_conjugate.view(),
-                &self.hamR,
+                &model.hamR,
             )?;
 
             for (i_r, r_vec) in jordan_r.outer_iter().enumerate() {
                 let mut block = jordan_blocks.index_axis_mut(Axis(0), i_r);
                 for i in 0..nsta {
                     for j in 0..nsta {
-                        let d_cart = self.link_displacement_cartesian(i, j, &r_vec);
+                        let d_cart = model.link_displacement_cartesian(i, j, &r_vec);
                         let q_dot_d = wavevector_cartesian.dot(&d_cart);
                         if !q_dot_d.is_finite() {
                             return Err(TbError::Other(format!(
-                                "floquet_effective_q_model q·d overflowed for harmonic {harmonic}, \
+                                "Driven::effective_q q·d overflowed for harmonic {harmonic}, \
                                  support row {i_r}, state pair ({i}, {j})"
                             )));
                         }
@@ -940,7 +941,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                         }
                         if !block[[i, j]].re.is_finite() || !block[[i, j]].im.is_finite() {
                             return Err(TbError::Other(format!(
-                                "floquet_effective_q_model finite-q correction overflowed for \
+                                "Driven::effective_q finite-q correction overflowed for \
                                  harmonic {harmonic}, support row {i_r}, state pair ({i}, {j})"
                             )));
                         }
@@ -985,7 +986,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             .any(|value| !value.re.is_finite() || !value.im.is_finite())
         {
             return Err(TbError::Other(
-                "floquet_effective_q_model produced non-finite hopping values".to_string(),
+                "Driven::effective_q produced non-finite hopping values".to_string(),
             ));
         }
         effective.ham = ham;
@@ -1018,13 +1019,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// changing mode order can change floating-point rounding. An unrepresentable
     /// intermediate correction is rejected even when an exact-arithmetic final
     /// sum could be finite; no arbitrary-precision accumulator is used.
-    pub fn floquet_effective_mode_resolved_model(
+    pub fn mode_resolved<'o>(
         &self,
-        drive: &FloquetDrive,
-        options: Option<&FloquetEffectiveOptions>,
+        options: impl Into<Option<&'o FloquetEffectiveOptions>>,
     ) -> Result<Model<SPIN, DIM, R>> {
+        let Self { model, drive } = *self;
         let defaults = FloquetEffectiveOptions::default();
-        let options = options.unwrap_or(&defaults);
+        let options = options.into().unwrap_or(&defaults);
         validate_floquet_drive::<DIM>(drive)?;
         let active_modes = drive
             .modes
@@ -1037,27 +1038,27 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             .collect::<Vec<_>>();
         if active_modes.is_empty() {
             // No one-mode solve will validate this request or its input.
-            self.validate_effective_request(options.order, options.harmonic_max)?;
+            model.validate_effective_request(options.order, options.harmonic_max)?;
             if options.target_hamR.is_some() {
                 return Err(TbError::Other(
                     "the Floquet model determines its own support; target_hamR is unsupported"
                         .into(),
                 ));
             }
-            self.validate()?;
+            model.validate()?;
             if R::HAS_RMATRIX {
-                self.validate_floquet_position()?;
+                model.validate_floquet_position()?;
             }
-            validate_effective_support::<DIM>(&self.hamR)?;
-            let mut ham = self.ham.clone();
-            let mut ham_r = self.hamR.clone();
+            validate_effective_support::<DIM>(&model.hamR)?;
+            let mut ham = model.ham.clone();
+            let mut ham_r = model.hamR.clone();
             place_origin_first(&mut ham, &mut ham_r)?;
-            return self.floquet_effective_output(ham, ham_r);
+            return model.floquet_effective_output(ham, ham_r);
         }
         if active_modes.len() == 1 {
             let single_drive =
                 FloquetDrive::with_modes(drive.omega0_ev, vec![active_modes[0].clone()]);
-            return self.floquet_effective_model(&single_drive, Some(options));
+            return model.floquet_effective_model(&single_drive, Some(options));
         }
 
         // Sum the induced differences before adding bare H once: adding each
@@ -1065,11 +1066,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let mut blocks = RealSpaceBlockMap::new();
         for mode_def in active_modes {
             let single_drive = FloquetDrive::with_modes(drive.omega0_ev, vec![mode_def.clone()]);
-            let (delta, delta_r) = self.floquet_effective_blocks(&single_drive, options, true)?;
+            let (delta, delta_r) = model.floquet_effective_blocks(&single_drive, options, true)?;
             accumulate_scaled_real_space_blocks(&mut blocks, &delta, &delta_r, 1.0)?;
         }
-        accumulate_scaled_real_space_blocks(&mut blocks, &self.ham, &self.hamR, 1.0)?;
-        let nsta = self.nsta();
+        accumulate_scaled_real_space_blocks(&mut blocks, &model.ham, &model.hamR, 1.0)?;
+        let nsta = model.nsta();
         let mut ham_r = Array2::zeros((blocks.len(), DIM));
         let mut ham = Array3::zeros((blocks.len(), nsta, nsta));
         for (i_r, (row, block)) in blocks.into_iter().enumerate() {
@@ -1081,22 +1082,60 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 .any(|value| !value.re.is_finite() || !value.im.is_finite())
             {
                 return Err(TbError::Other(format!(
-                    "floquet_effective_mode_resolved_model produced non-finite hopping values at support row {i_r}"
+                    "Driven::mode_resolved produced non-finite hopping values at support row {i_r}"
                 )));
             }
             ham.index_axis_mut(Axis(0), i_r).assign(&block);
         }
         place_origin_first(&mut ham, &mut ham_r)?;
         enforce_real_space_hermiticity(&mut ham, &ham_r)?;
-        self.floquet_effective_output(ham, ham_r)
+        model.floquet_effective_output(ham, ham_r)
     }
 }
 
-/// Electronic Floquet–Sambe construction for tight-binding models.
+/// A reusable borrow of a model and a commensurate light drive.
 ///
-/// The only construction entry point returns a real-space model. The removed
-/// single-k shortcuts are deliberately not compatibility APIs; use the returned
-/// model's ordinary Hamiltonian and band solvers instead.
+/// Construct with [`Floquet::driven`] or [`CollinearModel::driven`]. Binding
+/// the field performs no computation or validation; each operation retains
+/// its own input checks. The returned models and solvers own their data.
+///
+/// - [`Model`]: [`sambe`](Self::sambe), `effective`, [`effective_q`](Self::effective_q),
+///   [`mode_resolved`](Self::mode_resolved) and `sweep`.
+/// - [`crate::Magnon`]: [`sambe`](Self::sambe), `effective` (order zero only),
+///   and [`superexchange`](Self::superexchange).
+/// - [`CollinearModel`]: `effective` and `sweep`, independently for both channels.
+///
+/// Effective-model options can be `&options`, `Some(&options)` or `None`.
+/// `None` selects the electronic defaults (order 1, input cutoff 2), or order
+/// 0 for a magnon exchange tensor.
+///
+/// A pair has no combined Sambe solver. Drive `pair.up()` and `pair.down()`
+/// individually for photon replicas:
+///
+/// ```compile_fail,E0599
+/// use Rustb::{CollinearModel, Floquet, FloquetDrive, FloquetTruncation};
+/// fn replicas(pair: &CollinearModel<1>, drive: &FloquetDrive) {
+///     let _ = pair.driven(drive).sambe(&FloquetTruncation::new(1));
+/// }
+/// ```
+pub struct Driven<'a, M> {
+    /// Undriven model.
+    pub model: &'a M,
+    /// Field shared by the requested calculations.
+    pub drive: &'a FloquetDrive,
+}
+
+/// Bind an electronic or magnon model to a drive for Floquet calculations.
+///
+/// The electronic [`Driven::sambe`] returns a real-space model; use its
+/// ordinary Hamiltonian and band solvers rather than single-k shortcuts.
+///
+/// ```
+/// use Rustb::{Floquet, FloquetDrive, FloquetTruncation, Result};
+/// fn sambe<M: Floquet>(model: &M, drive: &FloquetDrive) -> Result<M::FloquetModel> {
+///     model.driven(drive).sambe(&FloquetTruncation::new(1))
+/// }
+/// ```
 ///
 /// ```compile_fail,E0599
 /// use Rustb::{Floquet, FloquetDrive, FloquetTruncation, Gauge, Model};
@@ -1118,19 +1157,35 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 ///     model.floquet_quasienergy_onek(&ndarray::array![0.0], drive, trunc, Gauge::Lattice);
 /// }
 /// ```
-pub trait Floquet {
-    /// Floquet model or solver type produced by [`Floquet::floquet_model`].
+pub trait Floquet: Sized {
+    /// Floquet model or solver type produced by [`Driven::sambe`].
     ///
-    /// - For electronic [`Model`](crate::Model): returns an enlarged static
+    /// - For electronic [`Model`]: returns an enlarged static
     ///   `Model<SPIN, DIM, R>` in Sambe space (basis size `nsta * (2*n_max + 1)`).
     /// - For [`Magnon`](crate::Magnon): returns a propagator-based
     ///   [`MagnonSambe`](crate::MagnonSambe) solver whose quasienergies come from
     ///   the one-period bosonic BdG propagator $U(T)$.
     type FloquetModel;
 
+    /// Borrow this model and `drive` without precomputing harmonics.
+    fn driven<'a>(&'a self, drive: &'a FloquetDrive) -> Driven<'a, Self> {
+        Driven { model: self, drive }
+    }
+
+    /// Implementation of [`Driven::sambe`] for this model type.
+    fn build_sambe(
+        driven: &Driven<'_, Self>,
+        trunc: &FloquetTruncation,
+    ) -> Result<Self::FloquetModel>;
+}
+
+impl<M: Floquet> Driven<'_, M> {
     /// Build the Floquet representation of a periodically driven model.
     ///
-    /// For electronic [`Model`](crate::Model), this builds an enlarged static
+    /// For a [`crate::Magnon`] this builds the bosonic propagator-based
+    /// [`crate::MagnonSambe`] solver, not an electronic Hamiltonian.
+    ///
+    /// For electronic [`Model`], this builds an enlarged static
     /// tight-binding model in Sambe space: the returned model has the same
     /// spatial lattice as the original,
     /// but its internal basis is enlarged from
@@ -1164,28 +1219,28 @@ pub trait Floquet {
     /// freedom rather than being flattened away.
     ///
     /// This model is stored in real space as `ham` and `hamR`. Construct it
-    /// once, then use ordinary [`Model::gen_ham`], [`crate::Solve`] and other
+    /// once, then use ordinary [`Model::hamiltonian`], [`crate::Solve`] and other
     /// model workflows. `Gauge::Atom` applies the atomic gauge phase to the
     /// enlarged orbital positions. Single-k and eigenvector solvers use that
     /// gauge; energy-only batch solvers use the lattice gauge. Their unfolded
     /// eigenvalues are gauge-independent and can be folded with
     /// [`fold_quasienergy`]; they must
     /// be sorted again if ascending quasienergies are desired.
-    fn floquet_model(
-        &self,
-        drive: &FloquetDrive,
-        trunc: &FloquetTruncation,
-    ) -> Result<Self::FloquetModel>;
+    pub fn sambe(&self, trunc: &FloquetTruncation) -> Result<M::FloquetModel> {
+        M::build_sambe(self, trunc)
+    }
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Floquet for Model<SPIN, DIM, R> {
-    type FloquetModel = Model<SPIN, DIM, R>;
+    type FloquetModel = Self;
 
-    fn floquet_model(
-        &self,
-        drive: &FloquetDrive,
-        trunc: &FloquetTruncation,
-    ) -> Result<Self::FloquetModel> {
+    fn build_sambe(driven: &Driven<'_, Self>, trunc: &FloquetTruncation) -> Result<Self> {
+        driven.model.sambe_model(driven.drive, trunc)
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    fn sambe_model(&self, drive: &FloquetDrive, trunc: &FloquetTruncation) -> Result<Self> {
         validate_floquet_drive::<DIM>(drive)?;
         validate_floquet_truncation(trunc)?;
         validate_sambe_allocation(self, drive, trunc)?;
@@ -1377,7 +1432,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Legacy k-space reference path for the high-frequency Floquet
     /// effective model — crate-internal, retained for cross-validation
     /// tests and for custom `target_hamR`.  The public entry point is
-    /// [`Model::floquet_effective_model`] (real-space Bessel backend),
+    /// [`Driven::effective`] (real-space Bessel backend),
     /// which needs neither `k_mesh` nor `target_hamR`.
     ///
     /// With the Fourier convention used in this module,
@@ -1419,7 +1474,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     ///
     /// The returned model has the same number of states as the input model.
     /// It is an approximation to the off-resonant Floquet problem, not the full
-    /// enlarged Sambe model returned by [`Floquet::floquet_model`].
+    /// enlarged Sambe model returned by [`Driven::sambe`].
     #[cfg(test)]
     pub(crate) fn floquet_effective_model_legacy(
         &self,
@@ -1508,7 +1563,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 
         enforce_real_space_hermiticity(&mut ham, &target_ham_r)?;
 
-        let mut model = Model::<SPIN, DIM, NoRMatrix>::tb_model_with_state_centres(
+        let mut model = Model::<SPIN, DIM, NoRMatrix>::from_state_centres(
             self.lat.clone(),
             self.orb.clone(),
             Some(self.atoms.clone()),
@@ -1520,6 +1575,19 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         Ok(model)
     }
 
+    pub(crate) fn floquet_effective_model(
+        &self,
+        drive: &FloquetDrive,
+        options: Option<&FloquetEffectiveOptions>,
+    ) -> Result<Model<SPIN, DIM, R>> {
+        let defaults = FloquetEffectiveOptions::default();
+        let (ham, ham_r) =
+            self.floquet_effective_blocks(drive, options.unwrap_or(&defaults), false)?;
+        self.floquet_effective_output(ham, ham_r)
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Driven<'_, Model<SPIN, DIM, R>> {
     /// Build the same-size van Vleck model for one coherent uniform drive.
     /// No photon cutoff, time-sampling count, or k-mesh is required.
     ///
@@ -1556,7 +1624,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// nested commutators. With `None`, `N = 1` and `h = 2`.
     ///
     /// This is an off-resonant approximation, not the enlarged Sambe model
-    /// returned by [`Floquet::floquet_model`]. Check `h` and `N` independently;
+    /// returned by [`Driven::sambe`]. Check `h` and `N` independently;
     /// increasing `N` does not guarantee convergence. With full position
     /// coupling the input harmonics themselves depend on `W`, so formal order
     /// need not describe the asymptotic error at fixed drive.
@@ -1574,7 +1642,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// # use Rustb::*;
     /// # fn high_order(model: &Model<false, 2>, drive: &FloquetDrive) -> Result<()> {
     /// let options = FloquetEffectiveOptions::new().with_order(5).with_harmonic_max(3);
-    /// let effective = model.floquet_effective_model(drive, Some(&options))?;
+    /// let effective = model.driven(drive).effective(&options)?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1590,15 +1658,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// detection of intermediate underflow/overflow loss or cancellation is not
     /// guaranteed. A finite result is not an accuracy certificate: rescale
     /// extreme inputs and check cutoff/order convergence independently.
-    pub fn floquet_effective_model(
+    pub fn effective<'o>(
         &self,
-        drive: &FloquetDrive,
-        options: Option<&FloquetEffectiveOptions>,
+        options: impl Into<Option<&'o FloquetEffectiveOptions>>,
     ) -> Result<Model<SPIN, DIM, R>> {
-        let defaults = FloquetEffectiveOptions::default();
-        let (ham, ham_r) =
-            self.floquet_effective_blocks(drive, options.unwrap_or(&defaults), false)?;
-        self.floquet_effective_output(ham, ham_r)
+        self.model
+            .floquet_effective_model(self.drive, options.into())
     }
 
     /// Scan pairs of van Vleck `(order, harmonic_max)` for the same uniform drive.
@@ -1622,7 +1687,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// ```no_run
     /// # use Rustb::*;
     /// # fn scan(model: &Model<false, 2>, drive: &FloquetDrive) -> Result<()> {
-    /// model.floquet_effective_sweep(drive, &[(1, 4), (2, 2), (2, 4), (3, 4)], |(order, h), eff| {
+    /// model.driven(drive).sweep(&[(1, 4), (2, 2), (2, 4), (3, 4)], |(order, h), eff| {
     ///     println!("order={order}, harmonic_max={h}, rows={}", eff.hamR.nrows());
     ///     Ok(())
     /// })?;
@@ -1634,15 +1699,54 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Invalid pairs or failures preparing the shared harmonic window are
     /// reported before any callback. Model, numerical, memory-budget, and
     /// callback errors stop the sweep.
-    pub fn floquet_effective_sweep(
+    pub fn sweep(
         &self,
-        drive: &FloquetDrive,
         requests: &[(usize, isize)],
         mut visit: impl FnMut((usize, isize), &Model<SPIN, DIM, R>) -> Result<()>,
     ) -> Result<()> {
-        self.floquet_effective_sweep_owned(drive, requests, |key, output| visit(key, &output))
+        self.model
+            .floquet_effective_sweep_owned(self.drive, requests, |key, output| visit(key, &output))
+    }
+}
+
+impl<const DIM: usize, R: RMatrixData> CollinearModel<DIM, R> {
+    /// Borrow the pair and a common drive for effective models and sweeps.
+    /// For Sambe construction, drive the individual channels instead.
+    pub fn driven<'a>(&'a self, drive: &'a FloquetDrive) -> Driven<'a, Self> {
+        Driven { model: self, drive }
+    }
+}
+
+impl<const DIM: usize, R: RMatrixData> Driven<'_, CollinearModel<DIM, R>> {
+    /// Apply the same coherent van Vleck expansion independently to each
+    /// channel, preserving its own support and state centres.
+    pub fn effective<'o>(
+        &self,
+        options: impl Into<Option<&'o FloquetEffectiveOptions>>,
+    ) -> Result<CollinearModel<DIM, R>> {
+        self.model
+            .floquet_effective_model(self.drive, options.into())
     }
 
+    /// Visit both effective channels together for each `(order, harmonic_max)`.
+    /// Requests may repeat and are visited in order. An empty sweep is a no-op.
+    ///
+    /// Both channels preflight the requests before any callbacks. They run
+    /// batches of at most two, each channel with its own FFT workspace budget.
+    /// Batch preparation can suppress callbacks. If a later up solve fails,
+    /// the completed prefix is paired with down first. An error from down or
+    /// the callback stops the sweep immediately and takes precedence.
+    pub fn sweep(
+        &self,
+        requests: &[(usize, isize)],
+        visit: impl FnMut((usize, isize), &CollinearModel<DIM, R>) -> Result<()>,
+    ) -> Result<()> {
+        self.model
+            .floquet_effective_sweep(self.drive, requests, visit)
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     pub(crate) fn floquet_effective_sweep_owned(
         &self,
         drive: &FloquetDrive,
@@ -1778,7 +1882,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// evaluates the literal Fourier blocks and their commutators instead of
     /// convolving real-space blocks. Orders 0 through 3 are supported; the
     /// cubic branch transcribes the generator windows and time averages of
-    /// [`Model::floquet_effective_model`] directly, so it also cross-checks
+    /// [`Driven::effective`] directly, so it also cross-checks
     /// the production assembly's index rearrangement.
     ///
     /// `harmonic_max` must be non-negative, and `harmonic_cache` must cover
@@ -2003,7 +2107,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     let value = Complex::new(0.0, 1.0) * projection * hopping;
                     if !value.re.is_finite() || !value.im.is_finite() {
                         return Err(TbError::Other(format!(
-                            "floquet_effective_q_model Cartesian gradient overflowed at hopping \
+                            "Driven::effective_q Cartesian gradient overflowed at hopping \
                              row {i_r}, state pair ({i}, {j})"
                         )));
                     }

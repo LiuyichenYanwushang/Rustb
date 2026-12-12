@@ -41,7 +41,7 @@ fn sites() -> Array2<f64> {
 
 /// One spinless channel with an A/B moment of `+moment` / `-moment`.
 fn build_channel(lat: &Array2<f64>, orb: &Array2<f64>, moment: f64) -> Result<Model<false, 2>> {
-    let mut model = Model::<false, 2>::tb_model(lat.clone(), orb.clone(), None)?;
+    let mut model = Model::<false, 2>::new(lat.clone(), orb.clone(), None)?;
     let n = orb.nrows();
     let distance = |i: usize, j: usize, r: [isize; 2]| -> f64 {
         let mut d: Array1<f64> = orb.row(j).to_owned();
@@ -71,13 +71,13 @@ fn build_channel(lat: &Array2<f64>, orb: &Array2<f64>, moment: f64) -> Result<Mo
                         None
                     };
                     if let Some(amplitude) = amplitude {
-                        model.add_hop(amplitude, i, j, &ndarray::arr1(&[rx, ry]), None);
+                        model.add_hop(amplitude, i, j, &ndarray::arr1(&[rx, ry]), None)?;
                     }
                 }
             }
         }
     }
-    model.add_onsite(&array![moment, -moment, 0.0, 0.0, 0.0], None);
+    model.add_onsite(&array![moment, -moment, 0.0, 0.0, 0.0], None)?;
     Ok(model)
 }
 
@@ -103,9 +103,9 @@ fn main() -> Result<()> {
                 let options = FloquetEffectiveOptions::new()
                     .with_order(order)
                     .with_harmonic_max(h as isize);
-                let assemble = || pair.floquet_effective_model(&drive, Some(&options));
+                let assemble = || pair.driven(&drive).effective(&options);
                 // Use the warm-up model for the spectral probe, outside the timer.
-                let (up, down) = assemble()?.solve_band_onek(&k)?;
+                let Channels { up, down } = assemble()?.energies(at(&k))?;
                 let mut times = [0.0; SAMPLES];
                 for t in &mut times {
                     let start = Instant::now();

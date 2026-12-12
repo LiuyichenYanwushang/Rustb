@@ -2,7 +2,7 @@
 
 状态：历史设计与里程碑记录，以下“完成”仅描述当时的局部交付，不代表通用 Floquet 算法已完成。
 
-当前通用微观近似改为 `Magnon::floquet_superexchange`，对已有实空间交换施加二阶逐键修正；
+当前通用微观近似采用 `magnon.driven(&drive).superexchange(u_ev, harmonic_max)?`，对已有实空间交换施加二阶逐键修正；
 旧 Hubbard 高阶方案及撤换说明见 [MAGNON_DRIVEN_PLAN.md](<MAGNON_DRIVEN_PLAN.md>)。
 蜂窝闭式、双层解析 LSWT 和用周期传播子求准能量的唯象 `MagnonSambe` 是独立路径。
 下表及附录不作为当前实现或验收的权威说明。
@@ -101,10 +101,8 @@ Magnon::<DIM>::from_hr(dir, prefix, lat, orb, spin, axis, reference)?;
 公开 trait `ToMagnon<const DIM: usize>` 提供
 `to_magnon(&self, &ExchangeParams) -> Result<Magnon<DIM>>`，每种源类型的数值实现
 仅在该 trait 中保留一份。`Magnon::from_model` 以 `ToMagnon<DIM>` 为约束并直接转发；
-两个源类型原有的 inherent `to_magnon` 方法也保留为薄封装，通过
-`<Self as ToMagnon<DIM>>::to_magnon(self, params)` 转发，不复制数值逻辑。
-调用构造器或具体源类型的 `source.to_magnon(&params)` 均无需导入 trait；
-公开的 `ToMagnon` 供泛型约束与 UFCS 使用。
+0.8 移除了两个具体源类型上同名的转发方法。构造器无需导入 trait；
+要写 `source.to_magnon(&params)`，请导入 `Rustb::ToMagnon` 或 `Rustb::prelude::*`。
 迁移时移除 `Magnon::from_collinear`，不保留兼容别名。
 `CollinearModel::new(up, down)?` 校验共同晶格、按序原子元数据、轨道数与按序投影；
 该配对构造器允许两个通道的实空间支持独立，但 `Magnon::from_model` 仍要求完全相同

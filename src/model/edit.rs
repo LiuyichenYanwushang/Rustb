@@ -2,9 +2,9 @@
 //!
 //! Orbital removal and reordering also select or permute the Hamiltonian,
 //! position-matrix state axes, projections and ownership references. Metadata-only
-//! edits leave the dense basis unchanged. `shift_to_atom` and its alias
-//! `move_to_atom` return a new model with changed orbital positions, without
-//! transforming Hamiltonian or position-matrix elements.
+//! edits leave the dense basis unchanged. `shift_to_atom` returns a new model
+//! with changed orbital positions, without transforming Hamiltonian or
+//! position-matrix elements.
 
 use super::{Model, RMatrixData};
 use crate::atom_struct::OrbitalId;
@@ -37,7 +37,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     ///     Atom::with_orbitals(arr1(&[0.0, 0.0, 0.0]), AtomType::H, [OrbitalId::new(0)]),
     ///     Atom::with_orbitals(arr1(&[0.5, 0.5, 0.0]), AtomType::H, [OrbitalId::new(1)]),
     /// ];
-    /// let model = Model::<false>::tb_model(lat, orb, Some(atoms)).unwrap();
+    /// let model = Model::<false>::new(lat, orb, Some(atoms)).unwrap();
     /// let aligned = model.shift_to_atom().unwrap();
     /// assert_eq!(aligned.orb, array![[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]]);
     /// assert_eq!(model.orb, array![[0.1, 0.1, 0.0], [0.6, 0.6, 0.0]]);
@@ -56,11 +56,6 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             }
         }
         Ok(aligned)
-    }
-
-    /// Alias for [`Self::shift_to_atom`].
-    pub fn move_to_atom(&self) -> Result<Self> {
-        self.shift_to_atom()
     }
 
     /// Remove orbitals from the model.
@@ -190,14 +185,6 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         self.remove_orb(&removed_orbitals)
     }
 
-    /// Remove atoms together with every orbital they own.
-    ///
-    /// This is the explicit name for the historical cascade behavior of
-    /// [`Self::remove_atom`].
-    pub fn remove_atoms_and_orbitals(&mut self, atom_list: &[usize]) -> Result<()> {
-        self.remove_atom(atom_list)
-    }
-
     /// Remove only atomic-site metadata and leave its orbitals unassigned.
     pub fn remove_atoms_only(&mut self, atom_list: &[usize]) -> Result<()> {
         self.validate()?;
@@ -256,7 +243,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     ///     Atom::with_orbitals(arr1(&[0.0, 0.0, 0.0]), AtomType::H, [OrbitalId::new(0)]),
     ///     Atom::with_orbitals(arr1(&[0.5, 0.5, 0.0]), AtomType::H, [OrbitalId::new(1)]),
     /// ];
-    /// let mut model = Model::<false>::tb_model(lat, orb, Some(atoms)).unwrap();
+    /// let mut model = Model::<false>::new(lat, orb, Some(atoms)).unwrap();
     ///
     /// // Swap atom 0 and atom 1
     /// model.reorder_atom(&[1, 0]).unwrap();
@@ -343,7 +330,7 @@ mod tests {
     use num_complex::Complex;
 
     fn check_paired_edits<R: RMatrixData>() {
-        let mut model = Model::<true, 1, R>::tb_model_with_state_centres(
+        let mut model = Model::<true, 1, R>::from_state_centres(
             array![[2.0]],
             array![[0.1], [0.3], [0.5], [0.2], [0.4], [0.7]],
             Some(vec![

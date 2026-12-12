@@ -1,6 +1,6 @@
 //! Geometric and topological quantities computed via the Wilson loop method.
 //!
-//! This module provides the [`Berry`] trait with methods for:
+//! This module provides methods on [`Model`] for:
 //!
 //! - Berry phase along a closed k-space loop.
 //! - Berry curvature (flux) on a 2D k-mesh.
@@ -37,10 +37,10 @@
 //! # Examples
 //!
 //! ```
-//! use Rustb::{Berry, Model};
+//! use Rustb::Model;
 //! use ndarray::array;
 //!
-//! let model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.2]], None)?;
+//! let model = Model::<false, 1>::new(array![[1.0]], array![[0.2]], None)?;
 //! let loop_k = array![[0.0], [0.25], [0.5], [0.75], [1.0]];
 //! let phases = model.berry_loop(&loop_k, &[0])?;
 //! assert!((phases[0] - 0.4 * std::f64::consts::PI).abs() < 1e-12);
@@ -57,9 +57,9 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
-//! model.set_onsite(&arr1(&[0.3, -0.3]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+//! model.set_onsite(&arr1(&[0.3, -0.3]), None)?;
 //! let occupied = [0usize];
 //!
 //! // Plaquette flux on a grid: shape (nk1, nk2, n_occ), in radians.
@@ -100,7 +100,8 @@
 
 use crate::Model;
 use crate::RMatrixData;
-use crate::error::{Result, TbError};
+use crate::error::{Result, TbError, check_array_size};
+use crate::on;
 use crate::solve_ham::Solve;
 use ndarray::prelude::*;
 use ndarray::*;
@@ -119,7 +120,7 @@ mod state_centre_tests {
     #[test]
     fn unequal_spin_centres_have_independent_atomic_wilson_phases() {
         fn check<R: RMatrixData>() {
-            let mut model = Model::<true, 2, R>::tb_model_with_state_centres(
+            let mut model = Model::<true, 2, R>::from_state_centres(
                 array![[1.3, 0.4], [-0.2, 1.7]],
                 array![[0.13, 0.21], [-0.19, 0.11], [0.31, -0.07], [-0.23, 0.29]],
                 None,
@@ -164,12 +165,9 @@ mod state_centre_tests {
 
     #[test]
     fn spin_mixed_wilson_loop_matches_analytic_row_ket_sewing() {
-        let mut model = Model::<true, 1>::tb_model_with_state_centres(
-            array![[1.7]],
-            array![[0.13], [0.60]],
-            None,
-        )
-        .unwrap();
+        let mut model =
+            Model::<true, 1>::from_state_centres(array![[1.7]], array![[0.13], [0.60]], None)
+                .unwrap();
         let hopping = Complex::new(0.7, 0.2);
         model.ham[[0, 0, 0]] = Complex::new(0.4, 0.0);
         model.ham[[0, 1, 1]] = Complex::new(-0.4, 0.0);
@@ -214,7 +212,7 @@ mod state_centre_tests {
     }
 }
 
-/// Trait for computing Berry-phase, Berry curvature, and Wannier centre
+/// Compute Berry-phase, Berry curvature, and Wannier centre
 /// quantities via the Wilson loop method.
 ///
 /// All methods return `Result`. Selected bands must be nonempty, distinct and
@@ -225,7 +223,7 @@ mod state_centre_tests {
 ///
 /// Phases are in radians, with convention `-arg(W)` (not divided by `2*pi`).
 /// Batch and Wannier results keep the historical axis order `(n_occ, n_loop)`.
-pub trait Berry {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Compute the Berry phase (Wannier centres) along a closed k-space loop
     /// using Wilson loops.
     ///
@@ -250,106 +248,7 @@ pub trait Berry {
     ///
     /// Returns errors for invalid models, bands or loops, singular/nonfinite
     /// overlaps, and Hamiltonian, SVD or Wilson eigensolver failures.
-    fn berry_loop<S>(&self, kvec: &ArrayBase<S, Ix2>, occ: &[usize]) -> Result<Array1<f64>>
-    where
-        S: Data<Elem = f64>;
-
-    /// Compute the Berry phase along a closed loop without SVD orthonormalization,
-    /// using the determinant instead.
-    ///
-    /// This captures the total Berry phase of all occupied bands.
-    ///
-    /// Returns the total phase in radians.
-    ///
-    /// # Errors
-    ///
-    /// Returns errors for invalid models, bands or loops, a zero/nonfinite
-    /// determinant (including underflow), and linear algebra failures.
-    fn berry_loop_det<S>(&self, kvec: &ArrayBase<S, Ix2>, occ: &[usize]) -> Result<f64>
-    where
-        S: Data<Elem = f64>;
-
-    /// Compute the Berry curvature (flux) on a 2D k-mesh using Wilson loops.
-    ///
-    /// # Parameters
-    ///
-    /// - `occ`: occupied band indices.
-    /// - `k_start`: starting k-point.
-    /// - `dir_1`: first reciprocal lattice direction.
-    /// - `dir_2`: second reciprocal lattice direction.
-    /// - `nk1`, `nk2`: number of k-points in each direction.
-    ///
-    /// # Returns
-    ///
-    /// An `Array3<f64>` of shape `(nk1, nk2, n_occ)` containing the Berry flux
-    /// through each plaquette, in radians. Plaquette order is start, +dir_1,
-    /// +dir_1+dir_2, +dir_2, start; directions span the full sampled region.
-    ///
-    /// This method uses Wilson loops (high accuracy, fast convergence) but
-    /// requires an isolated selected band subspace.
-    ///
-    /// # Errors
-    /// Requires finite, correctly sized vectors and `nk1, nk2 >= 1`.
-    /// Rejects overflowing grid sizes and propagates [`Self::berry_loop`] errors.
-    fn berry_flux(
-        &self,
-        occ: &[usize],
-        k_start: &Array1<f64>,
-        dir_1: &Array1<f64>,
-        dir_2: &Array1<f64>,
-        nk1: usize,
-        nk2: usize,
-    ) -> Result<Array3<f64>>;
-
-    /// Compute Berry phases along closed k-space loops.
-    ///
-    /// Each slice `kvec[i, :, :]` defines one loop.
-    ///
-    /// # Returns
-    ///
-    /// An `Array2<f64>` of shape `(n_occ, n_loop)`. Each column contains
-    /// the independently sorted phases in radians; no branch tracking is done.
-    /// Zero loops return `(n_occ, 0)` after validating model, bands and loop shape.
-    ///
-    /// # Errors
-    /// Propagates [`Self::berry_loop`] errors; rejects overflowing output sizes.
-    fn berry_phase(&self, occ: &[usize], kvec: &Array3<f64>) -> Result<Array2<f64>>;
-
-    /// Compute hybrid Wannier centres via Wilson loops.
-    ///
-    /// The Wilson loop is taken along `dir_2` (the integration direction),
-    /// while `dir_1` is the transverse direction that is sampled.
-    ///
-    /// # Parameters
-    ///
-    /// - `occ`: occupied band indices.
-    /// - `k_start`: origin of the 2D k-mesh.
-    /// - `dir_1`: transverse direction (sampled at `nk1` points).
-    /// - `dir_2`: integration direction (`nk2` points per loop).
-    ///
-    /// # Returns
-    ///
-    /// An `Array2<f64>` of shape `(n_occ, nk1)` with independently sorted
-    /// phases in radians. Divide by `2*pi` for centres in lattice units.
-    /// Both directions include their endpoints. No branch tracking is done.
-    ///
-    /// # Errors
-    /// Requires finite, correctly sized vectors, `nk1, nk2 >= 2` and an
-    /// integer reciprocal `dir_2` within the loop-closure tolerance. Rejects
-    /// overflowing grids and propagates [`Self::berry_phase`] errors.
-    fn wannier_centre(
-        &self,
-        occ: &[usize],
-        k_start: &Array1<f64>,
-        dir_1: &Array1<f64>,
-        dir_2: &Array1<f64>,
-        nk1: usize,
-        nk2: usize,
-    ) -> Result<Array2<f64>>;
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, DIM, R> {
-    fn berry_loop<S>(&self, kvec: &ArrayBase<S, Ix2>, occ: &[usize]) -> Result<Array1<f64>>
+    pub fn berry_loop<S>(&self, kvec: &ArrayBase<S, Ix2>, occ: &[usize]) -> Result<Array1<f64>>
     where
         S: Data<Elem = f64>,
     {
@@ -380,7 +279,18 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
         Ok(result.mapv(|x| -x.arg()))
     }
 
-    fn berry_loop_det<S>(&self, kvec: &ArrayBase<S, Ix2>, occ: &[usize]) -> Result<f64>
+    /// Compute the Berry phase along a closed loop without SVD orthonormalization,
+    /// using the determinant instead.
+    ///
+    /// This captures the total Berry phase of all occupied bands.
+    ///
+    /// Returns the total phase in radians.
+    ///
+    /// # Errors
+    ///
+    /// Returns errors for invalid models, bands or loops, a zero/nonfinite
+    /// determinant (including underflow), and linear algebra failures.
+    pub fn berry_loop_det<S>(&self, kvec: &ArrayBase<S, Ix2>, occ: &[usize]) -> Result<f64>
     where
         S: Data<Elem = f64>,
     {
@@ -402,7 +312,29 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
         Ok(-determinant.arg())
     }
 
-    fn berry_flux(
+    /// Compute the Berry curvature (flux) on a 2D k-mesh using Wilson loops.
+    ///
+    /// # Parameters
+    ///
+    /// - `occ`: occupied band indices.
+    /// - `k_start`: starting k-point.
+    /// - `dir_1`: first reciprocal lattice direction.
+    /// - `dir_2`: second reciprocal lattice direction.
+    /// - `nk1`, `nk2`: number of k-points in each direction.
+    ///
+    /// # Returns
+    ///
+    /// An `Array3<f64>` of shape `(nk1, nk2, n_occ)` containing the Berry flux
+    /// through each plaquette, in radians. Plaquette order is start, +dir_1,
+    /// +dir_1+dir_2, +dir_2, start; directions span the full sampled region.
+    ///
+    /// This method uses Wilson loops (high accuracy, fast convergence) but
+    /// requires an isolated selected band subspace.
+    ///
+    /// # Errors
+    /// Requires finite, correctly sized vectors and `nk1, nk2 >= 1`.
+    /// Rejects overflowing grid sizes and propagates [`Self::berry_loop`] errors.
+    pub fn berry_flux(
         &self,
         occ: &[usize],
         k_start: &Array1<f64>,
@@ -417,8 +349,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
                 "berry_flux requires nk1 and nk2 >= 1".into(),
             ));
         }
-        check_array_size(&[nk1, nk2, 5, DIM], size_of::<f64>())?;
-        check_array_size(&[nk1, nk2, occ.len()], size_of::<f64>())?;
+        check_array_size::<f64>(&[nk1, nk2, 5, DIM])?;
+        check_array_size::<f64>(&[nk1, nk2, occ.len()])?;
         // Construct plaquette loops
         let mut k_loop = Array3::<f64>::zeros((nk1 * nk2, 5, self.dim_r()));
         for i in 0..nk1 {
@@ -450,7 +382,19 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
         )?)
     }
 
-    fn berry_phase(&self, occ: &[usize], kvec: &Array3<f64>) -> Result<Array2<f64>> {
+    /// Compute Berry phases along closed k-space loops.
+    ///
+    /// Each slice `kvec[i, :, :]` defines one loop.
+    ///
+    /// # Returns
+    ///
+    /// An `Array2<f64>` of shape `(n_occ, n_loop)`. Each column contains
+    /// the independently sorted phases in radians; no branch tracking is done.
+    /// Zero loops return `(n_occ, 0)` after validating model, bands and loop shape.
+    ///
+    /// # Errors
+    /// Propagates [`Self::berry_loop`] errors; rejects overflowing output sizes.
+    pub fn berry_phase(&self, occ: &[usize], kvec: &Array3<f64>) -> Result<Array2<f64>> {
         let nk1 = kvec.shape()[0];
         let nocc = occ.len();
         self.validate()?;
@@ -466,7 +410,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
                 "Berry loops require at least two k-points".into(),
             ));
         }
-        check_array_size(&[nk1, nocc], size_of::<f64>())?;
+        check_array_size::<f64>(&[nk1, nocc])?;
         let phases: Result<Vec<_>> = kvec
             .outer_iter()
             .into_par_iter()
@@ -482,7 +426,29 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
         )
     }
 
-    fn wannier_centre(
+    /// Compute hybrid Wannier centres via Wilson loops.
+    ///
+    /// The Wilson loop is taken along `dir_2` (the integration direction),
+    /// while `dir_1` is the transverse direction that is sampled.
+    ///
+    /// # Parameters
+    ///
+    /// - `occ`: occupied band indices.
+    /// - `k_start`: origin of the 2D k-mesh.
+    /// - `dir_1`: transverse direction (sampled at `nk1` points).
+    /// - `dir_2`: integration direction (`nk2` points per loop).
+    ///
+    /// # Returns
+    ///
+    /// An `Array2<f64>` of shape `(n_occ, nk1)` with independently sorted
+    /// phases in radians. Divide by `2*pi` for centres in lattice units.
+    /// Both directions include their endpoints. No branch tracking is done.
+    ///
+    /// # Errors
+    /// Requires finite, correctly sized vectors, `nk1, nk2 >= 2` and an
+    /// integer reciprocal `dir_2` within the loop-closure tolerance. Rejects
+    /// overflowing grids and propagates [`Self::berry_phase`] errors.
+    pub fn wannier_centre(
         &self,
         occ: &[usize],
         k_start: &Array1<f64>,
@@ -498,8 +464,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
             ));
         }
         check_loop_closure(dir_2)?;
-        check_array_size(&[nk1, nk2, DIM], size_of::<f64>())?;
-        check_array_size(&[nk1, occ.len()], size_of::<f64>())?;
+        check_array_size::<f64>(&[nk1, nk2, DIM])?;
+        check_array_size::<f64>(&[nk1, occ.len()])?;
         let mut kvec = Array3::zeros((nk1, nk2, self.dim_r()));
         for i in 0..nk1 {
             for j in 0..nk2 {
@@ -512,15 +478,6 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Berry for Model<SPIN, D
         }
         self.berry_phase(occ, &kvec)
     }
-}
-
-fn check_array_size(shape: &[usize], element_size: usize) -> Result<()> {
-    shape
-        .iter()
-        .try_fold(element_size, |bytes, &length| bytes.checked_mul(length))
-        .filter(|&bytes| bytes <= isize::MAX as usize)
-        .ok_or_else(|| TbError::Other("Berry array size exceeds the addressable range".into()))?;
-    Ok(())
 }
 
 fn check_loop_closure(displacement: &Array1<f64>) -> Result<()> {
@@ -609,9 +566,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         check_loop_closure(&diff)?;
         self.validate_berry_bands(occ)?;
         let n_occ = occ.len();
-        check_array_size(&[n_k, self.nsta(), self.nsta()], size_of::<Complex<f64>>())?;
-        check_array_size(&[n_k - 1, n_occ, n_occ], size_of::<Complex<f64>>())?;
-        let (_, mut evec) = self.solve_all(kvec)?;
+        check_array_size::<Complex<f64>>(&[n_k, self.nsta(), self.nsta()])?;
+        check_array_size::<Complex<f64>>(&[n_k - 1, n_occ, n_occ])?;
+        let mut evec = self.eigenpairs(on(kvec))?.vectors;
         // Row kets acquire the sewing phase of each state's own centre.
         let phases = Array1::from_shape_fn(self.nsta(), |basis| {
             let angle = -2.0 * PI * diff.dot(&self.orb.row(basis));

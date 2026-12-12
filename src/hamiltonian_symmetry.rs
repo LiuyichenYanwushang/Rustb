@@ -58,7 +58,7 @@
 //!     AtomType::Si,
 //!     [OrbitalId::new(0)],
 //! )];
-//! let model = Model::<false, 3>::tb_model(
+//! let model = Model::<false, 3>::new(
 //!     Array2::eye(3),
 //!     array![[0.0, 0.0, 0.0]],
 //!     Some(atoms),
@@ -96,8 +96,8 @@
 use crate::atom_struct::OrbProj;
 
 use crate::crystal_symmetry::{
-    CrystalSymmetry, CrystalSymmetryDataset, CrystalSymmetryOperation, MagneticCrystalSymmetry,
-    MagneticGroupType, SymmetryParameters, convert_magnetic_type, cry_lattice, matrix3,
+    CrystalSymmetryDataset, CrystalSymmetryOperation, MagneticCrystalSymmetry, MagneticGroupType,
+    SymmetryParameters, convert_magnetic_type, cry_lattice, matrix3,
 };
 use crate::error::{Result, TbError};
 use crate::model::{Model, RMatrixData};
@@ -2990,8 +2990,8 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     /// This method never mutates `self`. The target must be a complete
     /// [`MagneticCrystalSymmetry`] expressed in the current Model's fractional
     /// basis, normally obtained from
-    /// [`CrystalSymmetry::magnetic_crystal_symmetry_from_atoms`] or
-    /// [`CrystalSymmetry::magnetic_crystal_symmetry`]. Before changing a matrix
+    /// [`Model::magnetic_crystal_symmetry_from_atoms`] or
+    /// [`Model::magnetic_crystal_symmetry`]. Before changing a matrix
     /// element, the implementation verifies that:
     ///
     /// 1. every target operation belongs to the current Atom-derived magnetic
@@ -3472,7 +3472,7 @@ mod tests {
     }
 
     fn scalar_cubic() -> Model<false, 3, NoRMatrix> {
-        Model::tb_model(
+        Model::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -3485,7 +3485,7 @@ mod tests {
     }
 
     fn spinful_cubic() -> Model<true, 3, NoRMatrix> {
-        Model::tb_model(
+        Model::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -3498,7 +3498,7 @@ mod tests {
     }
 
     fn spinful_half_translation_model() -> Model<true, 3, NoRMatrix> {
-        Model::tb_model(
+        Model::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
             Some(vec![
@@ -3515,7 +3515,7 @@ mod tests {
         let orbitals = (0..projections.len())
             .map(OrbitalId::new)
             .collect::<Vec<_>>();
-        let mut model = Model::tb_model(
+        let mut model = Model::new(
             Array2::eye(3),
             Array2::zeros((projections.len(), 3)),
             Some(vec![Atom::with_orbitals(
@@ -3558,7 +3558,7 @@ mod tests {
     }
 
     fn half_translation_model(intracell: f64, intercell: f64) -> Model<false, 3, NoRMatrix> {
-        let mut model: Model<false, 3, NoRMatrix> = Model::tb_model(
+        let mut model: Model<false, 3, NoRMatrix> = Model::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
             Some(vec![
@@ -3567,8 +3567,12 @@ mod tests {
             ]),
         )
         .unwrap();
-        model.set_hop(intracell, 0, 1, &array![0_isize, 0, 0], None);
-        model.set_hop(intercell, 1, 0, &array![1_isize, 0, 0], None);
+        model
+            .set_hop(intracell, 0, 1, &array![0_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(intercell, 1, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
         model
     }
 
@@ -3649,7 +3653,7 @@ mod tests {
                 ),
             ),
         ] {
-            let model: Model<false, 3, NoRMatrix> = Model::tb_model(
+            let model: Model<false, 3, NoRMatrix> = Model::new(
                 Array2::eye(3),
                 array![[0.0, 0.0, 0.0], [target_x, 0.0, 0.0]],
                 Some(vec![
@@ -3725,10 +3729,16 @@ mod tests {
     #[test]
     fn anisotropic_hopping_reduces_cubic_structure_to_orthorhombic_grey_group() {
         let mut model = scalar_cubic();
-        model.set_hop(1.0_f64, 0, 0, &array![1_isize, 0, 0], None);
-        model.set_hop(2.0_f64, 0, 0, &array![0_isize, 1, 0], None);
-        model.set_hop(3.0_f64, 0, 0, &array![0_isize, 0, 1], None);
-        model.set_onsite(&array![1e12], None);
+        model
+            .set_hop(1.0_f64, 0, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(2.0_f64, 0, 0, &array![0_isize, 1, 0], None)
+            .unwrap();
+        model
+            .set_hop(3.0_f64, 0, 0, &array![0_isize, 0, 1], None)
+            .unwrap();
+        model.set_onsite(&array![1e12], None).unwrap();
 
         let report = model
             .check_hamiltonian_symmetry(
@@ -3752,13 +3762,15 @@ mod tests {
     #[test]
     fn complex_directed_hopping_breaks_pure_time_reversal() {
         let mut model = scalar_cubic();
-        model.set_hop(
-            Complex64::new(1.0, 0.25),
-            0,
-            0,
-            &array![1_isize, 0, 0],
-            None,
-        );
+        model
+            .set_hop(
+                Complex64::new(1.0, 0.25),
+                0,
+                0,
+                &array![1_isize, 0, 0],
+                None,
+            )
+            .unwrap();
         let report = model
             .check_hamiltonian_symmetry(
                 &ScalarSiteBasis::default(),
@@ -3790,7 +3802,9 @@ mod tests {
     #[test]
     fn spinful_zeeman_term_is_classified_as_a_reduced_magnetic_group() {
         let mut model = spinful_cubic();
-        model.set_hop(0.4_f64, 0, 0, &array![0_isize, 0, 0], SpinDirection::Z);
+        model
+            .set_hop(0.4_f64, 0, 0, &array![0_isize, 0, 0], SpinDirection::Z)
+            .unwrap();
         let report = model
             .check_hamiltonian_symmetry(
                 &ScalarSiteBasis::default(),
@@ -3939,8 +3953,12 @@ mod tests {
     fn orbital_cell_representatives_change_sectors_not_physical_symmetry() {
         let mut model = half_translation_model(0.0, 0.0);
         model.orb[[1, 0]] = 1.5;
-        model.set_hop(1.0_f64, 0, 1, &array![-1_isize, 0, 0], None);
-        model.set_hop(1.0_f64, 0, 1, &array![-2_isize, 0, 0], None);
+        model
+            .set_hop(1.0_f64, 0, 1, &array![-1_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(1.0_f64, 0, 1, &array![-2_isize, 0, 0], None)
+            .unwrap();
 
         let operation = identity_half_translation(false);
         let action = ScalarSiteBasis
@@ -4091,10 +4109,10 @@ mod tests {
         }
 
         // Lx/Ly and Lz must use the same normalization.  Exponentiate the
-        // public Model::orb_angular() generator and compare its C4x action
+        // public Model::orbital_angular() generator and compare its C4x action
         // against the independently reconstructed real harmonics.
         let model = atomic_orbital_cubic::<false>(&PURE_REAL_ORBITALS);
-        let angular = model.orb_angular().unwrap();
+        let angular = model.orbital_angular().unwrap();
         let lx = angular.index_axis(Axis(0), 0).to_owned();
         let generator = lx.mapv(|value| Complex64::new(0.0, -angle) * value);
         let identity = Array2::from_diag(&ndarray::Array1::from_elem(
@@ -4303,7 +4321,7 @@ mod tests {
     #[test]
     fn orbital_only_model_is_rejected_at_the_hamiltonian_symmetry_boundary() {
         let model: Model<false, 3, NoRMatrix> =
-            Model::tb_model(Array2::eye(3), array![[0.0, 0.0, 0.0]], None).unwrap();
+            Model::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], None).unwrap();
         let error = model
             .check_hamiltonian_symmetry(&ScalarSiteBasis, &HamiltonianSymmetryRequest::default())
             .unwrap_err();
@@ -4313,9 +4331,15 @@ mod tests {
     #[test]
     fn forced_cubic_symmetrization_averages_axes_and_is_idempotent() {
         let mut model = scalar_cubic();
-        model.set_hop(1.0_f64, 0, 0, &array![1_isize, 0, 0], None);
-        model.set_hop(2.0_f64, 0, 0, &array![0_isize, 1, 0], None);
-        model.set_hop(3.0_f64, 0, 0, &array![0_isize, 0, 1], None);
+        model
+            .set_hop(1.0_f64, 0, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(2.0_f64, 0, 0, &array![0_isize, 1, 0], None)
+            .unwrap();
+        model
+            .set_hop(3.0_f64, 0, 0, &array![0_isize, 0, 1], None)
+            .unwrap();
         let original = model.clone();
         let target = model
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
@@ -4364,9 +4388,15 @@ mod tests {
     #[test]
     fn parallel_symmetry_analysis_and_projection_are_bitwise_deterministic() {
         let mut model = scalar_cubic();
-        model.set_hop(1.0_f64, 0, 0, &array![1_isize, 0, 0], None);
-        model.set_hop(2.0_f64, 0, 0, &array![0_isize, 1, 0], None);
-        model.set_hop(3.0_f64, 0, 0, &array![0_isize, 0, 1], None);
+        model
+            .set_hop(1.0_f64, 0, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
+        model
+            .set_hop(2.0_f64, 0, 0, &array![0_isize, 1, 0], None)
+            .unwrap();
+        model
+            .set_hop(3.0_f64, 0, 0, &array![0_isize, 0, 1], None)
+            .unwrap();
         let target = model
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
             .unwrap();
@@ -4417,13 +4447,15 @@ mod tests {
     #[test]
     fn forced_grey_symmetrization_removes_time_reversal_breaking_terms() {
         let mut spinless = scalar_cubic();
-        spinless.set_hop(
-            Complex64::new(1.0, 0.25),
-            0,
-            0,
-            &array![1_isize, 0, 0],
-            None,
-        );
+        spinless
+            .set_hop(
+                Complex64::new(1.0, 0.25),
+                0,
+                0,
+                &array![1_isize, 0, 0],
+                None,
+            )
+            .unwrap();
         let target = spinless
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
             .unwrap();
@@ -4437,7 +4469,9 @@ mod tests {
         assert!(spinless.ham.iter().all(|value| value.im.abs() < 1e-12));
 
         let mut spinful = spinful_cubic();
-        spinful.set_hop(0.4_f64, 0, 0, &array![0_isize, 0, 0], SpinDirection::Z);
+        spinful
+            .set_hop(0.4_f64, 0, 0, &array![0_isize, 0, 0], SpinDirection::Z)
+            .unwrap();
         let target = spinful
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
             .unwrap();
@@ -4454,8 +4488,12 @@ mod tests {
     #[test]
     fn staggered_zeeman_order_is_identified_as_type_iv() {
         let mut model = spinful_half_translation_model();
-        model.set_hop(0.4_f64, 0, 0, &array![0_isize, 0, 0], SpinDirection::Z);
-        model.set_hop(-0.4_f64, 1, 1, &array![0_isize, 0, 0], SpinDirection::Z);
+        model
+            .set_hop(0.4_f64, 0, 0, &array![0_isize, 0, 0], SpinDirection::Z)
+            .unwrap();
+        model
+            .set_hop(-0.4_f64, 1, 1, &array![0_isize, 0, 0], SpinDirection::Z)
+            .unwrap();
         let report = model
             .check_hamiltonian_symmetry(&ScalarSiteBasis, &HamiltonianSymmetryRequest::default())
             .unwrap();
@@ -4498,7 +4536,7 @@ mod tests {
 
     #[test]
     fn symmetrization_zeros_scalar_position_under_cubic_inversion() {
-        let mut model: Model<false, 3, HasRMatrix> = Model::tb_model(
+        let mut model: Model<false, 3, HasRMatrix> = Model::new(
             Array2::eye(3),
             array![[0.03, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -4508,7 +4546,9 @@ mod tests {
             )]),
         )
         .unwrap();
-        model.set_hop(3.0_f64, 0, 0, &array![1_isize, 0, 0], None);
+        model
+            .set_hop(3.0_f64, 0, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
         let mut rmatrix = Array4::zeros((model.hamR.nrows(), 3, 1, 1));
         for index in 0..model.hamR.nrows() {
             if (0..3).all(|axis| model.hamR[[index, axis]].abs() == [1, 0, 0][axis]) {
@@ -4573,7 +4613,7 @@ mod tests {
 
     #[test]
     fn position_covariance_includes_fractional_translation_and_cell_offset() {
-        let mut model = Model::<false, 3, HasRMatrix>::tb_model(
+        let mut model = Model::<false, 3, HasRMatrix>::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
             None,
@@ -4631,7 +4671,7 @@ mod tests {
         let up = array![[0.0, 0.0, 0.0]];
         let down = array![[1.0, 0.0, 0.0]];
         let centres = concatenate(Axis(0), &[up.view(), down.view()]).unwrap();
-        let model = Model::<true, 3, NoRMatrix>::tb_model_with_state_centres(
+        let model = Model::<true, 3, NoRMatrix>::from_state_centres(
             Array2::eye(3),
             centres,
             Some(vec![Atom::with_orbitals(
@@ -4711,7 +4751,7 @@ mod tests {
         let up = array![[0.1, 0.0, 0.0], [0.6, 0.0, 0.0]];
         let down = array![[0.25, 0.0, 0.0], [0.5, 0.0, 0.0]];
         let centres = concatenate(Axis(0), &[up.view(), down.view()]).unwrap();
-        let model = Model::<true, 3, NoRMatrix>::tb_model_with_state_centres(
+        let model = Model::<true, 3, NoRMatrix>::from_state_centres(
             Array2::eye(3),
             centres,
             Some(vec![
@@ -4761,7 +4801,7 @@ mod tests {
     }
     #[test]
     fn synchronize_position_centres_preserves_cell_and_checks_both_spin_blocks() {
-        let mut model = Model::<true, 3, HasRMatrix>::tb_model(
+        let mut model = Model::<true, 3, HasRMatrix>::new(
             array![[2.0, 0.5, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
             array![[0.0, 0.0, 0.0]],
             None,
@@ -4795,7 +4835,7 @@ mod tests {
 
     #[test]
     fn position_projection_preserves_an_identity_block() {
-        let mut model: Model<false, 3, HasRMatrix> = Model::tb_model(
+        let mut model: Model<false, 3, HasRMatrix> = Model::new(
             Array2::eye(3),
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -4805,7 +4845,9 @@ mod tests {
             )]),
         )
         .unwrap();
-        model.set_hop(3.0_f64, 0, 0, &array![1_isize, 0, 0], None);
+        model
+            .set_hop(3.0_f64, 0, 0, &array![1_isize, 0, 0], None)
+            .unwrap();
         let mut rmatrix = Array4::zeros((model.hamR.nrows(), 3, 1, 1));
         for index in 0..model.hamR.nrows() {
             if (0..3).all(|axis| model.hamR[[index, axis]].abs() == [1, 0, 0][axis]) {
@@ -4840,7 +4882,7 @@ mod tests {
         let target = scalar_cubic()
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
             .unwrap();
-        let model: Model<false, 3, NoRMatrix> = Model::tb_model(
+        let model: Model<false, 3, NoRMatrix> = Model::new(
             array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
             array![[0.0, 0.0, 0.0]],
             Some(vec![Atom::with_orbitals(

@@ -1,10 +1,10 @@
 //! Fermi surface visualization using marching squares (2D) and marching
 //! tetrahedra (3D).
 //!
-//! Provides two traits:
-//! - [`FermiSurface`]: 2D contour / 3D isosurface of E(k) = E_F
-//! - [`FermiSurfacePlane`]: 2D Fermi surface slice on a specified k‑plane
-//!   (3D models only)
+//! - [`Model::show_fermi_surface`] plots the 2D contour or 3D isosurface of
+//!   `E(k) = E_F` on a [`KMesh`].
+//! - [`Model::show_fermi_surface_plane`] plots a 3D model on a [`KPlane`].
+//! - [`Model::write_bxsf`] and [`write_spin_frmsf`] export 3D band grids.
 //!
 //! The underlying algorithms are classical isosurface extraction methods:
 //!
@@ -27,43 +27,35 @@
 //! # Examples
 //!
 //! ```no_run
-//! use ndarray::{arr1, arr2, array, Array2};
+//! use ndarray::{arr2, array, Array2};
 //! use Rustb::*;
 //!
 //! # fn main() -> Result<()> {
 //! // 2D: marching squares, written to a PDF.
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut graphene = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut graphene = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     graphene.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     graphene.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
-//! graphene.show_fermi_surface(&arr1(&[101usize, 101]), 0.0, "graphene_fs")?;
+//! graphene.show_fermi_surface(&KMesh::new([101, 101])?, 0.5, "graphene_fs")?;
 //!
-//! // 3D: marching tetrahedra and BXSF export for FermiSurfer.
-//! let cubic = Model::<false, 3>::tb_model(
-//!     Array2::eye(3),
-//!     array![[0.0, 0.0, 0.0]],
-//!     None,
-//! )?;
+//! // 3D: BXSF export for FermiSurfer.
+//! let mut cubic = Model::<false, 3>::new(Array2::eye(3), array![[0.0, 0.0, 0.0]], None)?;
+//! for r in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+//!     cubic.add_hop(-1.0, 0, 0, &ndarray::arr1(&r), None)?;
+//! }
 //! cubic.write_bxsf(&[51, 51, 51], 0.0, "cubic_fs")?;
 //!
 //! // A 2D slice of the 3D Brillouin zone at k_z = 0.
-//! let origin = arr1(&[0.0, 0.0, 0.0]);
-//! let v1 = arr1(&[1.0, 0.0, 0.0]);
-//! let v2 = arr1(&[0.0, 1.0, 0.0]);
-//! cubic.show_fermi_surface_plane(&origin, &v1, &v2, 101, 101, 0.0, "cubic_kz0")?;
+//! let plane = KPlane::new([0.0; 3], [1., 0., 0.], [0., 1., 0.], [101, 101])?;
+//! cubic.show_fermi_surface_plane(&plane, 0.0, "cubic_kz0")?;
 //! # Ok(())
 //! # }
 //! ```
 
-use crate::Model;
-
-use crate::RMatrixData;
 use crate::error::{Result, TbError};
-use crate::kplane::gen_kplane;
-use crate::kpoints::gen_kmesh;
-use crate::solve_ham::Solve;
+use crate::{KMesh, KPlane, Model, RMatrixData, Solve, on};
 use ndarray::prelude::*;
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -103,8 +95,8 @@ const MS_EDGES: [[i8; 5]; 16] = [
 /// Returns a list of segments.  Each segment is a pair of k‑points (in the
 /// same coordinate system as the input `kvec`).
 fn marching_squares_2d(
-    energy: &Array2<f64>, // shape (n2, n1) — row-major
-    kvec: &Array2<f64>,   // shape (n1*n2, dim)
+    energy: ArrayView1<'_, f64>, // k-point order, n1 fastest
+    kvec: &Array2<f64>,          // shape (n1*n2, dim)
     n1: usize,
     n2: usize,
     e_fermi: f64,
@@ -118,10 +110,10 @@ fn marching_squares_2d(
             let idx11 = (i + 1) + (j + 1) * n1;
             let idx01 = i + (j + 1) * n1;
 
-            let e00 = energy[[j, i]];
-            let e10 = energy[[j, i + 1]];
-            let e11 = energy[[j + 1, i + 1]];
-            let e01 = energy[[j + 1, i]];
+            let e00 = energy[idx00];
+            let e10 = energy[idx10];
+            let e11 = energy[idx11];
+            let e01 = energy[idx01];
 
             let case = ((e00 >= e_fermi) as usize)
                 | (((e10 >= e_fermi) as usize) << 1)
@@ -244,8 +236,8 @@ const CUBE_CORNERS: [(usize, usize, usize); 8] = [
 ///
 /// Returns a list of triangles, each as a triple of k‑points.
 fn marching_tetrahedra_3d(
-    energy: &Array3<f64>, // shape (n3, n2, n1)
-    kvec: &Array2<f64>,   // shape (n1*n2*n3, dim)
+    energy: ArrayView1<'_, f64>, // k-point order, n1 fastest
+    kvec: &Array2<f64>,          // shape (n1*n2*n3, dim)
     n1: usize,
     n2: usize,
     n3: usize,
@@ -263,8 +255,8 @@ fn marching_tetrahedra_3d(
                     let ci = i + di;
                     let cj = j + dj;
                     let ck = k + dk;
-                    corner_val[c] = energy[[ck, cj, ci]];
                     corner_idx[c] = ci + cj * n1 + ck * (n1 * n2);
+                    corner_val[c] = energy[corner_idx[c]];
                 }
 
                 // Process each of the 5 tetrahedra
@@ -325,16 +317,12 @@ fn tet_interp(
 
 /// Plot 2D Fermi surface segments to a PDF file using gnuplot.
 ///
-/// All segments from all bands are drawn on the same figure.  The first two
-/// components of each k‑point are used as (x, y) coordinates.
+/// All bands use the same two fractional coordinate axes.
 fn render_fermi_2d(
     all_segments: &[Vec<(Array1<f64>, Array1<f64>)>],
     name: &str,
-    x_label: &str,
-    y_label: &str,
+    [x, y]: [usize; 2],
 ) -> Result<()> {
-    fs::create_dir_all(name)?;
-
     // Check if there are any segments to plot
     let has_segments = all_segments.iter().any(|s| !s.is_empty());
     if !has_segments {
@@ -345,8 +333,9 @@ fn render_fermi_2d(
 
     let mut fg = Figure::new();
     let axes = fg.axes2d();
-    axes.set_x_label(x_label, &[Font("Times New Roman", 18.0)]);
-    axes.set_y_label(y_label, &[Font("Times New Roman", 18.0)]);
+    let labels = ["k_x", "k_y", "k_z"];
+    axes.set_x_label(labels[x], &[Font("Times New Roman", 18.0)]);
+    axes.set_y_label(labels[y], &[Font("Times New Roman", 18.0)]);
     axes.set_x_range(gnuplot::AutoOption::Auto, gnuplot::AutoOption::Auto);
     axes.set_y_range(gnuplot::AutoOption::Auto, gnuplot::AutoOption::Auto);
 
@@ -362,21 +351,19 @@ fn render_fermi_2d(
         let mut xs = Vec::new();
         let mut ys = Vec::new();
         for (p1, p2) in segments {
-            xs.push(p1[0]);
-            ys.push(p1[1]);
-            xs.push(p2[0]);
-            ys.push(p2[1]);
+            xs.push(p1[x]);
+            ys.push(p1[y]);
+            xs.push(p2[x]);
+            ys.push(p2[y]);
             xs.push(f64::NAN);
             ys.push(f64::NAN);
         }
         axes.lines(&xs, &ys, &[Color(color), LineStyle(Solid)]);
     }
 
-    let pdf_name = format!("{}/fermi_surface.pdf", name);
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show()
-        .map_err(|e| TbError::Other(format!("gnuplot error: {}", e)))?;
-    Ok(())
+    fs::create_dir_all(name)?;
+    fg.set_terminal("pdfcairo", "fermi_surface.pdf");
+    crate::plot::render(&fg, Command::new("gnuplot").current_dir(name))
 }
 
 /// Plot 3D Fermi surface triangles to a PDF file using gnuplot.
@@ -384,7 +371,6 @@ fn render_fermi_3d(triangles: &[[Array1<f64>; 3]], name: &str) -> Result<()> {
     fs::create_dir_all(name)?;
 
     let data_path = format!("{}/fermi_triangles.dat", name);
-    let pdf_path = format!("{}/fermi_surface.pdf", name);
 
     {
         // Buffer the many small per-vertex writes into large flushes.
@@ -398,26 +384,20 @@ fn render_fermi_3d(triangles: &[[Array1<f64>; 3]], name: &str) -> Result<()> {
         f.flush()?;
     }
 
-    let mut gnuplot = Command::new("gnuplot")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| TbError::Other(format!("Failed to launch gnuplot: {}", e)))?;
-
-    if let Some(stdin) = gnuplot.stdin.as_mut() {
-        writeln!(stdin, "set terminal pdfcairo").ok();
-        writeln!(stdin, "set output '{}'", pdf_path).ok();
-        writeln!(stdin, "set pm3d depthorder").ok();
-        writeln!(stdin, "set style fill transparent solid 0.5").ok();
-        writeln!(stdin, "set view 60, 30").ok();
-        writeln!(stdin, "set xlabel 'k_x' font 'Times New Roman,18'").ok();
-        writeln!(stdin, "set ylabel 'k_y' font 'Times New Roman,18'").ok();
-        writeln!(stdin, "set zlabel 'k_z' font 'Times New Roman,18'").ok();
-        writeln!(stdin, "splot '{}' with pm3d notitle", data_path).ok();
-    }
-
-    let status = gnuplot
-        .wait()
-        .map_err(|e| TbError::Other(format!("gnuplot failed: {}", e)))?;
+    // Each blank-line-delimited triple is a separate polygon. `with pm3d`
+    // would treat adjacent triples as grid scans and join unrelated pockets.
+    let status = Command::new("gnuplot")
+        .current_dir(name)
+        .arg("-e")
+        .arg(
+            "set terminal pdfcairo; set output 'fermi_surface.pdf'; \
+              set pm3d depthorder; set style fill transparent solid 0.5; set view 60, 30; \
+              set xlabel 'k_x' font 'Times New Roman,18'; \
+              set ylabel 'k_y' font 'Times New Roman,18'; \
+              set zlabel 'k_z' font 'Times New Roman,18'; \
+              splot 'fermi_triangles.dat' with polygons fillcolor palette notitle",
+        )
+        .status()?;
     if !status.success() {
         return Err(TbError::Other("gnuplot exited with error".into()));
     }
@@ -426,53 +406,7 @@ fn render_fermi_3d(triangles: &[[Array1<f64>; 3]], name: &str) -> Result<()> {
 
 // ── BXSF export (FermiSurfer / XCrySDen) ─────────────────────────────
 
-/// Trait for exporting band energies in BXSF format (XCrySDen / FermiSurfer).
-///
-/// # Overview
-///
-/// The [BXSF format](https://web.mit.edu/xcrysden_v1.5.60/www/XCRYSDEN/doc/XSF.html#bxsf)
-/// is an ASCII format that stores band energies `E_n(k)` on a uniform
-/// k‑mesh.  FermiSurfer and XCrySDen read this file and perform
-/// isosurface extraction (marching tetrahedra / ray‑casting) internally,
-/// supporting interactive rotation, zoom, slice planes, and high‑quality
-/// vector export — all without an external renderer on the Rust side.
-///
-/// Only implemented for 3D models (`DIM = 3`).  For 2D contour plots and
-/// the existing gnuplot‑based 3D triangle‑mesh output, use
-/// [`FermiSurface::show_fermi_surface`].
-///
-/// # Workflow
-///
-/// ```text
-///                  write_bxsf()          $ fermisurfer model.bxsf
-/// Model<SPIN,3,R> ────────────► .bxsf ─────────────────────────► interactive 3D view
-/// ```
-///
-/// # Examples
-///
-/// Write a BXSF file for a BCC model and open it in FermiSurfer:
-///
-/// ```no_run
-/// use ndarray::prelude::*;
-/// use num_complex::Complex;
-/// use Rustb::*;
-///
-/// let t = Complex::new(-1.0, 0.0);
-/// let lat = arr2(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-/// let orb = arr2(&[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]);
-/// let mut model = Model::<false, 3>::tb_model(lat, orb, None)?;
-/// for &(i, j, k) in &[
-///     (0, 0, 0), (-1, 0, 0), (0, -1, 0), (-1, -1, 0),
-///     (0, 0, -1), (-1, 0, -1), (0, -1, -1), (-1, -1, -1),
-/// ] {
-///     model.add_hop(t, 0, 1, &arr1(&[i, j, k]), None);
-/// }
-///
-/// model.write_bxsf(&[50, 50, 50], 0.0, "bcc")?;
-/// // Produces `bcc.bxsf` — open with:  $ fermisurfer bcc.bxsf
-/// # Ok::<(), Rustb::error::TbError>(())
-/// ```
-pub trait BxsfExport {
+impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     /// Write band energies on a k‑mesh to a BXSF file.
     ///
     /// # Arguments
@@ -481,144 +415,125 @@ pub trait BxsfExport {
     /// * `e_fermi` — Fermi energy in eV.
     /// * `filename` — Output path; `.bxsf` is appended automatically if not
     ///   already present.
-    fn write_bxsf(&self, k_mesh: &[usize; 3], e_fermi: f64, filename: &str) -> Result<()>;
-}
-
-impl<const SPIN: bool, R: RMatrixData> BxsfExport for Model<SPIN, 3, R> {
-    fn write_bxsf(&self, k_mesh: &[usize; 3], e_fermi: f64, filename: &str) -> Result<()> {
+    ///
+    /// Unlike FRMSF, BXSF stores the unshifted energies and a separate
+    /// Fermi-energy header. The last mesh axis varies fastest.
+    ///
+    /// # Workflow
+    ///
+    /// ```text
+    ///                  write_bxsf()          $ fermisurfer model.bxsf
+    /// Model<SPIN,3,R> ────────────► .bxsf ─────────────────────────► interactive 3D view
+    /// ```
+    ///
+    /// # Examples
+    ///
+    /// Write a BXSF file for a BCC model and open it in FermiSurfer:
+    ///
+    /// ```no_run
+    /// use ndarray::prelude::*;
+    /// use num_complex::Complex;
+    /// use Rustb::*;
+    ///
+    /// let t = Complex::new(-1.0, 0.0);
+    /// let lat = arr2(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    /// let orb = arr2(&[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]);
+    /// let mut model = Model::<false, 3>::new(lat, orb, None)?;
+    /// for &(i, j, k) in &[
+    ///     (0, 0, 0), (-1, 0, 0), (0, -1, 0), (-1, -1, 0),
+    ///     (0, 0, -1), (-1, 0, -1), (0, -1, -1), (-1, -1, -1),
+    /// ] {
+    ///     model.add_hop(t, 0, 1, &arr1(&[i, j, k]), None)?;
+    /// }
+    ///
+    /// model.write_bxsf(&[50, 50, 50], 0.0, "bcc")?;
+    /// // Produces `bcc.bxsf` — open with:  $ fermisurfer bcc.bxsf
+    /// # Ok::<(), Rustb::error::TbError>(())
+    /// ```
+    pub fn write_bxsf(&self, k_mesh: &[usize; 3], e_fermi: f64, filename: &str) -> Result<()> {
+        validate_output(e_fermi, filename)?;
         let [nx, ny, nz] = *k_mesh;
-        let nk = nx * ny * nz;
-
-        // 1. Reciprocal lattice (spanning vectors for the grid)
+        let mesh = KMesh::new(*k_mesh)?;
+        let eval = self.energies(on(&mesh).parallel())?;
+        let (nk, nsta) = eval.dim();
         let b = self.rec_lat()?;
+        if b.iter().chain(&eval).any(|x| !x.is_finite()) {
+            return Err(TbError::Other("nonfinite BXSF grid or energies".into()));
+        }
 
-        // 2. Generate k‑mesh and solve band energies
-        let kvec: Array2<f64> = gen_kmesh(&arr1(&[nx, ny, nz]))?;
-        let eval = self.solve_band_all_parallel(&kvec)?;
-        let nsta = self.nsta();
-
-        // 3. Build output path (auto-append .bxsf)
         let path = if filename.ends_with(".bxsf") {
             filename.to_owned()
         } else {
             format!("{filename}.bxsf")
         };
 
-        // 4. Build the whole file in one String buffer, then write it in a
-        //    single `fs::write` — the same bulk-write pattern as
-        //    `write_spin_frmsf` (format into memory, then one write_all).
-        use std::fmt::Write as _;
-        let mut out = String::with_capacity(1024 + nsta * nk * 20);
+        let mut out = BufWriter::with_capacity(1 << 20, fs::File::create(path)?);
+        writeln!(out, "BEGIN_INFO")?;
+        writeln!(out, "  # BXSF exported by Rustb")?;
+        writeln!(out, "  # Number of k-points: {nx}×{ny}×{nz} = {nk}")?;
+        writeln!(out, "  # Number of bands: {nsta}")?;
+        writeln!(out, "  Fermi Energy: {e_fermi:.12}")?;
+        writeln!(out, "END_INFO")?;
+        writeln!(out)?;
 
-        writeln!(out, "BEGIN_INFO").ok();
-        writeln!(out, "  # BXSF exported by Rustb").ok();
-        writeln!(out, "  # Number of k-points: {nx}×{ny}×{nz} = {nk}").ok();
-        writeln!(out, "  # Number of bands: {nsta}").ok();
-        writeln!(out, "  Fermi Energy: {e_fermi:.12}").ok();
-        writeln!(out, "END_INFO").ok();
-        writeln!(out).ok();
-
-        writeln!(out, "BEGIN_BLOCK_BANDGRID_3D").ok();
-        writeln!(out, "  band_energies").ok();
-        writeln!(out, "  BEGIN_BANDGRID_3D_band_energies").ok();
-        writeln!(out, "    {nsta}").ok();
-        writeln!(out, "    {nx} {ny} {nz}").ok();
-        writeln!(out, "    0.0 0.0 0.0").ok(); // origin = Γ point
-        writeln!(
-            out,
-            "    {:.10} {:.10} {:.10}",
-            b[[0, 0]],
-            b[[0, 1]],
-            b[[0, 2]]
-        )
-        .ok();
-        writeln!(
-            out,
-            "    {:.10} {:.10} {:.10}",
-            b[[1, 0]],
-            b[[1, 1]],
-            b[[1, 2]]
-        )
-        .ok();
-        writeln!(
-            out,
-            "    {:.10} {:.10} {:.10}",
-            b[[2, 0]],
-            b[[2, 1]],
-            b[[2, 2]]
-        )
-        .ok();
-
-        for ib in 0..nsta {
-            writeln!(out, "    BAND: {}", ib + 1).ok();
-            // gen_kmesh generates rows in ix-slowest, iz-fastest order,
-            // which matches XCrySDen's BXSF convention for each band.
-            let mut row = 0;
-            for _ix in 0..nx {
-                for _iy in 0..ny {
-                    for _iz in 0..nz {
-                        let e = eval[[row, ib]];
-                        row += 1;
-                        if _iz % 10 == 0 && _iz > 0 {
-                            out.push('\n');
-                        }
-                        write!(out, " {e:.10E}").ok();
-                    }
-                    out.push('\n');
-                }
-            }
-            out.push('\n');
+        writeln!(out, "BEGIN_BLOCK_BANDGRID_3D")?;
+        writeln!(out, "  band_energies")?;
+        writeln!(out, "  BEGIN_BANDGRID_3D_band_energies")?;
+        writeln!(out, "    {nsta}")?;
+        writeln!(out, "    {nx} {ny} {nz}")?;
+        writeln!(out, "    0.0 0.0 0.0")?; // origin = Γ point
+        for row in b.rows() {
+            writeln!(out, "    {:.10} {:.10} {:.10}", row[0], row[1], row[2])?;
         }
+        // KMesh rows are already in ix-slowest, iz-fastest BXSF order.
+        for (ib, band) in eval.columns().into_iter().enumerate() {
+            writeln!(out, "    BAND: {}", ib + 1)?;
+            for line in band.axis_chunks_iter(Axis(0), nz) {
+                for (iz, energy) in line.iter().enumerate() {
+                    if iz > 0 && iz % 10 == 0 {
+                        writeln!(out)?;
+                    }
+                    write!(out, " {energy:.10E}")?;
+                }
+                writeln!(out)?;
+            }
+            writeln!(out)?;
+        }
+        writeln!(out, "  END_BANDGRID_3D")?;
+        writeln!(out, "END_BLOCK_BANDGRID_3D")?;
 
-        writeln!(out, "  END_BANDGRID_3D").ok();
-        writeln!(out, "END_BLOCK_BANDGRID_3D").ok();
-
-        fs::write(&path, out.as_bytes())?;
+        out.flush()?;
         Ok(())
     }
 }
 
 // ── FRMSF spin-split export (FermiSurfer) ───────────────────────────
 
-/// Flatten band energies into FRMSF loop order.
-///
-/// FRMSF nest order (Fortran):
-/// `do ibnd; do ik1; do ik2; do ik3; write`
-/// i.e. `ibnd` outermost, `ik3` (z) fastest.
-///
-/// `gen_kmesh` generates rows in the same (ik1,ik2,ik3) order with ik3
-/// fastest, so for each band the eval rows are already in FRMSF order.
-fn frmsf_order(eval: &Array2<f64>, nk: &[usize; 3]) -> Vec<f64> {
-    let nk_total = nk[0] * nk[1] * nk[2];
-    let nbnd = eval.ncols();
-    let mut out = Vec::with_capacity(nk_total * nbnd);
-    for ib in 0..nbnd {
-        for row in 0..nk_total {
-            out.push(eval[[row, ib]]);
+// Stream both FRMSF blocks in groups of ten, without copying the band tables.
+fn write_frmsf_block(
+    file: &mut impl Write,
+    values: impl Iterator<Item = f64>,
+) -> std::io::Result<()> {
+    let mut column = 0;
+    for value in values {
+        write!(file, " {value:.10E}")?;
+        column += 1;
+        if column == 10 {
+            writeln!(file)?;
+            column = 0;
         }
     }
-    out
-}
-
-/// Build a text block in FRMSF format, 10 values per line, returned as a
-/// single String to avoid repeated system calls.
-fn format_frmsf_block(values: &[f64]) -> String {
-    let mut buf = String::with_capacity(values.len() * 15);
-    const COLS: usize = 10;
-    for (i, &v) in values.iter().enumerate() {
-        use std::fmt::Write;
-        write!(buf, " {v:.10E}").ok();
-        if (i + 1) % COLS == 0 {
-            buf.push('\n');
-        }
+    if column != 0 {
+        writeln!(file)?;
     }
-    if values.len() % COLS != 0 {
-        buf.push('\n');
-    }
-    buf
+    Ok(())
 }
 
 /// Write a spin-split Fermi surface in FRMSF format (FermiSurfer native input).
+///
+/// The energy block contains `E - e_fermi` (eV) with all up bands first,
+/// then all down bands. Each band follows the mesh with the last axis
+/// varying fastest. Both models must have the same lattice and band count.
 ///
 /// # Motivation
 ///
@@ -650,19 +565,19 @@ fn format_frmsf_block(values: &[f64]) -> String {
 /// use num_complex::Complex;
 /// use Rustb::*;
 ///
-/// let mut up = Model::<false, 3>::tb_model(
+/// let mut up = Model::<false, 3>::new(
 ///     arr2(&[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]),
 ///     arr2(&[[0.0,0.0,0.0]]),
 ///     None,
 /// )?;
-/// up.add_hop(Complex::new(-1.0, 0.0), 0, 0, &arr1(&[1,0,0]), None);
+/// up.add_hop(Complex::new(-1.0, 0.0), 0, 0, &arr1(&[1,0,0]), None)?;
 ///
-/// let mut dn = Model::<false, 3>::tb_model(
+/// let mut dn = Model::<false, 3>::new(
 ///     arr2(&[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]),
 ///     arr2(&[[0.0,0.0,0.0]]),
 ///     None,
 /// )?;
-/// dn.add_hop(Complex::new(-1.0, 0.0), 0, 0, &arr1(&[1,0,0]), None);
+/// dn.add_hop(Complex::new(-1.0, 0.0), 0, 0, &arr1(&[1,0,0]), None)?;
 ///
 /// write_spin_frmsf(&up, &dn, &[50, 50, 50], 0.0, "altermagnet")?;
 /// // Open: $ fermisurfer altermagnet.frmsf
@@ -675,6 +590,7 @@ pub fn write_spin_frmsf<const SPIN: bool, R: RMatrixData>(
     e_fermi: f64,
     filename: &str,
 ) -> Result<()> {
+    validate_output(e_fermi, filename)?;
     let [nx, ny, nz] = *k_mesh;
     let nsta = up_model.nsta();
 
@@ -685,27 +601,28 @@ pub fn write_spin_frmsf<const SPIN: bool, R: RMatrixData>(
         )));
     }
 
+    if up_model.lat.dim() != (3, 3) || dn_model.lat.dim() != (3, 3) {
+        return Err(TbError::Other("spin models require 3x3 lattices".into()));
+    }
     let lat_diff = (&up_model.lat - &dn_model.lat).mapv(|x| x.abs()).sum();
-    if lat_diff > 1e-10 {
+    if !lat_diff.is_finite() || lat_diff > 1e-10 {
         return Err(TbError::Other(format!(
             "up_model and dn_model must have the same lattice, diff = {lat_diff}"
         )));
     }
 
+    let mesh = KMesh::new(*k_mesh)?;
+    let eval_up = up_model.energies(on(&mesh).parallel())? - e_fermi;
+    let eval_dn = dn_model.energies(on(&mesh).parallel())? - e_fermi;
     let b = up_model.rec_lat()?;
-    let kvec: Array2<f64> = gen_kmesh(&arr1(&[nx, ny, nz]))?;
-    let eval_up = up_model.solve_band_all_parallel(&kvec)? - e_fermi;
-    let eval_dn = dn_model.solve_band_all_parallel(&kvec)? - e_fermi;
-
-    // Merge: up bands first, then down
-    let nk = nx * ny * nz;
-    let nbnd_total = nsta * 2;
-    let mut eval_merged = Array2::<f64>::zeros((nk, nbnd_total));
-    for ib in 0..nsta {
-        eval_merged.column_mut(ib).assign(&eval_up.column(ib));
-        eval_merged
-            .column_mut(ib + nsta)
-            .assign(&eval_dn.column(ib));
+    if b.iter()
+        .chain(&eval_up)
+        .chain(&eval_dn)
+        .any(|x| !x.is_finite())
+    {
+        return Err(TbError::Other(
+            "nonfinite FRMSF grid or shifted energies".into(),
+        ));
     }
 
     let path = if filename.ends_with(".frmsf") {
@@ -717,44 +634,36 @@ pub fn write_spin_frmsf<const SPIN: bool, R: RMatrixData>(
 
     // Header
     writeln!(f, "{nx} {ny} {nz}")?;
-    writeln!(f, "1")?; // gen_kmesh uses i/N grid (i = 0..N-1), matches ishift=1
-    writeln!(f, "{nbnd_total}")?;
-    writeln!(f, "{:.10} {:.10} {:.10}", b[[0, 0]], b[[0, 1]], b[[0, 2]])?;
-    writeln!(f, "{:.10} {:.10} {:.10}", b[[1, 0]], b[[1, 1]], b[[1, 2]])?;
-    writeln!(f, "{:.10} {:.10} {:.10}", b[[2, 0]], b[[2, 1]], b[[2, 2]])?;
+    writeln!(f, "1")?; // KMesh uses the unshifted i/N grid (ishift=1).
+    writeln!(f, "{}", nsta * 2)?;
+    for row in b.rows() {
+        writeln!(f, "{:.10} {:.10} {:.10}", row[0], row[1], row[2])?;
+    }
 
-    // Energy block
-    let energy_flat = frmsf_order(&eval_merged, k_mesh);
-    f.write_all(format_frmsf_block(&energy_flat).as_bytes())?;
-
-    // Matrix‑element block: +1 for up, −1 for down
-    let n_vals = nk * nbnd_total;
-    let color_flat: Vec<f64> = (0..n_vals)
-        .map(|i| {
-            let ib = i / nk;
-            if ib < nsta { 1.0 } else { -1.0 }
-        })
-        .collect();
-    f.write_all(format_frmsf_block(&color_flat).as_bytes())?;
+    // Iterate transposed views in logical order: band outermost, then k1, k2, k3.
+    write_frmsf_block(
+        &mut f,
+        eval_up.t().iter().chain(eval_dn.t().iter()).copied(),
+    )?;
+    let up = std::iter::repeat_n(1.0, eval_up.len());
+    let down = std::iter::repeat_n(-1.0, eval_dn.len());
+    write_frmsf_block(&mut f, up.chain(down))?;
     f.flush()?;
 
     Ok(())
 }
 
-// ── Traits ────────────────────────────────────────────────────────────
+// ── Fermi-surface plots ───────────────────────────────────────────────
 
-/// Trait for computing and visualizing Fermi surfaces.
-///
-/// * `dim = 2`: uses marching squares on a k‑mesh to extract the E(k) = E_F
-///   contour, then renders it as a 2D PDF.
-/// * `dim = 3`: uses marching tetrahedra on a 3D k‑mesh to extract the
-///   E(k) = E_F isosurface, then renders it as a 3D PDF.
-pub trait FermiSurface: Solve {
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Show the Fermi surface at energy `e_fermi`.
     ///
+    /// Uses marching squares in 2D and marching tetrahedra in 3D. The 3D
+    /// renderer writes `fermi_triangles.dat` (blank-line-separated triples)
+    /// and requires gnuplot 5.4 or newer for independent polygon rendering.
+    ///
     /// # Arguments
-    /// * `k_mesh` - Number of k‑points along each reciprocal direction
-    ///   (e.g. `[100, 100]` for 2D, `[50, 50, 50]` for 3D).
+    /// * `k_mesh` - A 2D or 3D mesh with at least two samples per axis.
     /// * `e_fermi` - Fermi energy in eV.
     /// * `name` - Output directory name (receives `fermi_surface.pdf`).
     ///
@@ -774,13 +683,13 @@ pub trait FermiSurface: Solve {
     /// let t = Complex::new(1.0, 0.0);
     /// let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
     /// let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-    /// let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-    /// model.add_hop(t, 0, 1, &arr1(&[0, 0]), None);
-    /// model.add_hop(t, 0, 1, &arr1(&[-1, 0]), None);
-    /// model.add_hop(t, 0, 1, &arr1(&[0, -1]), None);
+    /// let mut model = Model::<false, 2>::new(lat, orb, None)?;
+    /// model.add_hop(t, 0, 1, &arr1(&[0, 0]), None)?;
+    /// model.add_hop(t, 0, 1, &arr1(&[-1, 0]), None)?;
+    /// model.add_hop(t, 0, 1, &arr1(&[0, -1]), None)?;
     ///
     /// // Fermi surface at E_F = 0.5 (pockets around K, K')
-    /// model.show_fermi_surface(&arr1(&[100, 100]), 0.5, "graphene_fs")?;
+    /// model.show_fermi_surface(&KMesh::new([100, 100])?, 0.5, "graphene_fs")?;
     /// # Ok::<(), Rustb::error::TbError>(())
     /// ```
     ///
@@ -800,25 +709,65 @@ pub trait FermiSurface: Solve {
     /// // Conventional cubic cell, two atoms: corner and body‑center
     /// let lat = arr2(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     /// let orb = arr2(&[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]);
-    /// let mut model = Model::<false, 3>::tb_model(lat, orb, None)?;
+    /// let mut model = Model::<false, 3>::new(lat, orb, None)?;
     ///
     /// // 8 nearest‑neighbour hoppings from corner to body‑center
     /// for &(i, j, k) in &[
     ///     (0, 0, 0), (-1, 0, 0), (0, -1, 0), (-1, -1, 0),
     ///     (0, 0, -1), (-1, 0, -1), (0, -1, -1), (-1, -1, -1),
     /// ] {
-    ///     model.add_hop(t, 0, 1, &arr1(&[i, j, k]), None);
+    ///     model.add_hop(t, 0, 1, &arr1(&[i, j, k]), None)?;
     /// }
     ///
     /// // Isoenergy surface at E = 0 (half‑filling)
-    /// model.show_fermi_surface(&arr1(&[50, 50, 50]), 0.0, "bcc_fs")?;
+    /// model.show_fermi_surface(&KMesh::new([50, 50, 50])?, 0.0, "bcc_fs")?;
     /// # Ok::<(), Rustb::error::TbError>(())
     /// ```
-    fn show_fermi_surface(&self, k_mesh: &Array1<usize>, e_fermi: f64, name: &str) -> Result<()>;
+    pub fn show_fermi_surface(&self, k_mesh: &KMesh<DIM>, e_fermi: f64, name: &str) -> Result<()> {
+        validate_output(e_fermi, name)?;
+        if !(2..=3).contains(&DIM) {
+            return Err(TbError::InvalidDimension {
+                dim: DIM,
+                supported: vec![2, 3],
+            });
+        }
+        let shape = k_mesh.shape();
+        if shape.iter().any(|&n| n < 2) {
+            return Err(TbError::InvalidKmeshDimensions(arr1(shape)));
+        }
+        let eval = self.energies(on(k_mesh).parallel())?;
+        // The marching routines use n1 for the fastest index. Mesh points vary
+        // fastest on their last axis, plane points on their first axis.
+        if DIM == 2 {
+            let segments: Vec<_> = eval
+                .columns()
+                .into_iter()
+                .map(|band| marching_squares_2d(band, k_mesh.points(), shape[1], shape[0], e_fermi))
+                .collect();
+            return render_fermi_2d(&segments, name, [0, 1]);
+        }
+        let mut triangles = Vec::new();
+        for band in eval.columns() {
+            if band.iter().all(|&e| e > e_fermi) || band.iter().all(|&e| e < e_fermi) {
+                continue;
+            }
+            triangles.extend(marching_tetrahedra_3d(
+                band,
+                k_mesh.points(),
+                shape[2],
+                shape[1],
+                shape[0],
+                e_fermi,
+            ));
+        }
+        if triangles.is_empty() {
+            return Err(TbError::NoBandsInEnergyRange);
+        }
+        render_fermi_3d(&triangles, name)
+    }
 }
 
-/// Trait for Fermi surface slices on arbitrary k‑planes (3D models).
-pub trait FermiSurfacePlane: Solve {
+impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     /// Show the Fermi surface on a user‑specified k‑plane.
     ///
     /// The plane is defined by an origin and two spanning vectors in
@@ -831,7 +780,8 @@ pub trait FermiSurfacePlane: Solve {
     /// ```
     ///
     /// # Errors
-    /// Returns an error if the model dimension is not 3.
+    /// Requires independent spanning vectors and at least two points per axis.
+    /// Plots fractional (kx, ky), using (kx, kz) or (ky, kz) for vertical planes.
     ///
     /// # Examples
     ///
@@ -846,154 +796,252 @@ pub trait FermiSurfacePlane: Solve {
     /// # let t = Complex::new(-1.0, 0.0);
     /// # let lat = arr2(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     /// # let orb = arr2(&[[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]);
-    /// # let mut model = Model::<false, 3>::tb_model(lat, orb, None)?;
+    /// # let mut model = Model::<false, 3>::new(lat, orb, None)?;
     /// # for &(i, j, k) in &[
     /// #     (0, 0, 0), (-1, 0, 0), (0, -1, 0), (-1, -1, 0),
     /// #     (0, 0, -1), (-1, 0, -1), (0, -1, -1), (-1, -1, -1),
     /// # ] {
-    /// #     model.add_hop(t, 0, 1, &arr1(&[i, j, k]), None);
+    /// #     model.add_hop(t, 0, 1, &arr1(&[i, j, k]), None)?;
     /// # }
     ///
     /// // k_z = 0 plane spanning the k_x–k_y quadrant
-    /// let origin = arr1(&[0.0, 0.0, 0.0]);
-    /// let v1     = arr1(&[1.0, 0.0, 0.0]);
-    /// let v2     = arr1(&[0.0, 1.0, 0.0]);
-    ///
-    /// model.show_fermi_surface_plane(
-    ///     &origin, &v1, &v2, 100, 100, 0.0, "bcc_kz0_slice",
-    /// )?;
+    /// let plane = KPlane::new([0.; 3], [1., 0., 0.], [0., 1., 0.], [100, 100])?;
+    /// model.show_fermi_surface_plane(&plane, 0.0, "bcc_kz0_slice")?;
     /// # Ok::<(), Rustb::error::TbError>(())
     /// ```
-    fn show_fermi_surface_plane(
+    pub fn show_fermi_surface_plane(
         &self,
-        origin: &Array1<f64>,
-        vec1: &Array1<f64>,
-        vec2: &Array1<f64>,
-        n1: usize,
-        n2: usize,
-        e_fermi: f64,
-        name: &str,
-    ) -> Result<()>;
-}
-
-// ── Trait implementations for Model ───────────────────────────────────
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> FermiSurface for Model<SPIN, DIM, R> {
-    fn show_fermi_surface(&self, k_mesh: &Array1<usize>, e_fermi: f64, name: &str) -> Result<()> {
-        match self.dim_r() {
-            1 => Err(TbError::NotImplemented(
-                "Fermi surface not meaningful for 1D systems".into(),
-            )),
-            2 => {
-                let kvec: Array2<f64> = gen_kmesh(k_mesh)?;
-                let n1 = k_mesh[0];
-                let n2 = k_mesh[1];
-                let eval = self.solve_band_all_parallel(&kvec)?;
-
-                let nsta = self.nsta();
-                let mut all_segments: Vec<Vec<(Array1<f64>, Array1<f64>)>> =
-                    Vec::with_capacity(nsta);
-
-                for b in 0..nsta {
-                    let mut energy = Array2::<f64>::zeros((n2, n1));
-                    for j in 0..n2 {
-                        for i in 0..n1 {
-                            energy[[j, i]] = eval[[i + j * n1, b]];
-                        }
-                    }
-                    let segs = marching_squares_2d(&energy, &kvec, n1, n2, e_fermi);
-                    all_segments.push(segs);
-                }
-
-                render_fermi_2d(&all_segments, name, "k_x", "k_y")
-            }
-            3 => {
-                let kvec: Array2<f64> = gen_kmesh(k_mesh)?;
-                let n1 = k_mesh[0];
-                let n2 = k_mesh[1];
-                let n3 = k_mesh[2];
-                let nk = n1 * n2 * n3;
-                let eval = self.solve_band_all_parallel(&kvec)?;
-
-                let nsta = self.nsta();
-                let mut all_triangles: Vec<[Array1<f64>; 3]> = Vec::new();
-
-                for b in 0..nsta {
-                    // Check if this band crosses E_F anywhere
-                    let mut emin = f64::INFINITY;
-                    let mut emax = f64::NEG_INFINITY;
-                    for ik in 0..nk {
-                        let e = eval[[ik, b]];
-                        if e < emin {
-                            emin = e;
-                        }
-                        if e > emax {
-                            emax = e;
-                        }
-                    }
-                    if emin > e_fermi || emax < e_fermi {
-                        continue; // band never crosses E_F
-                    }
-
-                    let mut energy = Array3::<f64>::zeros((n3, n2, n1));
-                    for k in 0..n3 {
-                        for j in 0..n2 {
-                            for i in 0..n1 {
-                                energy[[k, j, i]] = eval[[i + j * n1 + k * (n1 * n2), b]];
-                            }
-                        }
-                    }
-                    let tris = marching_tetrahedra_3d(&energy, &kvec, n1, n2, n3, e_fermi);
-                    all_triangles.extend(tris);
-                }
-
-                if all_triangles.is_empty() {
-                    return Err(TbError::NoBandsInEnergyRange);
-                }
-                render_fermi_3d(&all_triangles, name)
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> FermiSurfacePlane for Model<SPIN, DIM, R> {
-    fn show_fermi_surface_plane(
-        &self,
-        origin: &Array1<f64>,
-        vec1: &Array1<f64>,
-        vec2: &Array1<f64>,
-        n1: usize,
-        n2: usize,
+        plane: &KPlane<3>,
         e_fermi: f64,
         name: &str,
     ) -> Result<()> {
-        if self.dim_r() != 3 {
-            return Err(TbError::InvalidDimension {
-                dim: self.dim_r(),
-                supported: vec![3],
-            });
+        validate_output(e_fermi, name)?;
+        let axes = plane_axes(plane)?;
+        let [n1, n2] = *plane.shape();
+        let eval = self.energies(on(plane).parallel())?;
+        let segments: Vec<_> = eval
+            .columns()
+            .into_iter()
+            .map(|band| marching_squares_2d(band, plane.points(), n1, n2, e_fermi))
+            .collect();
+        render_fermi_2d(&segments, name, axes)
+    }
+}
+
+fn validate_output(e_fermi: f64, name: &str) -> Result<()> {
+    if !e_fermi.is_finite() || name.is_empty() {
+        return Err(TbError::Other(
+            "a finite Fermi energy and nonempty output path are required".into(),
+        ));
+    }
+    Ok(())
+}
+
+// Preserve the (kx, ky) view unless it would collapse the plane onto a line.
+fn plane_axes(plane: &KPlane<3>) -> Result<[usize; 2]> {
+    let [n1, n2] = *plane.shape();
+    if n1 < 2 || n2 < 2 {
+        return Err(TbError::InvalidKmeshDimensions(arr1(plane.shape())));
+    }
+    // Rank must survive *both* in the original directions (translation
+    // cancellation can create spurious area) and in the stored grid (a
+    // span below the origin's resolution can disappear altogether).
+    let mut spans = [
+        plane.spans,
+        [n1 - 1, (n2 - 1) * n1].map(|i| std::array::from_fn(|a| plane[[i, a]] - plane[[0, a]])),
+    ];
+    for span in spans.iter_mut().flatten() {
+        let scale = span.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(TbError::Other("unresolved Fermi plane span".into()));
         }
+        *span = span.map(|x| x / scale);
+    }
+    for [a, b] in [[0, 1], [0, 2], [1, 2]] {
+        if spans
+            .iter()
+            .all(|[u, v]| (u[a] * v[b] - u[b] * v[a]).abs() > 64.0 * f64::EPSILON)
+        {
+            return Ok([a, b]);
+        }
+    }
+    Err(TbError::Other(
+        "a Fermi slice requires independent spanning directions".into(),
+    ))
+}
 
-        let kvec: Array2<f64> = gen_kplane(origin, vec1, vec2, n1, n2)?;
-        let eval = self.solve_band_all_parallel(&kvec)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
 
-        let nsta = self.nsta();
-        let mut all_segments: Vec<Vec<(Array1<f64>, Array1<f64>)>> = Vec::with_capacity(nsta);
+    fn numbers(text: &str) -> Vec<f64> {
+        text.split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect()
+    }
 
-        for b in 0..nsta {
-            let mut energy = Array2::<f64>::zeros((n2, n1));
-            for j in 0..n2 {
-                for i in 0..n1 {
-                    energy[[j, i]] = eval[[i + j * n1, b]];
+    fn check_lattice(lines: &[&str]) {
+        // B A^T = 2πI for the skew cell below. A transpose would swap two entries.
+        let expected = [[PI, 0., 0.], [-PI, 2. * PI, 0.], [0., 0., PI / 2.]];
+        for (line, row) in lines.iter().zip(expected) {
+            let actual = numbers(line);
+            assert_eq!(actual.len(), 3);
+            for (b, reference) in actual.into_iter().zip(row) {
+                assert!((b - reference).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn exports_preserve_grid_order_fermi_reference_and_spin_blocks() -> Result<()> {
+        let lat = array![[2., 1., 0.], [0., 1., 0.], [0., 0., 4.]];
+        let mut up = Model::<false, 3>::new(lat, Array2::zeros((2, 3)), None)?;
+        up.set_onsite(&array![1., 9.], None)?;
+        up.add_hop(0.5, 0, 0, &array![1, 0, 0], None)?;
+        up.add_hop(1.0, 0, 0, &array![0, 1, 0], None)?;
+        up.add_hop(2.0, 0, 0, &array![0, 0, 1], None)?;
+        let mut down = up.clone();
+        down.add_onsite(&array![20., 20.], None)?;
+        let dir = format!("target/test-output/fermi-grid-{}", std::process::id());
+        fs::create_dir_all(&dir)?;
+        let base = format!("{dir}/grid");
+        let mesh = [2, 3, 4];
+        up.write_bxsf(&mesh, 0.25, &base)?;
+        write_spin_frmsf(&up, &down, &mesh, 0.25, &format!("{base}.frmsf"))?;
+
+        // 1 + cos(2πkx) + 2 cos(2πky) + 4 cos(2πkz), then the flat band.
+        let mut expected = Vec::new();
+        for x in [1., -1.] {
+            for y in [2., -1., -1.] {
+                for z in [4., 0., -4., 0.] {
+                    expected.push(1. + x + y + z);
                 }
             }
-            let segs = marching_squares_2d(&energy, &kvec, n1, n2, e_fermi);
-            all_segments.push(segs);
+        }
+        expected.extend([9.; 24]);
+        let bxsf = fs::read_to_string(format!("{base}.bxsf"))?;
+        let lines: Vec<_> = bxsf.lines().map(str::trim).collect();
+        assert_eq!(lines[4], "Fermi Energy: 0.250000000000");
+        assert_eq!(&lines[10..13], ["2", "2 3 4", "0.0 0.0 0.0"]);
+        check_lattice(&lines[13..16]);
+        assert_eq!(lines[16], "BAND: 1");
+        assert_eq!(lines[24], "BAND: 2");
+        let first = numbers(&lines[17..23].join(" "));
+        let second = numbers(&lines[25..31].join(" "));
+        assert_eq!((first.len(), second.len()), (24, 24));
+        for (energy, &reference) in first.into_iter().chain(second).zip(&expected) {
+            assert!((energy - reference).abs() < 1e-9);
         }
 
-        let x_label = format!("k · ({:.1},{:.1},{:.1})", vec1[0], vec1[1], vec1[2]);
-        let y_label = format!("k · ({:.1},{:.1},{:.1})", vec2[0], vec2[1], vec2[2]);
-        render_fermi_2d(&all_segments, name, &x_label, &y_label)
+        let frmsf = fs::read_to_string(format!("{base}.frmsf"))?;
+        let lines: Vec<_> = frmsf.lines().collect();
+        assert_eq!(&lines[..3], ["2 3 4", "1", "4"]);
+        check_lattice(&lines[3..6]);
+        let values = numbers(&lines[6..].join(" "));
+        assert_eq!(values.len(), 192);
+        for (i, &reference) in expected.iter().enumerate() {
+            assert!((values[i] - (reference - 0.25)).abs() < 1e-9);
+            assert!((values[i + 48] - (reference + 19.75)).abs() < 1e-9);
+            assert_eq!(values[i + 96], 1.);
+            assert_eq!(values[i + 144], -1.);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn noncubic_mesh_and_vertical_plane_use_their_own_fast_axis() -> Result<()> {
+        let mut model = Model::<false, 3>::new(Array2::eye(3), Array2::zeros((1, 3)), None)?;
+        model.add_hop(1., 0, 0, &array![1, 0, 0], None)?;
+        let dir = format!("target/test-output/fermi-tris-{}", std::process::id());
+        model.show_fermi_surface(&KMesh::new([2, 3, 4])?, 0., &dir)?;
+        assert!(fs::read(format!("{dir}/fermi_surface.pdf"))?.starts_with(b"%PDF"));
+        let data = fs::read_to_string(format!("{dir}/fermi_triangles.dat"))?;
+        // Six independent polygons per intersected cube, with vertices on kx = 1/4.
+        let triples: Vec<_> = data.trim().split("\n\n").collect();
+        assert_eq!(triples.len(), 6 * 2 * 3);
+        for triple in triples {
+            assert_eq!(triple.lines().count(), 3);
+            let triangle = numbers(triple);
+            assert_eq!(triangle.len(), 9);
+            for a in triangle.chunks_exact(3) {
+                assert_eq!(a[0], 0.25);
+                for b in triangle.chunks_exact(3) {
+                    assert!((a[1] - b[1]).abs() <= 1. / 3. + 1e-8);
+                    assert!((a[2] - b[2]).abs() <= 0.25);
+                }
+            }
+        }
+        fs::remove_dir_all(dir)?;
+        let plane = KPlane::new([0.; 3], [0., 0., 1.], [0., 1., 0.], [4, 3])?;
+        assert_eq!(plane_axes(&plane)?, [1, 2]);
+        let segments = marching_squares_2d(plane.column(2), plane.points(), 4, 3, 0.125);
+        assert_eq!(segments.len(), 2);
+        for (a, b) in segments {
+            assert_eq!((a[2], b[2]), (0.125, 0.125));
+            assert!(((a[1] - b[1]).abs() - 1. / 3.).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn plane_projection_ignores_roundoff_and_relative_vector_scale() -> Result<()> {
+        for s in [1., 1e-4] {
+            let plane = |z| {
+                KPlane::new(
+                    [0.2, 0.1, 0.3],
+                    [s, 2. * s, 3. * s],
+                    [2. * s, 4. * s, z],
+                    [3, 4],
+                )
+            };
+            // xy is mathematically singular even though sampled differences have roundoff.
+            assert_eq!(plane_axes(&plane(0.)?)?, [0, 2]);
+            assert!(plane_axes(&plane(6. * s)?).is_err());
+        }
+        let collapsed = KPlane::new([1e20; 3], [1., 0., 0.], [0., 1., 0.], [3, 4])?;
+        assert!(plane_axes(&collapsed).is_err());
+        for scale in [1e-200, 1e200] {
+            let plane = KPlane::new([0.; 3], [scale, 0., 0.], [0., scale, 0.], [3, 4])?;
+            assert_eq!(plane_axes(&plane)?, [0, 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_fermi_inputs_fail_before_output() -> Result<()> {
+        let model = Model::<false, 3>::new(Array2::eye(3), Array2::zeros((1, 3)), None)?;
+        let path = format!("target/test-output/invalid-fermi-{}", std::process::id());
+        for (shape, ef) in [
+            ([0, 1, 1], 0.),
+            ([usize::MAX, 2, 3], 0.),
+            ([2; 3], f64::NAN),
+        ] {
+            assert!(model.write_bxsf(&shape, ef, &path).is_err());
+            assert!(write_spin_frmsf(&model, &model, &shape, ef, &path).is_err());
+        }
+        let mut other = Model::<false, 3>::new(Array2::eye(3), Array2::zeros((2, 3)), None)?;
+        assert!(write_spin_frmsf(&model, &other, &[2; 3], 0., &path).is_err());
+        other = model.clone();
+        other.lat[[0, 0]] += 1e-8;
+        assert!(write_spin_frmsf(&model, &other, &[2; 3], 0., &path).is_err());
+        other.lat = Array2::eye(2);
+        assert!(write_spin_frmsf(&model, &other, &[2; 3], 0., &path).is_err());
+        assert!(
+            model
+                .show_fermi_surface(&KMesh::new([3, 1, 2])?, 0., &path)
+                .is_err()
+        );
+        let plane = KPlane::new([0.; 3], [1., 0., 0.], [2., 0., 0.], [3, 4])?;
+        assert!(model.show_fermi_surface_plane(&plane, 0., &path).is_err());
+        assert!(matches!(
+            model.show_fermi_surface(&KMesh::new([2; 3])?, 1., &path),
+            Err(TbError::NoBandsInEnergyRange)
+        ));
+        for suffix in ["", ".bxsf", ".frmsf"] {
+            assert!(!std::path::Path::new(&format!("{path}{suffix}")).exists());
+        }
+        Ok(())
     }
 }

@@ -1,16 +1,15 @@
-//! k-point generation and Brillouin zone sampling utilities.
-//!
-//! This module provides functions for generating k-point meshes in the Brillouin zone
-//! for numerical integration and band structure calculations. The k-points are
-//! uniformly distributed in reciprocal space.
+//! Uniform Brillouin-zone meshes and energy grids.
 //!
 //! # Examples
 //! ```
-//! use ndarray::{array,Array2};
-//! use Rustb::kpoints::gen_kmesh;
-//!
-//! // Generate a 10×10 k-mesh for a 2D system
-//! let kmesh:Array2<f64> = gen_kmesh(&array![10, 10]).unwrap();
+//! use Rustb::{KMesh, EnergyGrid, on};
+//! # fn main() -> Rustb::Result<()> {
+//! let mesh = KMesh::new([10, 10])?;
+//! assert_eq!(mesh.shape(), &[10, 10]);
+//! assert_eq!(on(&mesh).points.dim(), (100, 2));
+//! let energy = EnergyGrid::new(-1.0, 1.0, 101)?;
+//! assert_eq!(energy.values()[50], 0.0);
+//! # Ok(()) }
 //! ```
 //!
 //! The row order is fixed and shared by every consumer: the last axis varies
@@ -44,6 +43,92 @@
 use crate::error::{Result, TbError};
 use ndarray::{Array1, Array2, Array3};
 use num_traits::Float;
+use std::ops::Deref;
+
+/// A reusable uniform mesh in fractional reciprocal coordinates, including Γ.
+/// The last dimension varies fastest, just as in [`gen_kmesh`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct KMesh<const DIM: usize> {
+    shape: [usize; DIM],
+    points: Array2<f64>,
+}
+
+impl<const DIM: usize> KMesh<DIM> {
+    /// Sample `[0, 1)` along each axis. Empty, zero or overflowing shapes are errors.
+    pub fn new(shape: [usize; DIM]) -> Result<Self> {
+        let points = gen_kmesh(&ndarray::arr1(&shape))?;
+        Ok(Self { shape, points })
+    }
+
+    /// Number of points along each reciprocal axis, not the shape of the point array.
+    pub fn shape(&self) -> &[usize; DIM] {
+        &self.shape
+    }
+
+    /// Borrow the `(npoints, DIM)` matrix. [`crate::on`] also accepts `&mesh` directly.
+    pub fn points(&self) -> &Array2<f64> {
+        &self.points
+    }
+}
+
+impl<const DIM: usize> Deref for KMesh<DIM> {
+    type Target = Array2<f64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.points
+    }
+}
+
+/// Uniform energy or frequency samples in the same units as the Hamiltonian.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnergyGrid {
+    values: Array1<f64>,
+    // For a single sample linspace only stores min, but DOS requires min < max.
+    max: f64,
+}
+
+impl EnergyGrid {
+    /// Sample the inclusive range `[min, max]` at `count` points, or just `min`
+    /// if `count == 1`. Equal endpoints are valid for single-energy spectra;
+    /// DOS requires a nonzero range. Bounds and span must be finite.
+    pub fn new(min: f64, max: f64, count: usize) -> Result<Self> {
+        if !min.is_finite() || !max.is_finite() || min > max || !(max - min).is_finite() {
+            return Err(TbError::InvalidEnergyRange { min, max });
+        }
+        if count == 0 || count > isize::MAX as usize / size_of::<f64>() {
+            return Err(TbError::InvalidDosParameter {
+                parameter: "count",
+                message: "energy grid size must be positive and addressable".into(),
+            });
+        }
+        let values = Array1::linspace(min, max, count);
+        if values.iter().any(|x| !x.is_finite()) {
+            return Err(TbError::InvalidEnergyRange { min, max });
+        }
+        Ok(Self { values, max })
+    }
+
+    /// Energy samples in ascending order, without copying.
+    pub fn values(&self) -> &Array1<f64> {
+        &self.values
+    }
+
+    pub(crate) fn validate_dos(&self) -> Result<()> {
+        let min = self.values[0];
+        if min >= self.max {
+            return Err(TbError::InvalidEnergyRange { min, max: self.max });
+        }
+        Ok(())
+    }
+}
+
+impl Deref for EnergyGrid {
+    type Target = Array1<f64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
 
 fn mesh_len<T>(k_mesh: &Array1<usize>, values_per_point: usize) -> Result<usize> {
     let invalid = || TbError::InvalidKmeshDimensions(k_mesh.to_owned());
@@ -135,6 +220,46 @@ where
 mod tests {
     use super::*;
     use ndarray::{Array2, array};
+
+    #[test]
+    fn typed_mesh_preserves_order_and_borrows_points() {
+        let mesh = KMesh::new([2, 1, 3]).unwrap();
+        assert_eq!(mesh.shape(), &[2, 1, 3]);
+        assert_eq!(mesh.points(), &gen_kmesh::<f64>(&array![2, 1, 3]).unwrap());
+        assert_eq!(crate::on(&mesh).points.as_ptr(), mesh.points().as_ptr());
+        assert!(KMesh::new([]).is_err());
+        assert!(KMesh::new([1, 0]).is_err());
+        assert!(KMesh::new([usize::MAX, 2]).is_err());
+    }
+
+    #[test]
+    fn energy_grid_validates_bounds_and_count_before_allocation() {
+        let energy = EnergyGrid::new(-1.0, 1.0, 3).unwrap();
+        assert_eq!(energy.values(), &array![-1.0, 0.0, 1.0]);
+        let single = EnergyGrid::new(-0.5, 1.0, 1).unwrap();
+        assert_eq!(single.values(), &array![-0.5]);
+        assert!(single.validate_dos().is_ok());
+        let fixed = EnergyGrid::new(0.0, 0.0, 1).unwrap();
+        assert_eq!(fixed.values(), &array![0.0]);
+        assert!(fixed.validate_dos().is_err());
+        for (min, max) in [
+            (1.0, 0.0),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+            (-f64::MAX, f64::MAX),
+        ] {
+            assert!(matches!(
+                EnergyGrid::new(min, max, 2),
+                Err(TbError::InvalidEnergyRange { .. })
+            ));
+        }
+        for count in [0, usize::MAX, isize::MAX as usize / size_of::<f64>() + 1] {
+            assert!(matches!(
+                EnergyGrid::new(0.0, 1.0, count),
+                Err(TbError::InvalidDosParameter { .. })
+            ));
+        }
+    }
 
     #[test]
     fn test_gen_kmesh() {

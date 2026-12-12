@@ -359,12 +359,11 @@ impl ResolvedConditions {
 
 /// Fully specified Brillouin-zone input of a response calculation.
 ///
-/// One structure is shared by `hall_conductivity`, `quantum_geometry`,
-/// `optical_conductivity`, `optical_conductivity_tensor`,
-/// `extrinsic_nonlinear_hall` and `intrinsic_nonlinear_hall`. It holds only
-/// what those methods genuinely share: the thermodynamic conditions, the
-/// k-mesh and the integration algorithm. Every field is required; no
-/// constructor fills a physical choice silently.
+/// [`Model::response`](crate::Model::response) borrows this structure for all
+/// six [`Response`](super::Response) methods. It holds only what those methods
+/// share: the thermodynamic conditions, the k-mesh and the integration
+/// algorithm. Every field is required; no constructor fills a physical choice
+/// silently.
 ///
 /// Choices read by a single method are function parameters of that method —
 /// the projection directions, `eta_ev`, `spin` and `field_symmetry` — so a

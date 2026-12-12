@@ -23,9 +23,9 @@
 //! \beta_0=\alpha_0^\dagger.
 //! ```
 //!
-//! [`SurfGreen::from_Model`] obtains such a layer by enlarging the unit cell
+//! [`SurfGreen::from_model`] obtains such a layer by enlarging the unit cell
 //! along the requested surface normal to cover the model's normal hopping
-//! range. [`SurfGreen::gen_ham_onek`] then Fourier transforms the remaining
+//! range. [`SurfGreen::principal_layer`] then Fourier transforms the remaining
 //! in-plane translations:
 //!
 //! ```math
@@ -123,6 +123,10 @@
 //! $\sum_{ij}|(\alpha_n)_{ij}|<10^{-8}$; the vector-energy routine uses the
 //! same limit with a threshold of $10^{-6}$.
 //!
+//! **A successful result does not certify convergence.** The 10-step cap
+//! applies to all surface spectra and plots. If the residual remains above
+//! threshold, the routines use the last iterate without a convergence error.
+//!
 //! # References
 //!
 //! - M. P. López Sancho, J. M. López Sancho, and J. Rubio,
@@ -139,37 +143,37 @@
 //! # Examples
 //!
 //! ```no_run
-//! use ndarray::{arr1, arr2, array, Array1};
+//! use ndarray::{arr1, arr2, array};
 //! use Rustb::*;
 //!
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
 //!
 //! // dir is the open surface-normal direction; eta is the retarded
 //! // broadening; None leaves the principal-layer range automatic.
-//! let surface = SurfGreen::from_Model(&model, 0, 1e-3, None)?;
+//! let surface = SurfGreen::from_model(&model, 0, 1e-3, None)?;
 //!
 //! // The surface k-vector has length DIM - 1.
 //! let k_parallel = arr1(&[0.25]);
-//! let (right, left, bulk) = surface.surf_green_one(&k_parallel, 0.0)?;
-//! assert!(right.is_finite() && left.is_finite() && bulk.is_finite());
+//! let point = surface.spectrum_at(&k_parallel, 0.0)?;
+//! assert!(point.right.is_finite() && point.left.is_finite() && point.bulk.is_finite());
 //!
-//! let energies = Array1::linspace(-2.0, 2.0, 41);
-//! let (right, left, bulk) = surface.surf_green_onek(&k_parallel, &energies)?;
-//! assert_eq!(right.len(), 41);
+//! let energy = EnergyGrid::new(-2.0, 2.0, 41)?;
+//! let row = surface.spectrum_on(&k_parallel, &energy)?;
+//! assert_eq!(row.right.len(), 41);
 //!
-//! // Path methods return (left, right, bulk) with shape (nk, n_energy).
-//! let path = arr2(&[[0.0], [0.25], [0.5]]);
-//! let (left, right, bulk) = surface.surf_green_path(&path, -2.0, 2.0, 41)?;
-//! assert_eq!(left.dim(), (3, 41));
+//! // Each path spectrum has shape (nk, n_energy).
+//! let path = surface.kpath(&arr2(&[[0.0], [0.5], [0.0]]), 101)?;
+//! let spectrum = surface.spectrum(&path, &energy)?;
+//! assert_eq!(spectrum.left.dim(), (101, 41));
 //!
 //! // Plotting writes data and PDFs below the directory named by the first
 //! // argument. The arc-state helper needs a 3D model (surface dim_r == 2), so
 //! // this 2D model uses the path plot.
-//! surface.show_surf_state("surf_state", &path, &["Γ", "M", "Γ"], 41, -2.0, 2.0, 41)?;
+//! surface.show_surf_state("surf_state", &path, &["Γ", "M", "Γ"], &energy)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -177,9 +181,11 @@
 use crate::Model;
 use crate::RMatrixData;
 use crate::error::{Result, TbError};
-use crate::kpath::*;
-use crate::kpoints::gen_kmesh;
+use crate::kpath::{KPath, Kpath, interpolate_k_path};
+use crate::kpoints::{EnergyGrid, KMesh};
 pub use crate::model::utils::{remove_col, remove_row};
+use crate::plot::{render, validate_labels};
+use crate::query::PARALLEL_LINALG;
 use gnuplot::Major;
 use gnuplot::{Auto, AutoOption::Fix, AxesCommon, Custom, Figure, Font};
 use ndarray::prelude::*;
@@ -191,7 +197,20 @@ use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::fs::{File, create_dir_all};
 use std::io::{BufWriter, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+/// Principal-layer trace spectral densities for both terminations and the bulk.
+/// `T` is `f64` at a point, `Array1<f64>` for an energy sweep and
+/// `Array2<f64>` (momentum, energy) for a path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceSpectrum<T> {
+    /// Termination with self-energy `H01 G H01†`.
+    pub left: T,
+    /// Opposite termination with self-energy `H01† G H01`.
+    pub right: T,
+    /// Principal layer embedded between both neighbors.
+    pub bulk: T,
+}
 
 /// Basic building block for surface Green's function calculations.
 #[derive(Clone, Debug)]
@@ -205,7 +224,7 @@ pub struct SurfGreen {
     /// - The number of atoms in the model. The atom and atom_list at the back are used to store the positions of the atoms, and the number of orbitals corresponding to each atom.
     pub natom: usize,
     /// - Whether this surface Green's function was built from a spinful model.
-    ///   Derived from `Model<SPIN>` via [`from_Model`](SurfGreen::from_Model).
+    ///   Derived from `Model<SPIN>` via [`from_model`](SurfGreen::from_model).
     pub spin: bool,
     /// - The lattice vector of the model, a dim_r$\times$dim_r matrix, the axis0 direction stores a 1$\times$dim_r lattice vector.
     pub lat: Array2<f64>,
@@ -217,23 +236,20 @@ pub struct SurfGreen {
     pub atom: Array2<f64>,
     /// - The number of orbitals in the atoms, in the same order as the atom positions.
     pub atom_list: Vec<usize>,
-    /// - The bulk Hamiltonian of the model, $\bra{m0}\hat H\ket{nR}$, a three-dimensional complex tensor of size n_R$\times$nsta$\times$ nsta, where the first nsta*nsta matrix corresponds to hopping within the unit cell, i.e. <m0|H|n0>, and the subsequent matrices correspond to hopping within hamR.
+    /// Positive retarded broadening in the same energy units as the Hamiltonian.
     pub eta: f64,
+    /// Intra-layer Hamiltonian blocks, shape `(n_bulk_R, nsta, nsta)`.
     pub ham_bulk: Array3<Complex<f64>>,
-    /// - The distance between the unit cell hoppings, i.e. R in $\bra{m0}\hat H\ket{nR}$.
+    /// In-plane translations for the intra-layer blocks.
     pub ham_bulkR: Array2<isize>,
-    /// - The bulk Hamiltonian of the model, $\bra{m0}\hat H\ket{nR}$, a three-dimensional complex tensor of size n_R$\times$nsta$\times$ nsta, where the first nsta*nsta matrix corresponds to hopping within the unit cell, i.e. <m0|H|n0>, and the subsequent matrices correspond to hopping within hamR.
+    /// Hopping to the next principal layer, shape `(n_hop_R, nsta, nsta)`.
     pub ham_hop: Array3<Complex<f64>>,
+    /// In-plane translations for the inter-layer blocks.
     pub ham_hopR: Array2<isize>,
 }
 
 impl Kpath for SurfGreen {
-    fn k_path(
-        &self,
-        path: &Array2<f64>,
-        nk: usize,
-    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
-        //! Generate a k-path from high-symmetry points for band structure plotting.
+    fn kpath(&self, path: &Array2<f64>, nk: usize) -> Result<KPath> {
         interpolate_k_path(&self.lat, self.dim_r, path, nk)
     }
 }
@@ -256,7 +272,7 @@ impl SurfGreen {
     /// intentional.
     ///
     /// For directions not aligned with a lattice vector, use [`Model::make_supercell`] first.
-    pub fn from_Model<const SPIN: bool, const DIM: usize, R: RMatrixData>(
+    pub fn from_model<const SPIN: bool, const DIM: usize, R: RMatrixData>(
         model: &Model<SPIN, DIM, R>,
         dir: usize,
         eta: f64,
@@ -344,7 +360,7 @@ impl SurfGreen {
     ///
     /// Returns an error for malformed surface storage or nonfinite/wrong-length momentum.
     #[inline(always)]
-    pub fn gen_ham_onek<S: Data<Elem = f64>>(
+    pub fn principal_layer<S: Data<Elem = f64>>(
         &self,
         kvec: &ArrayBase<S, Ix1>,
     ) -> Result<(Array2<Complex<f64>>, Array2<Complex<f64>>)> {
@@ -439,58 +455,61 @@ impl SurfGreen {
         Ok(())
     }
 
-    /// Evaluate spectral densities at one energy, returning `(right, left, bulk)`.
+    /// Evaluate spectral densities at one momentum and one energy.
     ///
     /// Each density is $-\operatorname{Im}\operatorname{Tr}(G)/\pi$ for one
     /// principal layer. Uses at most 10 decimation steps and a residual-coupling
-    /// threshold of `1e-8`. Invalid input and matrix inversion errors propagate.
-    pub fn surf_green_one<S: Data<Elem = f64>>(
+    /// threshold of `1e-8`. **The last iterate is returned even if the threshold
+    /// was not reached.** Invalid input and matrix inversion errors propagate.
+    pub fn spectrum_at<S: Data<Elem = f64>>(
         &self,
         kvec: &ArrayBase<S, Ix1>,
         energy: f64,
-    ) -> Result<(f64, f64, f64)> {
+    ) -> Result<SurfaceSpectrum<f64>> {
         if !energy.is_finite() {
             return Err(surface_error("energy", "must be finite"));
         }
-        let (ham, hop) = self.gen_ham_onek(kvec)?;
+        let (ham, hop) = self.principal_layer(kvec)?;
         decimate(&ham, &hop, energy, self.eta, 1e-8)
     }
 
-    /// Evaluate an energy grid, returning `(right, left, bulk)` in energy order.
-    ///
+    /// Evaluate one momentum on an [`EnergyGrid`] or any nonempty finite array
+    /// of energies. Results follow the supplied order, including repeated values.
     /// Uses at most 10 decimation steps per energy and a residual-coupling
-    /// threshold of `1e-6`. The energy grid must be nonempty and finite.
-    pub fn surf_green_onek<S: Data<Elem = f64>>(
+    /// threshold of `1e-6`, even for a one-element array. **The last iterate
+    /// is returned even if the threshold was not reached.**
+    pub fn spectrum_on<S: Data<Elem = f64>>(
         &self,
         kvec: &ArrayBase<S, Ix1>,
         energy: &Array1<f64>,
-    ) -> Result<(Array1<f64>, Array1<f64>, Array1<f64>)> {
+    ) -> Result<SurfaceSpectrum<Array1<f64>>> {
         if energy.is_empty() || energy.iter().any(|e| !e.is_finite()) {
             return Err(surface_error("energy", "grid must be nonempty and finite"));
         }
-        let (ham, hop) = self.gen_ham_onek(kvec)?;
-        let mut right = Array1::zeros(energy.len());
+        let (ham, hop) = self.principal_layer(kvec)?;
         let mut left = Array1::zeros(energy.len());
+        let mut right = Array1::zeros(energy.len());
         let mut bulk = Array1::zeros(energy.len());
         for (i, &e) in energy.iter().enumerate() {
-            (right[i], left[i], bulk[i]) = decimate(&ham, &hop, e, self.eta, 1e-6)?;
+            let point = decimate(&ham, &hop, e, self.eta, 1e-6)?;
+            left[i] = point.left;
+            right[i] = point.right;
+            bulk[i] = point.bulk;
         }
-        Ok((right, left, bulk))
+        Ok(SurfaceSpectrum { left, right, bulk })
     }
 
-    /// Evaluate a momentum path, returning `(left, right, bulk)`.
+    /// Evaluate a sampled [`KPath`] or any matrix of surface momenta.
     ///
-    /// Arrays have shape `(kvec.nrows(), E_n)`. This path-level order reverses
-    /// the first two elements of [`Self::surf_green_one`] and
-    /// [`Self::surf_green_onek`]. Energies span the inclusive range `[E_min, E_max]`.
-    pub fn surf_green_path(
+    /// Each density has shape `(kvec.nrows(), energy.len())`. Rows use the
+    /// same `1e-6` threshold and 10-step cap as [`Self::spectrum_on`], without
+    /// a convergence guarantee. Netlib evaluates momenta serially.
+    pub fn spectrum(
         &self,
         kvec: &Array2<f64>,
-        E_min: f64,
-        E_max: f64,
-        E_n: usize,
-    ) -> Result<(Array2<f64>, Array2<f64>, Array2<f64>)> {
-        validate_energy_range(E_min, E_max, E_n)?;
+        energy: &EnergyGrid,
+    ) -> Result<SurfaceSpectrum<Array2<f64>>> {
+        let n_energy = energy.len();
         self.validate()?;
         if kvec.nrows() == 0 || kvec.ncols() != self.dim_r || kvec.iter().any(|x| !x.is_finite()) {
             return Err(surface_error(
@@ -499,44 +518,52 @@ impl SurfGreen {
             ));
         }
         kvec.nrows()
-            .checked_mul(E_n)
+            .checked_mul(n_energy)
             .and_then(|n| n.checked_mul(size_of::<f64>()))
             .filter(|&bytes| bytes <= isize::MAX as usize)
             .ok_or_else(|| surface_error("grid", "array size overflows"))?;
-        let energy = Array1::linspace(E_min, E_max, E_n);
-        // Collect in indexed momentum order before propagating errors, so the
-        // first failing momentum is deterministic across Rayon schedules.
-        let results: Vec<_> = kvec
-            .axis_iter(Axis(0))
-            .into_par_iter()
-            .map(|k| self.surf_green_onek(&k, &energy))
-            .collect();
-        let mut right = Array2::zeros((kvec.nrows(), E_n));
-        let mut left = right.clone();
-        let mut bulk = right.clone();
+        let results = surface_rows(kvec, |k| self.spectrum_on(&k, energy));
+        let mut left = Array2::zeros((kvec.nrows(), n_energy));
+        let mut right = left.clone();
+        let mut bulk = left.clone();
         for (i, result) in results.into_iter().enumerate() {
-            let (r, l, b) = result?;
-            right.row_mut(i).assign(&r);
-            left.row_mut(i).assign(&l);
-            bulk.row_mut(i).assign(&b);
+            let row = result?;
+            left.row_mut(i).assign(&row.left);
+            right.row_mut(i).assign(&row.right);
+            bulk.row_mut(i).assign(&row.bulk);
         }
-        Ok((left, right, bulk))
+        Ok(SurfaceSpectrum { left, right, bulk })
     }
 
     /// Write `arc.dat` and left/right/bulk PDFs for a two-dimensional surface.
     ///
     /// The data file uses Cartesian reciprocal coordinates (including `2π`);
-    /// image axes retain fractional coordinates. Spectral densities are unscaled.
+    /// image axes use fractional pixel centers from `0` through `(n-1)/n`.
+    /// Both axes require at least two samples. Spectral densities are unscaled
+    /// and use [`Self::spectrum_at`]'s 10-step cap (no convergence guarantee).
     /// Invalid input, file errors and gnuplot failures are returned to the caller.
-    pub fn show_arc_state(&self, name: &str, kmesh: &Array1<usize>, energy: f64) -> Result<()> {
+    pub fn show_arc_state(&self, name: &str, mesh: &KMesh<2>, energy: f64) -> Result<()> {
         self.validate()?;
-        if self.dim_r != 2 || kmesh.len() != 2 {
-            return Err(TbError::InvalidKmeshDimensions(kmesh.to_owned()));
+        if name.is_empty() {
+            return Err(surface_error("name", "an output directory is required"));
+        }
+        if self.dim_r != 2 {
+            return Err(TbError::InvalidDimension {
+                dim: self.dim_r,
+                supported: vec![2],
+            });
         }
         if !energy.is_finite() {
             return Err(surface_error("energy", "must be finite"));
         }
-        let kvec = gen_kmesh::<f64>(kmesh)?;
+        let kmesh = mesh.shape();
+        if kmesh.iter().any(|&n| n < 2) {
+            return Err(surface_error(
+                "mesh",
+                "an arc image needs at least two samples per axis",
+            ));
+        }
+        let kvec = mesh.points();
         let reciprocal = 2.0 * PI * self.lat.inv()?.reversed_axes();
         let kvec_real = kvec.dot(&reciprocal);
         if kvec_real.iter().any(|x| !x.is_finite()) {
@@ -545,20 +572,16 @@ impl SurfGreen {
                 "reciprocal coordinates must be finite",
             ));
         }
-        let results: Vec<_> = kvec
-            .axis_iter(Axis(0))
-            .into_par_iter()
-            .map(|k| self.surf_green_one(&k, energy))
-            .collect();
+        let results = surface_rows(kvec, |k| self.spectrum_at(&k, energy));
         let mut left = Array2::zeros((kmesh[0], kmesh[1]));
         let mut right = left.clone();
         let mut bulk = left.clone();
         for (i, result) in results.into_iter().enumerate() {
-            let (r, l, b) = result?;
+            let point = result?;
             let index = [i / kmesh[1], i % kmesh[1]];
-            left[index] = l;
-            right[index] = r;
-            bulk[index] = b;
+            left[index] = point.left;
+            right[index] = point.right;
+            bulk[index] = point.bulk;
         }
         create_dir_all(name)?;
         let mut writer = BufWriter::new(File::create(format!("{name}/arc.dat"))?);
@@ -567,15 +590,15 @@ impl SurfGreen {
             let index = [i / kmesh[1], i % kmesh[1]];
             writeln!(
                 writer,
-                "{:.6}    {:.6}    {:.6}    {:.6}    {:.6}",
+                "{}    {}    {}    {}    {}",
                 k[0], k[1], left[index], right[index], bulk[index]
             )?;
         }
         writer.flush()?;
         for (suffix, data) in [("l", &left), ("r", &right), ("b", &bulk)] {
-            let mut figure = surface_figure(data, (0.0, 0.0, 1.0, 1.0), &[]);
-            figure.set_terminal("pdfcairo", &format!("{name}/surf_state_{suffix}.pdf"));
-            render_surface(&figure, &mut Command::new("gnuplot"))?;
+            let mut figure = arc_figure(data, mesh);
+            figure.set_terminal("pdfcairo", &format!("surf_state_{suffix}.pdf"));
+            render(&figure, Command::new("gnuplot").current_dir(name))?;
         }
         Ok(())
     }
@@ -584,57 +607,73 @@ impl SurfGreen {
     ///
     /// Each positive density is log-normalized independently to `[-10, 10]`;
     /// constant positive data maps to zero. Data files contain this same color
-    /// scale. Path distances omit `2π`, as in [`Kpath::k_path`].
-    /// Invalid input, nonpositive densities, file and gnuplot errors propagate.
+    /// scale. Each segment uses its actual path distances (without `2π`),
+    /// even when sample spacing changes at a node. All three data files are
+    /// written before rendering. The spectra use [`Self::spectrum`]'s 10-step
+    /// cap without a convergence guarantee. Invalid input, nonpositive densities,
+    /// file and gnuplot errors propagate.
     pub fn show_surf_state(
         &self,
         name: &str,
-        kpath: &Array2<f64>,
+        path: &KPath,
         label: &[&str],
-        nk: usize,
-        E_min: f64,
-        E_max: f64,
-        E_n: usize,
+        energy: &EnergyGrid,
     ) -> Result<()> {
-        validate_energy_range(E_min, E_max, E_n)?;
-        if E_min == E_max || E_n < 2 {
+        validate_labels(path, label)?;
+        if name.is_empty() {
+            return Err(surface_error("name", "an output directory is required"));
+        }
+        if path.distance.windows(2).into_iter().any(|d| d[0] >= d[1]) {
             return Err(surface_error(
-                "energy",
-                "a heatmap needs at least two distinct energies",
+                "path",
+                "a heatmap needs increasing path distances",
             ));
         }
-        if label.len() != kpath.nrows() {
-            return Err(TbError::PathLengthMismatch {
-                expected: kpath.nrows(),
-                actual: label.len(),
-            });
+        if energy.len() < 2 || energy.windows(2).into_iter().any(|e| e[0] >= e[1]) {
+            return Err(surface_error(
+                "energy",
+                "a heatmap needs at least two increasing energies",
+            ));
         }
-        let (kvec, kdist, knode) = self.k_path(kpath, nk)?;
-        let energy = Array1::linspace(E_min, E_max, E_n);
-        let (left, right, bulk) = self.surf_green_path(&kvec, E_min, E_max, E_n)?;
+        let SurfaceSpectrum { left, right, bulk } = self.spectrum(path, energy)?;
         // Validate all three datasets before creating any output.
         let surfaces = [
             ("l", "l", log_normalize(&left)?),
             ("r", "r", log_normalize(&right)?),
             ("bulk", "b", log_normalize(&bulk)?),
         ];
-        let ticks: Vec<_> = knode.iter().copied().zip(label.iter().copied()).collect();
         create_dir_all(name)?;
-        for (data_suffix, pdf_suffix, data) in surfaces {
+        for (data_suffix, _, data) in &surfaces {
             let mut writer =
                 BufWriter::new(File::create(format!("{name}/dos.surf_{data_suffix}"))?);
-            for (i, &distance) in kdist.iter().enumerate() {
+            for (i, &distance) in path.distance.iter().enumerate() {
                 for (j, &e) in energy.iter().enumerate() {
-                    writeln!(writer, "{distance:.6}    {e:.6}    {:.6}", data[[i, j]])?;
+                    writeln!(writer, "{distance}    {e}    {}", data[[i, j]])?;
                 }
                 writeln!(writer)?;
             }
             writer.flush()?;
-            let mut figure = surface_figure(&data, (kdist[0], E_min, kdist[nk - 1], E_max), &ticks);
-            figure.set_terminal("pdfcairo", &format!("{name}/surf_state_{pdf_suffix}.pdf"));
-            render_surface(&figure, &mut Command::new("gnuplot"))?;
+        }
+        for (_, pdf_suffix, data) in surfaces {
+            let mut figure = path_figure(&data, path, label, energy);
+            figure.set_terminal("pdfcairo", &format!("surf_state_{pdf_suffix}.pdf"));
+            render(&figure, Command::new("gnuplot").current_dir(name))?;
         }
         Ok(())
+    }
+}
+
+// Netlib must not run the inversions concurrently. In either case collect
+// rows in input order so the first reported error is schedule-independent.
+fn surface_rows<'a, T: Send>(
+    points: &'a Array2<f64>,
+    evaluate: impl Fn(ArrayView1<'a, f64>) -> T + Send + Sync,
+) -> Vec<T> {
+    let rows = points.axis_iter(Axis(0));
+    if PARALLEL_LINALG {
+        rows.into_par_iter().map(evaluate).collect()
+    } else {
+        rows.map(evaluate).collect()
     }
 }
 
@@ -645,19 +684,6 @@ fn surface_error(parameter: &'static str, message: &str) -> TbError {
     }
 }
 
-fn validate_energy_range(min: f64, max: f64, count: usize) -> Result<()> {
-    if !min.is_finite() || !max.is_finite() || min > max || !(max - min).is_finite() {
-        return Err(TbError::InvalidEnergyRange { min, max });
-    }
-    if count == 0 || count > isize::MAX as usize / size_of::<f64>() {
-        return Err(surface_error(
-            "energy",
-            "grid size must be positive and fit in memory indexing",
-        ));
-    }
-    Ok(())
-}
-
 // The scalar and vector APIs intentionally retain their distinct stopping thresholds.
 fn decimate(
     ham: &Array2<Complex<f64>>,
@@ -665,7 +691,7 @@ fn decimate(
     energy: f64,
     eta: f64,
     tolerance: f64,
-) -> Result<(f64, f64, f64)> {
+) -> Result<SurfaceSpectrum<f64>> {
     let epsilon = Complex::new(energy, eta) * Array2::<Complex<f64>>::eye(ham.nrows());
     let mut bulk = ham.clone();
     let mut left = ham.clone();
@@ -698,7 +724,11 @@ fn decimate(
         }
         Ok(rho)
     };
-    Ok((density(right)?, density(left)?, density(bulk)?))
+    Ok(SurfaceSpectrum {
+        right: density(right)?,
+        left: density(left)?,
+        bulk: density(bulk)?,
+    })
 }
 
 fn log_normalize(data: &Array2<f64>) -> Result<Array2<f64>> {
@@ -719,12 +749,7 @@ fn log_normalize(data: &Array2<f64>) -> Result<Array2<f64>> {
     Ok(logarithms)
 }
 
-fn surface_figure(
-    data: &Array2<f64>,
-    bounds: (f64, f64, f64, f64),
-    ticks: &[(f64, &str)],
-) -> Figure {
-    let mut figure = Figure::new();
+fn surface_axes(figure: &mut Figure) -> &mut gnuplot::Axes2D {
     let axes = figure.axes2d();
     axes.set_palette(Custom(&[
         (-1.0, 0.0, 0.0, 0.0),
@@ -733,27 +758,47 @@ fn surface_figure(
         (0.2, 220.0 / 255.0, 80.0 / 255.0, 57.0 / 255.0),
         (1.0, 252.0 / 255.0, 254.0 / 255.0, 164.0 / 255.0),
     ]));
+    axes.set_aspect_ratio(Fix(1.0));
+    axes.set_y_ticks(Some((Auto, 0)), &[], &[Font("Times New Roman", 24.0)]);
+    axes
+}
+
+fn arc_figure(data: &Array2<f64>, mesh: &KMesh<2>) -> Figure {
+    let mut figure = Figure::new();
+    let axes = surface_axes(&mut figure);
+    // gnuplot takes first/last pixel centers, not the edges of the cell.
+    let last = mesh.row(mesh.nrows() - 1);
+    axes.set_x_range(Fix(0.0), Fix(last[0]));
+    axes.set_y_range(Fix(0.0), Fix(last[1]));
+    axes.set_x_ticks(Some((Auto, 0)), &[], &[Font("Times New Roman", 24.0)]);
     // Model grids are (x, y), whereas gnuplot consumes rows of fixed y.
     axes.image(
         data.t().iter(),
         data.ncols(),
         data.nrows(),
-        Some(bounds),
+        Some((0.0, 0.0, last[0], last[1])),
         &[],
     );
-    axes.set_x_range(Fix(bounds.0), Fix(bounds.2));
-    axes.set_y_range(Fix(bounds.1), Fix(bounds.3));
-    axes.set_aspect_ratio(Fix(1.0));
-    if ticks.is_empty() {
-        axes.set_x_ticks(Some((Auto, 0)), &[], &[Font("Times New Roman", 24.0)]);
-    } else {
-        axes.set_x_ticks_custom(
-            ticks.iter().map(|&(x, label)| Major(x, Fix(label))),
-            &[],
-            &[Font("Times New Roman", 24.0)],
-        );
-    }
-    axes.set_y_ticks(Some((Auto, 0)), &[], &[Font("Times New Roman", 24.0)]);
+    figure
+}
+
+fn path_figure(data: &Array2<f64>, path: &KPath, labels: &[&str], energy: &EnergyGrid) -> Figure {
+    let mut figure = Figure::new();
+    let axes = surface_axes(&mut figure);
+    let min = energy[0];
+    let max = energy[energy.len() - 1];
+    let x = &path.distance;
+    axes.set_x_range(Fix(x[0]), Fix(x[x.len() - 1]));
+    axes.set_y_range(Fix(min), Fix(max));
+    axes.set_x_ticks_custom(
+        path.nodes
+            .iter()
+            .zip(labels)
+            .map(|(&x, &label)| Major(x, Fix(label))),
+        &[],
+        &[Font("Times New Roman", 24.0)],
+    );
+    axes.set_cb_range(Fix(-10.0), Fix(10.0));
     axes.set_cb_ticks_custom(
         [
             Major(-10.0, Fix("low")),
@@ -763,43 +808,26 @@ fn surface_figure(
         &[],
         &[Font("Times New Roman", 24.0)],
     );
-    figure
-}
-
-fn render_surface(figure: &Figure, command: &mut Command) -> Result<()> {
-    // Figure::show internally panics on spawn errors and discards write/status
-    // failures. Echo to an infallible memory buffer and own the process instead.
-    let mut script = Vec::new();
-    figure.echo(&mut script);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("gnuplot stdin is unavailable"))?;
-    // Drain diagnostics while feeding the image: either pipe can exceed the
-    // OS buffer, so writing all input before reading stderr can deadlock.
-    let (written, output) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(&script));
-        let output = child.wait_with_output();
-        let written = writer
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("gnuplot input writer panicked")));
-        (written, output)
-    });
-    let output = output?;
-    if !output.status.success() {
-        return Err(TbError::Other(format!(
-            "gnuplot exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )));
+    // Each interval gets two half-width pixels, one for each endpoint.
+    // This clips every segment to its nodes, so a wide pixel cannot paint
+    // over a short leg or the next segment even on a very uneven path.
+    for segment in path.node_indices.windows(2) {
+        let (i, j) = (segment[0], segment[1]);
+        let count = 2 * (j - i);
+        let inset = (x[j] - x[i]) / (2.0 * count as f64);
+        let pixels = data
+            .columns()
+            .into_iter()
+            .flat_map(|column| (0..count).map(move |p| column[i + p.div_ceil(2)]));
+        axes.image(
+            pixels,
+            data.ncols(),
+            count,
+            Some((x[i] + inset, min, x[j] - inset, max)),
+            &[],
+        );
     }
-    written?;
-    Ok(())
+    figure
 }
 
 #[cfg(test)]
@@ -808,8 +836,8 @@ mod tests {
 
     #[test]
     fn plotting_drains_large_diagnostics_while_writing_large_images() {
-        let figure = surface_figure(&Array2::ones((200, 200)), (0.0, 0.0, 1.0, 1.0), &[]);
-        let error = render_surface(
+        let figure = arc_figure(&Array2::ones((200, 200)), &KMesh::new([200, 200]).unwrap());
+        let error = render(
             &figure,
             Command::new("sh").args(["-c", "head -c 131072 /dev/zero >&2; cat >/dev/null; exit 1"]),
         )
@@ -819,24 +847,25 @@ mod tests {
 
     fn asymmetric_surface() -> SurfGreen {
         let mut model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0], [0.0, 0.0]], None)
-                .unwrap();
-        model.set_hop(0.4, 0, 0, &array![0, 0], None);
-        model.set_hop(-0.7, 1, 1, &array![0, 0], None);
-        model.set_hop(Complex::new(0.6, 0.2), 0, 1, &array![1, 0], None);
-        SurfGreen::from_Model(&model, 0, 0.05, None).unwrap()
+            Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0], [0.0, 0.0]], None).unwrap();
+        model.set_hop(0.4, 0, 0, &array![0, 0], None).unwrap();
+        model.set_hop(-0.7, 1, 1, &array![0, 0], None).unwrap();
+        model
+            .set_hop(Complex::new(0.6, 0.2), 0, 1, &array![1, 0], None)
+            .unwrap();
+        SurfGreen::from_model(&model, 0, 0.05, None).unwrap()
     }
 
     #[test]
     fn point_grid_and_path_preserve_surface_order() {
         let surface = asymmetric_surface();
-        let energies = array![-0.5, 0.0, 0.5];
+        let energies = EnergyGrid::new(-0.5, 0.5, 3).unwrap();
         let k = array![0.27];
-        let (right, left, bulk) = surface.surf_green_onek(&k, &energies).unwrap();
-        let (path_left, path_right, path_bulk) = surface
-            .surf_green_path(&array![[0.27], [0.61]], -0.5, 0.5, 3)
-            .unwrap();
-        assert!((right[1] - left[1]).abs() > 0.01);
+        let row = surface.spectrum_on(&k, &energies).unwrap();
+        let path = surface.kpath(&array![[0.27], [0.61]], 2).unwrap();
+        let map = surface.spectrum(&path, &energies).unwrap();
+        assert_eq!(map.left.dim(), (2, 3));
+        assert!((row.right[1] - row.left[1]).abs() > 0.01);
         for (i, &energy) in energies.iter().enumerate() {
             // This model consists of independent inter-layer dimers. The left
             // edge leaves orbital 1 dangling, and the right leaves orbital 0.
@@ -846,35 +875,57 @@ mod tests {
             let expected_left = -((z + 0.7) / determinant + 1.0 / (z + 0.7)).im / PI;
             let expected_right = -(1.0 / (z - 0.4) + (z - 0.4) / determinant).im / PI;
             let expected_bulk = -((2.0 * z + 0.3) / determinant).im / PI;
-            let point = surface.surf_green_one(&k, energy).unwrap();
+            let point = surface.spectrum_at(&k, energy).unwrap();
             for (actual, expected) in [
-                (point.0, expected_right),
-                (point.1, expected_left),
-                (point.2, expected_bulk),
-                (right[i], expected_right),
-                (left[i], expected_left),
-                (bulk[i], expected_bulk),
-                (path_right[[0, i]], expected_right),
-                (path_left[[0, i]], expected_left),
-                (path_bulk[[0, i]], expected_bulk),
+                (point.right, expected_right),
+                (point.left, expected_left),
+                (point.bulk, expected_bulk),
+                (row.right[i], expected_right),
+                (row.left[i], expected_left),
+                (row.bulk[i], expected_bulk),
+                (map.right[[0, i]], expected_right),
+                (map.left[[0, i]], expected_left),
+                (map.bulk[[0, i]], expected_bulk),
             ] {
                 assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
             }
         }
-        assert_eq!(path_left.row(0), path_left.row(1));
-        assert_eq!(path_right.row(0), path_right.row(1));
+        assert_eq!(map.left.row(0), map.left.row(1));
+        assert_eq!(map.right.row(0), map.right.row(1));
+        let repeated = surface.spectrum_on(&k, &array![0.5, -0.5, 0.5]).unwrap();
+        assert_eq!(repeated.left, array![row.left[2], row.left[0], row.left[2]]);
+    }
+
+    #[test]
+    fn scalar_and_vector_keep_distinct_decimation_thresholds() {
+        let mut model = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+        let t = 5e-5;
+        let eta = 0.01;
+        model.set_hop(t, 0, 0, &array![1, 0], None).unwrap();
+        let surface = SurfGreen::from_model(&model, 0, eta, None).unwrap();
+        let energy = EnergyGrid::new(0.0, 0.0, 1).unwrap();
+        let point = surface.spectrum_at(&array![0.0], 0.0).unwrap();
+        let row = surface.spectrum_on(&array![0.0], &energy).unwrap();
+        let map = surface.spectrum(&array![[0.0]], &energy).unwrap();
+        // At z=iη, the first residual coupling -iδ is between the two
+        // thresholds. Only the scalar call includes the second correction.
+        let delta = t * t / eta;
+        let second = delta * delta / (eta + 2.0 * delta);
+        assert!((row.left[0] - 1.0 / (PI * (eta + delta))).abs() < 1e-12);
+        assert!((point.left - 1.0 / (PI * (eta + delta - second))).abs() < 1e-12);
+        assert_eq!(row.left[0], map.left[[0, 0]]);
     }
 
     #[test]
     fn surface_inputs_and_inversion_failures_are_errors() {
         let mut surface = asymmetric_surface();
-        assert!(surface.gen_ham_onek(&array![0.0, 0.0]).is_err());
-        assert!(surface.gen_ham_onek(&array![f64::NAN]).is_err());
-        assert!(surface.surf_green_one(&array![0.0], f64::INFINITY).is_err());
-        assert!(surface.surf_green_onek(&array![0.0], &array![]).is_err());
+        assert!(surface.principal_layer(&array![0.0, 0.0]).is_err());
+        assert!(surface.principal_layer(&array![f64::NAN]).is_err());
+        assert!(surface.spectrum_at(&array![0.0], f64::INFINITY).is_err());
+        assert!(surface.spectrum_on(&array![0.0], &array![]).is_err());
         assert!(
             surface
-                .surf_green_onek(&array![0.0], &array![f64::NAN])
+                .spectrum_on(&array![0.0], &array![f64::NAN])
                 .is_err()
         );
         for (min, max, count) in [
@@ -883,56 +934,50 @@ mod tests {
             (0.0, f64::INFINITY, 2),
             (0.0, 1.0, usize::MAX),
         ] {
-            assert!(
-                surface
-                    .surf_green_path(&array![[0.0]], min, max, count)
-                    .is_err()
-            );
+            assert!(EnergyGrid::new(min, max, count).is_err());
         }
-        assert!(
-            surface
-                .surf_green_path(&Array2::zeros((0, 1)), 0.0, 1.0, 2)
-                .is_err()
-        );
-        assert!(
-            surface
-                .surf_green_path(&array![[0.0, 0.0]], 0.0, 1.0, 2)
-                .is_err()
-        );
+        let grid = EnergyGrid::new(0.0, 0.0, 1).unwrap();
+        for invalid in [
+            Array2::zeros((0, 1)),
+            array![[0.0, 0.0]],
+            array![[0.0], [f64::NAN]],
+        ] {
+            assert!(surface.spectrum(&invalid, &grid).is_err());
+        }
         surface.eta = 0.0;
-        assert!(surface.surf_green_one(&array![0.0], 0.0).is_err());
+        assert!(surface.spectrum_at(&array![0.0], 0.0).is_err());
         surface.eta = 0.05;
         surface.ham_bulk.fill(Complex::new(0.0, 0.0));
         surface.ham_bulk[[0, 0, 0]] = Complex::new(0.0, surface.eta);
         surface.ham_hop.fill(Complex::new(0.0, 0.0));
         assert!(matches!(
-            surface.surf_green_one(&array![0.0], 0.0),
+            surface.spectrum_at(&array![0.0], 0.0),
             Err(TbError::Linalg(_))
         ));
         assert!(matches!(
-            surface.surf_green_onek(&array![0.0], &array![0.0]),
+            surface.spectrum_on(&array![0.0], &array![0.0]),
             Err(TbError::Linalg(_))
         ));
         assert!(matches!(
-            surface.surf_green_path(&array![[0.0]], 0.0, 0.0, 1),
+            surface.spectrum(&array![[0.0]], &grid),
             Err(TbError::Linalg(_))
         ));
         surface.orb = Array2::zeros((1, 1));
-        assert!(surface.gen_ham_onek(&array![0.0]).is_err());
+        assert!(surface.principal_layer(&array![0.0]).is_err());
     }
 
     #[test]
     fn isolated_layers_and_constructor_validation() {
-        let model = Model::<false, 2>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
-        let surface = SurfGreen::from_Model(&model, 0, 0.2, None).unwrap();
-        let (right, left, bulk) = surface.surf_green_one(&array![0.0], 0.0).unwrap();
+        let model = Model::<false, 2>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+        let surface = SurfGreen::from_model(&model, 0, 0.2, None).unwrap();
+        let SurfaceSpectrum { left, right, bulk } = surface.spectrum_at(&array![0.0], 0.0).unwrap();
         assert!((bulk - 1.0 / (PI * 0.2)).abs() < 1e-12);
         assert_eq!(right, left);
         assert_eq!(left, bulk);
         for eta in [0.0, -0.1, f64::NAN, f64::INFINITY] {
-            assert!(SurfGreen::from_Model(&model, 0, eta, None).is_err());
+            assert!(SurfGreen::from_model(&model, 0, eta, None).is_err());
         }
-        assert!(SurfGreen::from_Model(&model, 0, 0.2, Some(0)).is_err());
+        assert!(SurfGreen::from_model(&model, 0, 0.2, Some(0)).is_err());
     }
 
     #[test]
@@ -958,12 +1003,16 @@ mod tests {
     }
 
     #[test]
-    fn nonsquare_heatmap_preserves_x_y_order() {
+    fn nonsquare_arc_preserves_x_y_order_and_fractional_pixel_centers() {
         let data = array![[11.0, 12.0, 13.0], [21.0, 22.0, 23.0]];
-        let figure = surface_figure(&data, (0.0, 0.0, 1.0, 1.0), &[]);
+        let figure = arc_figure(&data, &KMesh::new([2, 3]).unwrap());
         let mut script = Vec::new();
         figure.echo(&mut script);
-        assert!(String::from_utf8_lossy(&script).contains("array=(2,3)"));
+        let text = String::from_utf8_lossy(&script);
+        assert!(text.contains("array=(2,3)"));
+        assert!(text.contains("set xrange [0.000000000000e0:5.000000000000e-1]"));
+        assert!(text.contains("set yrange [0.000000000000e0:6.666666666667e-1]"));
+        assert!(text.contains("dx=5.000000000000e-1 dy=3.333333333333e-1"));
         let expected: Vec<u8> = [11.0_f64, 21.0, 12.0, 22.0, 13.0, 23.0]
             .into_iter()
             .flat_map(f64::to_le_bytes)
@@ -976,20 +1025,78 @@ mod tests {
     }
 
     #[test]
+    fn path_images_and_ticks_follow_nonuniform_node_distances() {
+        let path = asymmetric_surface()
+            .kpath(&array![[0.0], [0.0625], [0.8125]], 5)
+            .unwrap();
+        let energy = EnergyGrid::new(-1.0, 1.0, 2).unwrap();
+        let data = array![[1., 2.], [3., 4.], [5., 6.], [7., 8.], [9., 10.]];
+        let figure = path_figure(&data, &path, &["G", "X", "M"], &energy);
+        let mut script = Vec::new();
+        figure.echo(&mut script);
+        let text = String::from_utf8_lossy(&script);
+        assert_eq!(text.matches(" with image").count(), 2);
+        assert!(text.contains("\"X\" 6.250000000000e-2 0"));
+        assert!(text.contains("set cbrange [-1.000000000000e1:1.000000000000e1]"));
+        // G–X spans one interval of width 1/16 and X–M three of width 1/4.
+        assert!(text.contains("origin=(1.562500000000e-2,-1.000000000000e0) dx=3.125000000000e-2"));
+        assert!(text.contains("origin=(1.250000000000e-1,-1.000000000000e0) dx=1.250000000000e-1"));
+        // Interior columns appear twice and the node is shared by both legs.
+        let expected: Vec<u8> = [
+            1.0_f64, 3., 2., 4., 3., 5., 5., 7., 7., 9., 4., 6., 6., 8., 8., 10.,
+        ]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+        assert!(script.windows(expected.len()).any(|b| b == expected));
+    }
+
+    #[test]
+    fn path_image_pixels_do_not_extend_across_short_legs() {
+        let path = asymmetric_surface()
+            .kpath(&array![[0.], [0.5], [0.5625], [0.9375]], 4)
+            .unwrap();
+        let energy = EnergyGrid::new(-1., 1., 2).unwrap();
+        let figure = path_figure(
+            &Array2::zeros((4, 2)),
+            &path,
+            &["A", "B", "C", "D"],
+            &energy,
+        );
+        let mut script = Vec::new();
+        figure.echo(&mut script);
+        let text = String::from_utf8_lossy(&script);
+        assert_eq!(text.matches("array=(2,2)").count(), 3);
+        // Each image spans exactly [origin - dx/2, origin + 3dx/2].
+        assert!(text.contains("origin=(1.250000000000e-1,-1.000000000000e0) dx=2.500000000000e-1"));
+        assert!(text.contains("origin=(5.156250000000e-1,-1.000000000000e0) dx=3.125000000000e-2"));
+        assert!(text.contains("origin=(6.562500000000e-1,-1.000000000000e0) dx=1.875000000000e-1"));
+    }
+
+    #[test]
     fn plotting_validates_before_files_and_propagates_io_errors() {
         let surface = asymmetric_surface();
         let path =
             std::env::temp_dir().join(format!("rustb-surface-errors-{}", std::process::id()));
         let name = path.to_str().unwrap();
-        let kpath = array![[0.0], [1.0]];
+        let kpath = surface.kpath(&array![[0.0], [1.0]], 4).unwrap();
+        let energy = EnergyGrid::new(-1.0, 1.0, 2).unwrap();
         assert!(
             surface
-                .show_surf_state(name, &kpath, &["G"], 2, -1.0, 1.0, 2)
+                .show_surf_state(name, &kpath, &["G"], &energy)
                 .is_err()
         );
+        let fixed = EnergyGrid::new(0.0, 0.0, 2).unwrap();
         assert!(
             surface
-                .show_surf_state(name, &kpath, &["G", "G"], 2, 0.0, 0.0, 2)
+                .show_surf_state(name, &kpath, &["G", "G"], &fixed)
+                .is_err()
+        );
+        let mut malformed = kpath.clone();
+        malformed.distance = array![];
+        assert!(
+            surface
+                .show_surf_state(name, &malformed, &["G", "G"], &energy)
                 .is_err()
         );
         let mut invalid_density = surface.clone();
@@ -1001,41 +1108,70 @@ mod tests {
         }
         assert!(
             invalid_density
-                .show_surf_state(name, &kpath, &["G", "G"], 2, -1.0, 1.0, 2)
+                .show_surf_state(name, &kpath, &["G", "G"], &energy)
                 .is_err()
         );
         assert!(!path.exists());
         File::create(&path).unwrap();
         assert!(matches!(
-            surface.show_surf_state(name, &kpath, &["G", "G"], 2, -1.0, 1.0, 2),
+            surface.show_surf_state(name, &kpath, &["G", "G"], &energy),
             Err(TbError::Io(_))
         ));
         let surface2d = surface_for_k_path();
+        for shape in [[1, 2], [3, 1]] {
+            assert!(matches!(
+                surface2d.show_arc_state(name, &KMesh::new(shape).unwrap(), 0.0),
+                Err(TbError::InvalidSurfaceParameter {
+                    parameter: "mesh",
+                    ..
+                })
+            ));
+        }
+        let mesh = KMesh::new([2, 3]).unwrap();
         assert!(matches!(
-            surface2d.show_arc_state(name, &array![2, 3], 0.0),
+            surface2d.show_arc_state(name, &mesh, 0.0),
             Err(TbError::Io(_))
         ));
-        assert!(surface2d.show_arc_state(name, &array![2], 0.0).is_err());
-        assert!(surface2d.show_arc_state(name, &array![2, 0], 0.0).is_err());
+        assert!(matches!(
+            surface.show_arc_state(name, &mesh, 0.0),
+            Err(TbError::InvalidDimension { .. })
+        ));
+        assert!(KMesh::new([2, 0]).is_err());
         std::fs::remove_file(&path).unwrap();
-        // An existing directory at the data filename exercises File::create,
-        // independently of the create_dir_all error above.
-        create_dir_all(path.join("dos.surf_l")).unwrap();
+        // Block the third data file. Both prior tables must be complete
+        // before any attempt to launch gnuplot, with round-trip precision.
+        create_dir_all(path.join("dos.surf_bulk")).unwrap();
+        let energy = EnergyGrid::new(-1.0e-8, 1.0, 3).unwrap();
         assert!(matches!(
-            surface.show_surf_state(name, &kpath, &["G", "G"], 2, -1.0, 1.0, 2),
+            surface.show_surf_state(name, &kpath, &["G", "G"], &energy),
             Err(TbError::Io(_))
         ));
+        assert!(!path.join("surf_state_l.pdf").exists());
+        let spectrum = surface.spectrum(&kpath, &energy).unwrap();
+        for (suffix, data) in [("l", spectrum.left), ("r", spectrum.right)] {
+            let table = std::fs::read_to_string(path.join(format!("dos.surf_{suffix}"))).unwrap();
+            let mut fields = table.split_whitespace().map(|s| s.parse::<f64>().unwrap());
+            for ((i, j), &value) in log_normalize(&data).unwrap().indexed_iter() {
+                assert_eq!(fields.next(), Some(kpath.distance[i]));
+                assert_eq!(fields.next(), Some(energy[j]));
+                assert_eq!(fields.next(), Some(value));
+            }
+            assert_eq!(fields.next(), None);
+        }
         std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
     fn plotting_reports_spawn_and_exit_errors() {
-        let figure = surface_figure(&array![[1.0, 2.0], [3.0, 4.0]], (0.0, 0.0, 1.0, 1.0), &[]);
+        let figure = arc_figure(
+            &array![[1.0, 2.0], [3.0, 4.0]],
+            &KMesh::new([2, 2]).unwrap(),
+        );
         assert!(matches!(
-            render_surface(&figure, &mut Command::new("/missing/rustb-gnuplot")),
+            render(&figure, &mut Command::new("/missing/rustb-gnuplot")),
             Err(TbError::Io(_))
         ));
-        let error = render_surface(
+        let error = render(
             &figure,
             Command::new("sh")
                 .arg("-c")
@@ -1046,14 +1182,14 @@ mod tests {
     }
 
     fn surface_for_k_path() -> SurfGreen {
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             array![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
             array![[0.0, 0.0, 0.0]],
             None,
         )
         .unwrap();
-        model.set_hop(1.0, 0, 0, &array![0, 0, 1], None);
-        SurfGreen::from_Model(&model, 2, 1e-3, None).unwrap()
+        model.set_hop(1.0, 0, 0, &array![0, 0, 1], None).unwrap();
+        SurfGreen::from_model(&model, 2, 1e-3, None).unwrap()
     }
 
     #[test]
@@ -1066,7 +1202,12 @@ mod tests {
             [1.000000001, 1.000000001]
         ];
         for nk in [4, 11] {
-            let (points, distances, nodes) = surface.k_path(&path, nk).unwrap();
+            let KPath {
+                points,
+                distance: distances,
+                nodes,
+                ..
+            } = surface.kpath(&path, nk).unwrap();
             assert_eq!(points.dim(), (nk, 2));
             assert!(points.iter().chain(distances.iter()).all(|x| x.is_finite()));
             assert!(distances.windows(2).into_iter().all(|w| w[1] > w[0]));
@@ -1092,7 +1233,12 @@ mod tests {
         // The two segment lengths are 1 and 2. Five intervals put the middle
         // node at round(5/3) = 2, then split the second segment in thirds.
         let path = array![[0.0, 0.0], [1.0, 1.0], [1.0, 3.0]];
-        let (points, distances, nodes) = surface.k_path(&path, 6).unwrap();
+        let KPath {
+            points,
+            distance: distances,
+            nodes,
+            ..
+        } = surface.kpath(&path, 6).unwrap();
         let expected_points = array![
             [0.0, 0.0],
             [0.5, 0.5],
@@ -1127,7 +1273,7 @@ mod tests {
             array![[0.0, 0.0], [1.0, f64::INFINITY]],
             array![[0.0, 0.0], [f64::NEG_INFINITY, 1.0]],
         ] {
-            assert!(surface.k_path(&path, 5).is_err(), "path: {path:?}");
+            assert!(surface.kpath(&path, 5).is_err(), "path: {path:?}");
         }
     }
 
@@ -1136,7 +1282,7 @@ mod tests {
         let surface = surface_for_k_path();
         let path = array![[0.0, 0.0], [1.0, 1.0], [1.0, 3.0]];
         for nk in [0, 1, 2] {
-            assert!(surface.k_path(&path, nk).is_err(), "nk: {nk}");
+            assert!(surface.kpath(&path, nk).is_err(), "nk: {nk}");
         }
     }
 
@@ -1145,7 +1291,7 @@ mod tests {
         let mut surface = surface_for_k_path();
         surface.lat = array![[1.0, 1.0], [2.0, 2.0]];
         assert!(matches!(
-            surface.k_path(&array![[0.0, 0.0], [1.0, 1.0]], 3),
+            surface.kpath(&array![[0.0, 0.0], [1.0, 1.0]], 3),
             Err(TbError::Linalg(_))
         ));
     }
@@ -1161,7 +1307,7 @@ mod tests {
             Array2::eye(3),
         ] {
             surface.lat = lat;
-            assert!(surface.k_path(&path, 3).is_err(), "lat: {:?}", surface.lat);
+            assert!(surface.kpath(&path, 3).is_err(), "lat: {:?}", surface.lat);
         }
     }
 }
