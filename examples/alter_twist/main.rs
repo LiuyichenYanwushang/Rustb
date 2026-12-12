@@ -1,6 +1,4 @@
 use Rustb::*;
-use gnuplot::AxesCommon;
-use gnuplot::{Color, Figure, Fix, LineStyle, Major, Solid};
 use ndarray::linalg::kron;
 use ndarray::*;
 use ndarray_linalg::Determinant;
@@ -11,7 +9,7 @@ use std::fs::File;
 use std::fs::create_dir_all;
 use std::io::{BufWriter, Write};
 use std::ops::MulAssign;
-use std::str::FromStr;
+use std::path::Path;
 fn main() -> Rustb::Result<()> {
     let li = Complex::i();
     let zero_energy: f64 = 0.;
@@ -170,36 +168,9 @@ fn main() -> Rustb::Result<()> {
     let kpath = model_up.kpath(&path, nk)?;
     let band_up = model_up.energies(on(&kpath).parallel())?;
     let band_dn = model_dn.energies(on(&kpath).parallel())?;
-    let k_node = &kpath.nodes;
-    let name = String::from_str("target/example-output/alter_twist/band_alter").unwrap();
-    create_dir_all(name.clone()).expect("can't creat the file");
-    let mut fg = Figure::new();
-    let x: Vec<f64> = kpath.distance.to_vec();
-    let axes = fg.axes2d();
-    for i in 0..model_up.nsta() {
-        let y: Vec<f64> = band_up.slice(s![.., i]).to_owned().to_vec();
-        axes.lines(&x, &y, &[Color("red"), LineStyle(Solid)]);
-    }
-
-    for i in 0..model_up.nsta() {
-        let y: Vec<f64> = band_dn.slice(s![.., i]).to_owned().to_vec();
-        axes.lines(&x, &y, &[Color("blue"), LineStyle(Solid)]);
-    }
-    let axes = axes.set_x_range(Fix(0.0), Fix(k_node[[k_node.len() - 1]]));
-    let label = label.clone();
-    let mut show_ticks = Vec::new();
-    for i in 0..k_node.len() {
-        let A = k_node[[i]];
-        let B = label[i];
-        show_ticks.push(Major(A, Fix(B)));
-    }
-    axes.set_x_ticks_custom(show_ticks.into_iter(), &[], &[]);
-
-    let k_node = k_node.to_vec();
-    let mut pdf_name = name.clone();
-    pdf_name.push_str("/plot.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    let dir = Path::new("target/example-output/alter_twist/band_alter");
+    create_dir_all(dir)?;
+    plot::Axes::default().spin_bands(&kpath, &band_up, &band_dn, &label, dir.join("plot.pdf"))?;
 
     //-------------开始计算霍尔电导--------------------
 
@@ -230,116 +201,43 @@ fn main() -> Rustb::Result<()> {
             Ok((cond_xx, cond_xy))
         })
         .collect::<Rustb::Result<_>>()?;
-    //let result=Array1::from_vec(result);
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
-        .iter()
-        .zip(result_x.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result_x.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/alter_twist/plot_xx.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    let plot_polar = |values: &[f64], output: &str| {
+        let (x, y): (Vec<_>, Vec<_>) = theta
+            .iter()
+            .zip(values)
+            .map(|(angle, value)| (angle.cos() * value.abs(), angle.sin() * value.abs()))
+            .unzip();
+        plot::Axes {
+            square: true,
+            ..Default::default()
+        }
+        .line(&x, &y, output)
+    };
+    plot_polar(&result_x, "target/example-output/alter_twist/plot_xx.pdf")?;
+    plot_polar(&result_y, "target/example-output/alter_twist/plot_xy.pdf")?;
 
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
+    let norm: Vec<_> = result_x
         .iter()
-        .zip(result_y.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result_y.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/alter_twist/plot_xy.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
-
-    let result: Vec<_> = result_x
-        .iter()
-        .zip(result_y.iter())
-        .map(|(x, y)| y / (x.powi(2) + y.powi(2)).sqrt())
-        .collect();
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/alter_twist/plot_odd.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
-
-    let result: Vec<_> = result_x
-        .iter()
-        .zip(result_y.iter())
+        .zip(&result_y)
         .map(|(x, y)| (x.powi(2) + y.powi(2)).sqrt())
         .collect();
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/alter_twist/plot_all.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
-
-    let result: Vec<_> = result_x
-        .iter()
-        .zip(result_y.iter())
-        .map(|(x, y)| y / x)
-        .collect();
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/alter_twist/plot_ratio.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    // Leave a gap where the ratio is undefined, without changing the raw conductivities.
+    let ratio = |denominator: &[f64]| {
+        result_y
+            .iter()
+            .zip(denominator)
+            .map(|(y, d)| if *d == 0.0 { f64::NAN } else { y / d })
+            .collect::<Vec<_>>()
+    };
+    plot_polar(
+        &ratio(&norm),
+        "target/example-output/alter_twist/plot_odd.pdf",
+    )?;
+    plot_polar(&norm, "target/example-output/alter_twist/plot_all.pdf")?;
+    plot_polar(
+        &ratio(&result_x),
+        "target/example-output/alter_twist/plot_ratio.pdf",
+    )?;
 
     let mut name = String::new();
     name.push_str("target/example-output/alter_twist/data.txt");

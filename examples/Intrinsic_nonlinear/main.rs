@@ -1,5 +1,4 @@
 use Rustb::*;
-use gnuplot::{AxesCommon, Color, Figure, Fix};
 use ndarray::*;
 use num_complex::Complex;
 ///主要参考这篇文章 10.1103/PhysRevLett.127.277202
@@ -51,19 +50,15 @@ fn main() -> Result<()> {
         .conductivity;
 
     //开始绘制非线性电导
-    let mut fg = Figure::new();
-    let x: Vec<f64> = mu.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = sigma.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    //axes.set_y_range(Fix(-0.3),Fix(0.3));
-    axes.set_x_range(Fix(E_min), Fix(E_max));
-    fg.set_terminal(
-        "pdfcairo",
+    plot::Axes {
+        x_range: Some((E_min, E_max)),
+        ..Default::default()
+    }
+    .line(
+        &mu.to_vec(),
+        &sigma.to_vec(),
         "target/example-output/Intrinsic_nonlinear/result/nonlinear_in.pdf",
-    );
-    fg.show().expect("example plot output failed");
-    Ok(())
+    )
 }
 
 ///$$H=w\sin(k_x)+v_x \sin(k_x)\tau_x+v_y\sin(k_y)\tau_y\sigma_x+\Delta\tau_z$$

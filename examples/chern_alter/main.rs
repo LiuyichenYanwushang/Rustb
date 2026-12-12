@@ -1,5 +1,4 @@
 use Rustb::*;
-use gnuplot::{AxesCommon, Color, Figure, Fix};
 use ndarray::*;
 use num_complex::Complex;
 use std::f64::consts::PI;
@@ -95,17 +94,15 @@ fn main() -> Result<()> {
         )?
         .conductivity;
     //开始绘制非线性电导
-    let mut fg = Figure::new();
-    let x: Vec<f64> = mu.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = sigma.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    //axes.set_y_range(Fix(-10.0),Fix(10.0));
-    axes.set_x_range(Fix(E_min), Fix(E_max));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/chern_alter/nonlinear_ex.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    plot::Axes {
+        x_range: Some((E_min, E_max)),
+        ..Default::default()
+    }
+    .line(
+        &mu.to_vec(),
+        &sigma.to_vec(),
+        "target/example-output/chern_alter/nonlinear_ex.pdf",
+    )?;
 
     let E_min = -1.0;
     let E_max = 1.0;
@@ -125,16 +122,13 @@ fn main() -> Result<()> {
         .intrinsic_hall([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])?
         .conductivity;
     //开始绘制非线性电导
-    let mut fg = Figure::new();
-    let x: Vec<f64> = mu.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = sigma.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    //axes.set_y_range(Fix(-10.0),Fix(10.0));
-    axes.set_x_range(Fix(E_min), Fix(E_max));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/chern_alter/nonlinear_in.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
-    Ok(())
+    plot::Axes {
+        x_range: Some((E_min, E_max)),
+        ..Default::default()
+    }
+    .line(
+        &mu.to_vec(),
+        &sigma.to_vec(),
+        "target/example-output/chern_alter/nonlinear_in.pdf",
+    )
 }

@@ -1,6 +1,4 @@
 use Rustb::*;
-use gnuplot::Major;
-use gnuplot::{AxesCommon, Color, Figure, Fix, Font, Rotate, TextOffset};
 use ndarray::linalg::kron;
 use ndarray::*;
 use num_complex::Complex;
@@ -81,15 +79,8 @@ fn main() -> Result<()> {
     let dir_1 = arr1(&[1.0, 0.0, 0.0]);
     let dir_2 = arr1(&[0.0, 1.0, 0.0]);
     let occ = vec![0, 1, 2, 3];
-    show_wilson_loop(
-        &model,
-        &dir_1,
-        &dir_2,
-        &occ,
-        n,
-        n,
-        "target/example-output/Bi2F2/wcc.pdf",
-    );
+    let wcc = model.wannier_centre(&occ, &array![0.0, 0.0, 0.0], &dir_1, &dir_2, n, n)?;
+    plot::wannier_centres(&wcc, "target/example-output/Bi2F2/wcc.pdf")?;
 
     let nk: usize = 501;
     let green = SurfGreen::from_model(&model, 0, 1e-3, None)?;
@@ -98,7 +89,7 @@ fn main() -> Result<()> {
     let E_n = nk.clone();
     let path = [[-0.5, -0.5], [0.0, 0.0], [0.5, 0.5]];
     let path = arr2(&path);
-    let label = vec!["X", "{/symbol G}", "X"];
+    let label = vec!["X", "Γ", "X"];
     let path = green.kpath(&path, nk)?;
     let energy = EnergyGrid::new(E_min, E_max, E_n)?;
     green.show_surf_state("target/example-output/Bi2F2/surf", &path, &label, &energy)?;
@@ -472,77 +463,6 @@ fn add_altermagnetism_3(
     Ok(model)
 }
 
-fn show_wilson_loop(
-    model: &Model<true>,
-    dir_1: &Array1<f64>,
-    dir_2: &Array1<f64>,
-    occ: &Vec<usize>,
-    n1: usize,
-    n2: usize,
-    name: &str,
-) {
-    let wcc = model
-        .wannier_centre(occ, &array![0.0, 0.0, 0.0], dir_1, dir_2, n1, n2)
-        .unwrap();
-    let nocc = occ.len();
-    let mut fg = Figure::new();
-    let x: Vec<f64> = Array1::<f64>::linspace(0.0, 1.0, n2).to_vec();
-    let axes = fg.axes2d();
-    for j in -1..2 {
-        for i in 0..nocc {
-            let a = wcc.row(i).to_owned() + (j as f64) * 2.0 * PI;
-            let y: Vec<f64> = a.to_vec();
-            axes.points(
-                &x,
-                &y,
-                &[
-                    Color("black"),
-                    gnuplot::PointSymbol('O'),
-                    gnuplot::PointSize(0.2),
-                ],
-            );
-        }
-    }
-    let axes = axes.set_x_range(Fix(0.0), Fix(1.0));
-    let axes = axes.set_y_range(Fix(0.0), Fix(2.0 * PI));
-    let show_ticks = vec![
-        Major(0.0, Fix("0")),
-        Major(0.5, Fix("π")),
-        Major(1.0, Fix("2π")),
-    ];
-    axes.set_x_ticks_custom(
-        show_ticks.into_iter(),
-        &[],
-        &[Font("Times New Roman", 32.0)],
-    );
-    let show_ticks = vec![
-        Major(0.0, Fix("0")),
-        Major(PI, Fix("π")),
-        Major(2.0 * PI, Fix("2π")),
-    ];
-    axes.set_y_ticks_custom(
-        show_ticks.into_iter(),
-        &[],
-        &[Font("Times New Roman", 32.0)],
-    );
-    axes.set_x_label(
-        "k_x",
-        &[Font("Times New Roman", 32.0), TextOffset(0.0, -0.5)],
-    );
-    axes.set_y_label(
-        "WCC",
-        &[
-            Font("Times New Roman", 32.0),
-            Rotate(90.0),
-            TextOffset(-1.0, 0.0),
-        ],
-    );
-    //axes.set_margins(&[MarginLeft(0.1),MarginBottom(0.2),MarginRight(0.0)]);
-    axes.set_aspect_ratio(Fix(0.8));
-    fg.set_terminal("pdfcairo", name);
-    fg.show().expect("example output failed");
-}
-
 fn calculate_M(model: &Model<true>) -> Result<()> {
     //开始计算三个方向的占据态的磁矩
     let kvec = KMesh::new([101, 101, 1])?;
@@ -743,32 +663,7 @@ fn show_alter(model: &Model<true>, name: &str) -> Result<()> {
     let nk = 1001;
     let path = array![[-0.5, 0.25, 0.0], [0.5, 0.25, 0.0]];
     let path = model.kpath(&path, nk)?;
-    let knode = &path.nodes;
-    let (eval, evec) = model.eigenpairs(on(&path).parallel())?.into_parts();
-    let label = vec!["X1", "X2"];
-    let evec: Array3<f64> = evec.map(|x| x.norm_sqr());
-    let mut fg = Figure::new();
-    let x: Vec<f64> = path.distance.to_vec();
-    let axes = fg.axes2d();
-    for i in 0..model.nsta() {
-        let y: Vec<f64> = eval.slice(s![.., i]).to_owned().to_vec();
-        axes.lines(&x, &y, &[Color("black")]);
-    }
-    let axes = axes.set_x_range(Fix(0.0), Fix(knode[[knode.len() - 1]]));
-    let label = label.clone();
-    let mut show_ticks = Vec::new();
-    for i in 0..knode.len() {
-        let A = knode[[i]];
-        let B = label[i];
-        show_ticks.push(Major(A, Fix(B)));
-    }
-    axes.set_x_ticks_custom(show_ticks.into_iter(), &[], &[]);
-    let knode = knode.to_vec();
-    let mut pdf_name = String::new();
-    pdf_name.push_str(name);
-    create_dir_all(&pdf_name).expect("can't creat the file");
-    pdf_name.push_str("/plot.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
-    Ok(())
+    let eval = model.eigenpairs(on(&path).parallel())?.energies;
+    create_dir_all(name)?;
+    plot::Axes::default().bands(&path, &eval, &["X1", "X2"], format!("{name}/plot.pdf"))
 }

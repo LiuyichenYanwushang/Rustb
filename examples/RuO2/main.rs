@@ -1,6 +1,4 @@
 use Rustb::*;
-use gnuplot::AxesCommon;
-use gnuplot::{Color, Figure, Fix, LineStyle, Solid};
 use ndarray::linalg::kron;
 use ndarray::*;
 use ndarray_linalg::Determinant;
@@ -62,25 +60,16 @@ fn main() -> Rustb::Result<()> {
             conductivity_all(&model, &k_mesh, &dir_1, &dir_2, mu, spin, eta)
         })
         .collect::<Rustb::Result<_>>()?;
-    //let result=Array1::from_vec(result);
-    let mut fg = Figure::new();
-    let x: Vec<f64> = theta
+    let (x, y): (Vec<_>, Vec<_>) = theta
         .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.cos() * y.abs())
-        .collect();
-    let y: Vec<f64> = theta
-        .iter()
-        .zip(result.iter())
-        .map(|(x, y)| x.sin() * y.abs())
-        .collect();
-    let axes = fg.axes2d();
-    axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-    axes.set_aspect_ratio(Fix(1.0));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/RuO2/spin_current.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+        .zip(&result)
+        .map(|(angle, value)| (angle.cos() * value.abs(), angle.sin() * value.abs()))
+        .unzip();
+    plot::Axes {
+        square: true,
+        ..Default::default()
+    }
+    .line(&x, &y, "target/example-output/RuO2/spin_current.pdf")?;
     //---------------------画出来布里渊区内的分布----------------------------------
     let nk = 501;
     let k_mesh = arr1(&[nk, nk]);

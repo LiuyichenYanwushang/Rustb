@@ -19,7 +19,7 @@
 //!   Active cases produce 1–2 triangles, again with linear edge interpolation.
 //!
 //! Both methods return a set of line segments (2D) or triangles (3D) that
-//! are then rendered to PDF via gnuplot.
+//! are then rendered to PDF in Rust, without an external plotting program.
 //!
 //! [Marching squares]: https://en.wikipedia.org/wiki/Marching_squares
 //! [Marching tetrahedra]: https://en.wikipedia.org/wiki/Marching_tetrahedra
@@ -55,11 +55,17 @@
 //! ```
 
 use crate::error::{Result, TbError};
+use crate::plot::{
+    Axes, Canvas, auto_range, create_svg, draw_axes, insert_raster, pixel, plot_error, save_svg,
+};
 use crate::{KMesh, KPlane, Model, RMatrixData, Solve, on};
 use ndarray::prelude::*;
+use plotters::prelude::*;
+use plotters::style::text_anchor::{HPos, Pos, VPos};
+use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::process::Command;
+use std::path::Path;
 
 // ── Marching squares (2D) ────────────────────────────────────────────
 
@@ -313,69 +319,153 @@ fn tet_interp(
     interpolate_edge(kvec.row(ca), kvec.row(cb), va, vb, e_fermi)
 }
 
-// ── Gnuplot rendering ────────────────────────────────────────────────
+// ── Fermi surface rendering ──────────────────────────────────────────
 
-/// Plot 2D Fermi surface segments to a PDF file using gnuplot.
-///
-/// All bands use the same two fractional coordinate axes.
+const FIGURE_SIZE: (u32, u32) = (2650, 2400);
+const K_LABELS: [&str; 3] = ["k_x", "k_y", "k_z"];
+// Bound PDF complexity and stay well below the SVG parser's node limit.
+const MAX_VECTOR_ELEMENTS: usize = 100_000;
+
+fn raster_svg(
+    axes: impl FnOnce(&Canvas<'_>) -> Result<()>,
+    draw: impl FnOnce(&mut Pixmap) -> Result<()>,
+) -> Result<String> {
+    let mut image = Pixmap::new(FIGURE_SIZE.0, FIGURE_SIZE.1)
+        .ok_or_else(|| plot_error("invalid Fermi plot dimensions"))?;
+    draw(&mut image)?;
+    let mut svg = create_svg(FIGURE_SIZE, axes)?;
+    insert_raster(&mut svg, &image)?;
+    Ok(svg)
+}
+
 fn render_fermi_2d(
     all_segments: &[Vec<(Array1<f64>, Array1<f64>)>],
     name: &str,
-    [x, y]: [usize; 2],
+    axes: [usize; 2],
 ) -> Result<()> {
-    // Check if there are any segments to plot
-    let has_segments = all_segments.iter().any(|s| !s.is_empty());
-    if !has_segments {
-        return Err(TbError::NoBandsInEnergyRange);
-    }
-
-    use gnuplot::{AxesCommon, Color, Figure, Font, LineStyle, Solid};
-
-    let mut fg = Figure::new();
-    let axes = fg.axes2d();
-    let labels = ["k_x", "k_y", "k_z"];
-    axes.set_x_label(labels[x], &[Font("Times New Roman", 18.0)]);
-    axes.set_y_label(labels[y], &[Font("Times New Roman", 18.0)]);
-    axes.set_x_range(gnuplot::AutoOption::Auto, gnuplot::AutoOption::Auto);
-    axes.set_y_range(gnuplot::AutoOption::Auto, gnuplot::AutoOption::Auto);
-
-    let colors = [
-        "red", "blue", "green", "orange", "purple", "brown", "cyan", "magenta",
-    ];
-
-    for (band_idx, segments) in all_segments.iter().enumerate() {
-        if segments.is_empty() {
-            continue;
-        }
-        let color = colors[band_idx % colors.len()];
-        let mut xs = Vec::new();
-        let mut ys = Vec::new();
-        for (p1, p2) in segments {
-            xs.push(p1[x]);
-            ys.push(p1[y]);
-            xs.push(p2[x]);
-            ys.push(p2[y]);
-            xs.push(f64::NAN);
-            ys.push(f64::NAN);
-        }
-        axes.lines(&xs, &ys, &[Color(color), LineStyle(Solid)]);
-    }
-
+    let svg = contour_svg(all_segments, axes)?;
     fs::create_dir_all(name)?;
-    fg.set_terminal("pdfcairo", "fermi_surface.pdf");
-    crate::plot::render(&fg, Command::new("gnuplot").current_dir(name))
+    save_svg(&svg, &Path::new(name).join("fermi_surface.pdf"))
 }
 
-/// Plot 3D Fermi surface triangles to a PDF file using gnuplot.
-fn render_fermi_3d(triangles: &[[Array1<f64>; 3]], name: &str) -> Result<()> {
-    fs::create_dir_all(name)?;
-
-    let data_path = format!("{}/fermi_triangles.dat", name);
-
+fn contour_svg(
+    all_segments: &[Vec<(Array1<f64>, Array1<f64>)>],
+    [x, y]: [usize; 2],
+) -> Result<String> {
+    if all_segments.iter().all(Vec::is_empty) {
+        return Err(TbError::NoBandsInEnergyRange);
+    }
+    let vertices = all_segments.iter().flatten().flat_map(|(a, b)| [a, b]);
+    if vertices
+        .clone()
+        .any(|v| !v[x].is_finite() || !v[y].is_finite())
     {
-        // Buffer the many small per-vertex writes into large flushes.
-        let mut f = BufWriter::with_capacity(1 << 20, fs::File::create(&data_path)?);
-        for tri in triangles {
+        return Err(plot_error("nonfinite Fermi contour vertex"));
+    }
+    let xr = auto_range(vertices.clone().map(|v| v[x]))?;
+    let yr = auto_range(vertices.map(|v| v[y]))?;
+    let bounds = [495, 140, 2415, 2060];
+    let [left, top, right, bottom] = bounds;
+    let axes = Axes {
+        x_label: K_LABELS[x],
+        y_label: K_LABELS[y],
+        ..Default::default()
+    };
+    let frame = |root: &Canvas<'_>| draw_axes(root, &axes, bounds, xr, yr);
+    let position = |v: &Array1<f64>| (pixel(v[x], xr, left, right), pixel(v[y], yr, bottom, top));
+    let colors = [
+        RED,
+        BLUE,
+        GREEN,
+        RGBColor(255, 165, 0),
+        RGBColor(160, 32, 240),
+        RGBColor(165, 42, 42),
+        CYAN,
+        MAGENTA,
+    ];
+    let bands = all_segments
+        .iter()
+        .enumerate()
+        .map(|(i, segments)| (colors[i % colors.len()], segments));
+    if all_segments.iter().map(Vec::len).sum::<usize>() > MAX_VECTOR_ELEMENTS {
+        return raster_svg(frame, |image| {
+            let mut paint = Paint::default();
+            let stroke = Stroke {
+                width: 9.,
+                ..Default::default()
+            };
+            let mut builder = PathBuilder::new();
+            for (RGBColor(r, g, b), segments) in bands {
+                paint.set_color_rgba8(r, g, b, 255);
+                // Bound stroke expansion, and start a fresh subpath for each cell.
+                for chunk in segments.chunks(1024) {
+                    for (a, b) in chunk {
+                        let [(x0, y0), (x1, y1)] = [a, b].map(position);
+                        // Butt caps would silently erase a subpixel pocket.
+                        if (x0, y0) == (x1, y1) {
+                            if a[x] != b[x] || a[y] != b[y] {
+                                let dot = PathBuilder::from_circle(x0 as f32, y0 as f32, 4.)
+                                    .ok_or_else(|| plot_error("invalid contour point"))?;
+                                image.fill_path(
+                                    &dot,
+                                    &paint,
+                                    FillRule::Winding,
+                                    Transform::identity(),
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                        builder.move_to(x0 as f32, y0 as f32);
+                        builder.line_to(x1 as f32, y1 as f32);
+                    }
+                    if builder.is_empty() {
+                        continue;
+                    }
+                    let path = builder
+                        .finish()
+                        .ok_or_else(|| plot_error("invalid contour path"))?;
+                    image.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                    builder = path.clear();
+                }
+            }
+            Ok(())
+        });
+    }
+    create_svg(FIGURE_SIZE, |root| {
+        for (color, segments) in bands {
+            let style = color.stroke_width(9);
+            for (a, b) in segments {
+                // Consecutive cells can belong to entirely separate pockets.
+                let [p, q] = [a, b].map(position);
+                if p != q {
+                    root.draw(&PathElement::new([p, q], style))
+                        .map_err(plot_error)?;
+                } else if a[x] != b[x] || a[y] != b[y] {
+                    root.draw(&Circle::new(p, 4, color.filled()))
+                        .map_err(plot_error)?;
+                }
+            }
+        }
+        frame(root)
+    })
+}
+
+fn render_fermi_3d(triangles: Vec<[Array1<f64>; 3]>, name: &str) -> Result<()> {
+    if triangles
+        .iter()
+        .flatten()
+        .any(|v| v.iter().any(|k| !k.is_finite()))
+    {
+        return Err(plot_error("nonfinite Fermi surface vertex"));
+    }
+    let dir = Path::new(name);
+    fs::create_dir_all(dir)?;
+    {
+        // Preserve extraction order and precision in the table, not painter's order.
+        let data = fs::File::create(dir.join("fermi_triangles.dat"))?;
+        let mut f = BufWriter::with_capacity(1 << 20, data);
+        for tri in &triangles {
             for v in tri {
                 writeln!(f, "{:.8} {:.8} {:.8}", v[0], v[1], v[2])?;
             }
@@ -383,23 +473,142 @@ fn render_fermi_3d(triangles: &[[Array1<f64>; 3]], name: &str) -> Result<()> {
         }
         f.flush()?;
     }
+    save_svg(&surface_svg(triangles)?, &dir.join("fermi_surface.pdf"))
+}
 
-    // Each blank-line-delimited triple is a separate polygon. `with pm3d`
-    // would treat adjacent triples as grid scans and join unrelated pockets.
-    let status = Command::new("gnuplot")
-        .current_dir(name)
-        .arg("-e")
-        .arg(
-            "set terminal pdfcairo; set output 'fermi_surface.pdf'; \
-              set pm3d depthorder; set style fill transparent solid 0.5; set view 60, 30; \
-              set xlabel 'k_x' font 'Times New Roman,18'; \
-              set ylabel 'k_y' font 'Times New Roman,18'; \
-              set zlabel 'k_z' font 'Times New Roman,18'; \
-              splot 'fermi_triangles.dat' with polygons fillcolor palette notitle",
-        )
-        .status()?;
-    if !status.success() {
-        return Err(TbError::Other("gnuplot exited with error".into()));
+// Orthographic view of the fractional unit cube, rotated 30° and tilted 60°.
+// The third camera coordinate increases towards the viewer.
+fn project(x: f64, y: f64, z: f64) -> ((f64, f64), f64) {
+    let c = 3_f64.sqrt() / 2.;
+    let right = c * x + 0.5 * y;
+    let back = c * y - 0.5 * x;
+    let up = 0.5 * back + c * z;
+    let screen = (350. + 1250. * right, 1800. - 1250. * up);
+    (screen, 0.5 * z - c * back)
+}
+
+// Only Plotters needs integer coordinates; keep subpixel detail for dense meshes.
+fn vector_point((x, y): (f64, f64)) -> (i32, i32) {
+    (x.round() as i32, y.round() as i32)
+}
+
+// The original black–violet–orange–yellow palette (RGB formulae 7, 5, 15).
+fn height_color(z: f64) -> RGBColor {
+    let channel = |v: f64| (255. * v).round() as u8;
+    RGBColor(
+        channel(z.sqrt()),
+        channel(z * z * z),
+        channel((std::f64::consts::TAU * z).sin().max(0.)),
+    )
+}
+
+fn surface_svg(triangles: Vec<[Array1<f64>; 3]>) -> Result<String> {
+    // Project once and release the vertex arrays before sorting and PDF conversion.
+    let mut faces: Vec<_> = triangles
+        .into_iter()
+        .map(|tri| {
+            let mut depth = 0.;
+            let mut height = 0.;
+            let points = tri.map(|v| {
+                let (xy, d) = project(v[0], v[1], v[2]);
+                depth += d;
+                height += v[2];
+                xy
+            });
+            (depth, points, height_color(height / 3.))
+        })
+        .collect();
+    // Stable far-to-near centroid order keeps ties in marching order.
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if faces.len() > MAX_VECTOR_ELEMENTS {
+        return raster_svg(draw_surface_axes, |image| {
+            let mut builder = PathBuilder::with_capacity(4, 3);
+            let mut paint = Paint::default();
+            for (_, points, RGBColor(r, g, b)) in faces {
+                let [(x0, y0), (x1, y1), (x2, y2)] = points.map(|(x, y)| (x as f32, y as f32));
+                if (x1 - x0) * (y2 - y0) == (x2 - x0) * (y1 - y0) {
+                    continue; // Zero projected area, still included in the numeric table.
+                }
+                builder.move_to(x0, y0);
+                builder.line_to(x1, y1);
+                builder.line_to(x2, y2);
+                builder.close();
+                let path = builder
+                    .finish()
+                    .ok_or_else(|| plot_error("invalid triangle path"))?;
+                paint.set_color_rgba8(r, g, b, 128);
+                image.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                builder = path.clear();
+            }
+            Ok(())
+        });
+    }
+    let svg = create_svg(FIGURE_SIZE, |root| {
+        for (_, points, color) in faces {
+            root.draw(&Polygon::new(
+                points.map(vector_point),
+                color.mix(0.5).filled(),
+            ))
+            .map_err(plot_error)?;
+        }
+        draw_surface_axes(root)
+    })?;
+    // These polygons have no stroke. Fill alpha is equivalent, and avoids
+    // svg2pdf creating a separate compressed transparency group per triangle.
+    Ok(svg.replace("<polygon opacity=", "<polygon fill-opacity="))
+}
+
+fn draw_surface_axes(root: &Canvas<'_>) -> Result<()> {
+    let point = |x, y, z| vector_point(project(x, y, z).0);
+    let axes = [
+        point(0., 0., 1.),
+        point(0., 0., 0.),
+        point(1., 0., 0.),
+        point(1., 1., 0.),
+    ];
+    let ink = RGBColor(25, 34, 49);
+    let style = ink.stroke_width(5);
+    root.draw(&PathElement::new(axes, style))
+        .map_err(plot_error)?;
+    for i in 0..100 {
+        let y = 1900 - 16 * i;
+        let fill = height_color(i as f64 / 99.).filled();
+        root.draw(&Rectangle::new([(2250, y - 16), (2340, y + 1)], fill))
+            .map_err(plot_error)?;
+    }
+    root.draw(&Rectangle::new([(2250, 300), (2340, 1900)], style))
+        .map_err(plot_error)?;
+    let text = TextStyle::from(("serif", 76).into_font())
+        .color(&ink)
+        .pos(Pos::new(HPos::Center, VPos::Center));
+    for i in 0..=4 {
+        let t = i as f64 / 4.;
+        let label = t.to_string();
+        for ((x, y), dx, dy) in [
+            (point(t, 0., 0.), -6, 16),
+            (point(1., t, 0.), 15, 14),
+            (point(0., 0., t), -21, 0),
+            ((2340, 1900 - i * 400), 21, 0),
+        ] {
+            root.draw(&PathElement::new([(x, y), (x + dx, y + dy)], style))
+                .map_err(plot_error)?;
+            root.draw_text(&label, &text, (x + 5 * dx, y + 5 * dy))
+                .map_err(plot_error)?;
+        }
+    }
+    for (label, pos) in [
+        (K_LABELS[0], (820, 2170)),
+        (K_LABELS[1], (1930, 2020)),
+        (K_LABELS[2], (85, 1260)),
+        (K_LABELS[2], (2295, 202)),
+    ] {
+        root.draw_text(label, &text, pos).map_err(plot_error)?;
     }
     Ok(())
 }
@@ -660,7 +869,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     ///
     /// Uses marching squares in 2D and marching tetrahedra in 3D. The 3D
     /// renderer writes `fermi_triangles.dat` (blank-line-separated triples)
-    /// and requires gnuplot 5.4 or newer for independent polygon rendering.
+    /// in extraction order and draws translucent triangles back to front by
+    /// centroid depth. The color scale shows fractional `k_z` from 0 to 1.
+    /// Above 100,000 segments or triangles, only the data layer is rasterized
+    /// at 2650 × 2400 pixels. Axes, labels and the color scale stay vector.
     ///
     /// # Arguments
     /// * `k_mesh` - A 2D or 3D mesh with at least two samples per axis.
@@ -763,12 +975,14 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         if triangles.is_empty() {
             return Err(TbError::NoBandsInEnergyRange);
         }
-        render_fermi_3d(&triangles, name)
+        render_fermi_3d(triangles, name)
     }
 }
 
 impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
-    /// Show the Fermi surface on a user‑specified k‑plane.
+    /// Show the Fermi surface on a user‑specified k‑plane. As in
+    /// [`Model::show_fermi_surface`], dense contours use a raster data layer
+    /// beneath vector axes.
     ///
     /// The plane is defined by an origin and two spanning vectors in
     /// fractional reciprocal coordinates:
@@ -951,6 +1165,101 @@ mod tests {
     }
 
     #[test]
+    fn contours_keep_disconnected_segments_and_original_band_colors() -> Result<()> {
+        // A vertical slice with a constant k_z contour, and a missing band in between.
+        let point = |y| array![0., y, 0.375];
+        let bands = [
+            vec![(point(0.), point(0.125)), (point(0.75), point(1.))],
+            vec![],
+            vec![(point(0.5), point(0.625))],
+        ];
+        let svg = contour_svg(&bands, [1, 2])?;
+        assert!(svg.contains("k_y") && svg.contains("k_z") && !svg.contains("k_x"));
+        let red: Vec<_> = svg
+            .lines()
+            .filter(|s| s.contains("stroke=\"#FF0000\""))
+            .collect();
+        assert_eq!(red.len(), 2);
+        assert_ne!(red[0], red[1]);
+        assert!(red.iter().all(|line| line.matches(',').count() == 2));
+        assert_eq!(svg.matches("stroke=\"#00FF00\"").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn surface_orders_independent_translucent_faces_by_camera_depth() -> Result<()> {
+        let tri = |y, z| {
+            [
+                array![0., y, z],
+                array![0.125, y, z],
+                array![0., y + 0.125, z],
+            ]
+        };
+        // The rear face is higher than the middle face; sorting by k_z is wrong.
+        let svg = surface_svg(vec![tri(0., 0.75), tri(0.75, 0.25), tri(0., 0.)])?;
+        let faces: Vec<_> = svg.lines().filter(|s| s.starts_with("<polygon ")).collect();
+        assert_eq!(faces.len(), 3);
+        for (face, color) in faces.iter().zip(["#8004FF", "#000000", "#DD6C00"]) {
+            assert!(face.contains(color) && face.contains("fill-opacity=\"0.5\""));
+            assert_eq!(face.matches(',').count(), 3);
+        }
+        assert!(svg.contains("k_x") && svg.contains("k_y"));
+        assert_eq!(svg.matches("k_z").count(), 2); // z axis and color bar
+        assert!(svg.contains("fill=\"#FFFF00\""));
+        Ok(())
+    }
+
+    fn raster_layer(svg: &str) -> Pixmap {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let (background, image) = svg.split_once("data:image/png;base64,").unwrap();
+        let (data, axes) = image.split_once('"').unwrap();
+        assert!(background.contains("<rect") && axes.contains("<text"));
+        Pixmap::decode_png(&STANDARD.decode(data).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dense_contours_rasterize_separate_colored_segments() -> Result<()> {
+        let bands = [
+            vec![(array![0., 0.], array![0., 0.]); MAX_VECTOR_ELEMENTS],
+            vec![
+                (array![0., 0.], array![0.25, 0.]),
+                (array![0.75, 0.], array![1., 0.]),
+                (array![0.5, 0.], array![0.500001, 0.]),
+            ],
+        ];
+        assert!(contour_svg(&bands[1..], [0, 1])?.contains("<circle"));
+        let image = raster_layer(&contour_svg(&bands, [0, 1])?);
+        assert_eq!(image.pixel(800, 1100).unwrap().blue(), 255);
+        assert_eq!(image.pixel(1260, 1100).unwrap().alpha(), 0); // gap
+        assert_eq!(image.pixel(1455, 1100).unwrap().blue(), 255); // subpixel pocket
+        assert_eq!(image.pixel(2110, 1100).unwrap().blue(), 255);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_surface_blends_translucent_triangles_back_to_front() -> Result<()> {
+        // Pad with zero-area faces to exercise the actual threshold. Translate
+        // the two visible faces along the view direction so they project identically.
+        let mut faces = vec![[0.; 3].map(|v| array![v, v, v]); MAX_VECTOR_ELEMENTS];
+        let tri = |x, y, z| {
+            [
+                array![x, y, z],
+                array![x + 0.25, y, z],
+                array![x, y + 0.25, z],
+            ]
+        };
+        faces.push(tri(3_f64.sqrt() / 8., 0.25, 0.5)); // near, red
+        faces.push(tri(0., 0.625, 0.25)); // far, violet
+        let svg = surface_svg(faces)?;
+        assert!(!svg.contains("<polygon ") && svg.contains("k_z"));
+        let image = raster_layer(&svg);
+        let ((x, y), _) = project(0.05, 0.675, 0.25);
+        let p = image.pixel(x as u32, y as u32).unwrap();
+        assert!((190..=193).contains(&p.alpha()) && p.red() > p.blue());
+        Ok(())
+    }
+
+    #[test]
     fn noncubic_mesh_and_vertical_plane_use_their_own_fast_axis() -> Result<()> {
         let mut model = Model::<false, 3>::new(Array2::eye(3), Array2::zeros((1, 3)), None)?;
         model.add_hop(1., 0, 0, &array![1, 0, 0], None)?;
@@ -1035,6 +1344,11 @@ mod tests {
         );
         let plane = KPlane::new([0.; 3], [1., 0., 0.], [2., 0., 0.], [3, 4])?;
         assert!(model.show_fermi_surface_plane(&plane, 0., &path).is_err());
+        let plane = KPlane::new([0.; 3], [1., 0., 0.], [0., 0., 1.], [3, 4])?;
+        assert!(matches!(
+            model.show_fermi_surface_plane(&plane, 1., &path),
+            Err(TbError::NoBandsInEnergyRange)
+        ));
         assert!(matches!(
             model.show_fermi_surface(&KMesh::new([2; 3])?, 1., &path),
             Err(TbError::NoBandsInEnergyRange)

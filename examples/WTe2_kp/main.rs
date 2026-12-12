@@ -1,5 +1,4 @@
 use Rustb::*;
-use gnuplot::{AxesCommon, Color, Figure, Fix};
 use ndarray::*;
 use ndarray_linalg::Determinant;
 use num_complex::Complex;
@@ -55,18 +54,16 @@ fn main() -> Rustb::Result<()> {
     let sigma = sigma / (2.0 * PI).powi(2);
 
     //开始绘制非线性电导
-    let mut fg = Figure::new();
-    let x: Vec<f64> = mu.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = sigma.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    axes.set_y_range(Fix(-0.3), Fix(0.3));
-    axes.set_x_range(Fix(E_min), Fix(E_max));
-    let mut show_ticks = Vec::<String>::new();
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/WTe2_kp/result/nonlinear_ex.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    plot::Axes {
+        x_range: Some((E_min, E_max)),
+        y_range: Some((-0.3, 0.3)),
+        ..Default::default()
+    }
+    .line(
+        &mu.to_vec(),
+        &sigma.to_vec(),
+        "target/example-output/WTe2_kp/result/nonlinear_ex.pdf",
+    )?;
 
     let nk: usize = 500;
     let kmesh = arr1(&[nk, nk]);
@@ -100,19 +97,16 @@ fn main() -> Rustb::Result<()> {
             .conductivity;
         omega[[i]] = sigma.iter().fold(f64::NAN, |a, &b| a.min(b)) * model.lat.det().unwrap();
     }
-    let mut fg = Figure::new();
-    let x: Vec<f64> = t.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = omega.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    axes.set_y_range(Fix(-8.0), Fix(0.0));
-    axes.set_x_range(Fix(0.0), Fix(2.0 * v));
-    let mut show_ticks = Vec::<String>::new();
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/WTe2_kp/result/nonlinear_t.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
-    Ok(())
+    plot::Axes {
+        x_range: Some((0.0, 2.0 * v)),
+        y_range: Some((-8.0, 0.0)),
+        ..Default::default()
+    }
+    .line(
+        &t.to_vec(),
+        &omega.to_vec(),
+        "target/example-output/WTe2_kp/result/nonlinear_t.pdf",
+    )
 }
 
 fn gen_model(t: f64, v: f64, ap: f64, eta: f64, m: f64) -> Rustb::Result<Model<false, 2>> {

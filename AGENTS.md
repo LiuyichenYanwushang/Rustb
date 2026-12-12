@@ -269,7 +269,7 @@ Simplex-quadrature tests involve heavy floating-point loops (band tracking,
 K-quadrature, energy-cut).  Debug builds are 10-50x slower and can cause
 timeouts.  Always test with `--release`.
 
-Tests generate PDF plots via gnuplot (`pdfcairo` terminal).
+Tests render PDFs in-process using the native `plot` module, including on headless nodes.
 
 ### Development
 ```bash
@@ -448,7 +448,7 @@ All trait impls: `impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Trait
 | `lib.rs` | Crate root, re-exports, integration tests |
 | `solve_ham.rs` | Parallel diagonalization (`solve_all_parallel`, `solve_range_onek`) |
 | `kpoints.rs`/`kpath.rs`/`kplane.rs` | k-mesh/k-path/k-plane generation |
-| `output.rs` | gnuplot plotting |
+| `output.rs`, `plot.rs` | Data export and native SVG, PDF and PNG rendering |
 | [model/utils.rs](<src/model/utils.rs>) | Public `find_R()` lattice-vector lookup, `remove_row()` and `remove_col()` |
 | `math.rs` | `comm()`, `anti_comm()`, `gauss()` smearing |
 | `atom_struct.rs` | `Atom` and `OrbProj` types |
@@ -619,7 +619,7 @@ diagonals. Restores k→−k cancellation for P-odd quantities.
 
 Three output paths in `fermi_surface.rs`:
 
-1. **`show_fermi_surface`** — gnuplot (2D/3D). Slow for 3D.
+1. **`show_fermi_surface`** — native PDF (2D segments or projected 3D triangles).
 2. **`write_bxsf`** — BXSF ASCII for XCrySDen/FermiSurfer. `Model<SPIN, 3, R>` only.
 3. **`write_spin_frmsf`** — FRMSF for spin-split Fermi surfaces (altermagnets).
 

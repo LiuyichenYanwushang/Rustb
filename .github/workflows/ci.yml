@@ -26,10 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install numerical and plotting libraries
+      - name: Install numerical libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libblas-dev liblapack-dev gfortran gnuplot-nox
+          sudo apt-get install -y libblas-dev liblapack-dev gfortran
           if [[ '${{ matrix.features }}' == openblas* ]]; then
             sudo apt-get install -y libopenblas-dev
           fi
