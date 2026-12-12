@@ -176,10 +176,10 @@
 //! The code first constructs $H(\mathbf{k}) = \sum\_{\mathbf{R}} H(\mathbf{R}) e^{2\pi i \mathbf{k}\cdot\mathbf{R}}$
 //! (Lattice gauge). For [`Gauge::Atom`], it then:
 //!
-//! 1. Computes the $\mathbf{R}$-term: $i R\_\alpha H(\mathbf{R}) e^{2\pi i\mathbf{k}\cdot\mathbf{R}}$,
-//!    then applies the gauge transform $e^{2\pi i\mathbf{k}\cdot(\boldsymbol{\tau}\_n - \boldsymbol{\tau}\_m)}$
-//!    to convert Lattice-gauge phases to Atom-gauge phases ($\mathbf{R} \to \mathbf{R} - \boldsymbol{\tau}\_m + \boldsymbol{\tau}\_n$).
-//! 2. Adds the $\boldsymbol{\tau}$-difference term $i(\tau\_{n\alpha} - \tau\_{m\alpha}) H\_{mn}(\mathbf{k})$.
+//! 1. Adds the $\boldsymbol{\tau}$-difference term $i(\tau\_{n\alpha} - \tau\_{m\alpha}) H\_{mn}(\mathbf{k})$
+//!    to the $\mathbf{R}$-term in the Lattice gauge.
+//! 2. Applies $e^{2\pi i\mathbf{k}\cdot(\boldsymbol{\tau}\_n - \boldsymbol{\tau}\_m)}$
+//!    to each velocity element and then to the Hamiltonian.
 //! 3. For a stored position matrix, transforms $A^W$ to the Atom gauge,
 //!    zeros its diagonal as described above, and adds $+i[H(\mathbf{k}), A]$.
 //!
@@ -292,8 +292,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     }
 }
 
-/// Add the atom-gauge orbital-position term `i (tau_j - tau_i) H_ij` to one
-/// projected velocity block.
+/// Add `i (tau_j - tau_i) H_ij` using the lattice-gauge Hamiltonian, then
+/// transform the projected velocity block to the atom gauge in the same pass.
 ///
 /// `tau[s]` is the projected position `w . tau_s` of Bloch state `s` along
 /// this direction, using its own centre even when spin is present. Walking
@@ -303,11 +303,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
 /// Panics when the block shapes disagree, or when `ham` or velocity rows are not
 /// contiguous slices. `gen_v_projected_batch` builds both with a unit last-axis
 /// stride.
-fn add_projected_tau_term(
+fn apply_projected_atom_gauge(
     mut velocity: ArrayViewMut2<'_, Complex<f64>>,
     ham: ArrayView2<'_, Complex<f64>>,
     tau: &[f64],
+    phases: &[Complex<f64>],
 ) {
+    assert_eq!(velocity.dim(), (phases.len(), phases.len()));
     assert_eq!(
         velocity.dim(),
         ham.dim(),
@@ -322,6 +324,7 @@ fn add_projected_tau_term(
     // buffers built by `gen_v_projected_batch` provide.
     for (i, mut row) in velocity.outer_iter_mut().enumerate() {
         let tau_i = tau[i];
+        let left = phases[i].conj();
         let ham_view = ham.row(i);
         let ham_row = ham_view
             .as_slice()
@@ -329,9 +332,11 @@ fn add_projected_tau_term(
         let velocity_row = row
             .as_slice_mut()
             .expect("projected velocity rows are contiguous");
-        for ((value, &ham_ij), &tau_j) in velocity_row.iter_mut().zip(ham_row).zip(tau) {
-            let displacement = tau_j - tau_i;
-            *value += Complex::new(0.0, displacement) * ham_ij;
+        for (((value, &ham_ij), &tau_j), &right) in
+            velocity_row.iter_mut().zip(ham_row).zip(tau).zip(phases)
+        {
+            *value += Complex::new(0.0, tau_j - tau_i) * ham_ij;
+            *value *= left * right;
         }
     }
 }
@@ -444,7 +449,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let mut hams = summed.index_axis(Axis(1), 0).to_owned();
         // Keep velocity blocks in the GEMM allocation. Only H needs copying;
         // each k-point's velocity block remains contiguous. Both buffers must keep
-        // a unit last-axis stride: `add_projected_tau_term` slices their rows.
+        // a unit last-axis stride: `apply_projected_atom_gauge` slices their rows.
         let mut velocities = summed.slice_move(s![.., 1.., .., ..]);
         drop(coefficients);
 
@@ -460,30 +465,31 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             None
         };
         // Project each state's own centre; keep each direction row contiguous.
-        let tau_projected = if matches!(gauge, Gauge::Atom) {
+        let mut atom_gauge = if matches!(gauge, Gauge::Atom) && nk != 0 {
             let tau = self.orb.dot(&lattice_directions);
-            Some(Array2::from_shape_fn((nproj, nsta), |(p, state)| {
-                tau[[state, p]]
-            }))
+            let projected = Array2::from_shape_fn((nproj, nsta), |(p, state)| tau[[state, p]]);
+            drop(tau);
+            Some((projected, vec![Complex::default(); nsta]))
         } else {
             None
         };
         for ik in 0..nk {
             let mut ham = hams.index_axis_mut(Axis(0), ik);
             let mut velocity = velocities.index_axis_mut(Axis(0), ik);
-            let orbital_phases = tau_projected
-                .as_ref()
-                .map(|_| self.orbital_phases(&points.row(ik)));
-            if let (Some(tau), Some(orbital_phases)) = (&tau_projected, &orbital_phases) {
-                // The tau term reads the lattice-gauge H, so it must run before
-                // `ham` is gauge-transformed below. Each block is gauged while hot.
-                for (p, mut component) in velocity.outer_iter_mut().enumerate() {
+            if let Some((tau, orbital_phases)) = &mut atom_gauge {
+                self.fill_orbital_phases(&points.row(ik), orbital_phases);
+                // All projections need the lattice-gauge H before it is transformed.
+                for (p, component) in velocity.outer_iter_mut().enumerate() {
                     let displacement_row = tau.row(p);
                     let displacements = displacement_row
                         .as_slice()
                         .expect("projected displacements are contiguous");
-                    add_projected_tau_term(component.view_mut(), ham.view(), displacements);
-                    apply_atom_gauge(component, orbital_phases);
+                    apply_projected_atom_gauge(
+                        component,
+                        ham.view(),
+                        displacements,
+                        orbital_phases,
+                    );
                 }
                 apply_atom_gauge(ham.view_mut(), orbital_phases);
             }
@@ -499,7 +505,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                             );
                         }
                     }
-                    if let Some(orbital_phases) = &orbital_phases {
+                    if let Some((_, orbital_phases)) = &atom_gauge {
                         apply_atom_gauge(projected.view_mut(), orbital_phases);
                         // Preserve the existing atom-gauge position convention.
                         projected.diag_mut().fill(Complex::new(0.0, 0.0));
@@ -517,17 +523,20 @@ mod tests {
     use super::*;
     use crate::{at, on};
 
-    /// Elementwise oracle for the atom-gauge orbital-position term: the original
-    /// per-element formulation that [`add_projected_tau_term`] rewrites.
-    fn reference_tau_term(
+    /// Keep the original two passes independent of the fused row loop.
+    fn reference_projected_atom_gauge(
         velocity: &mut Array3<Complex<f64>>,
         ham: &Array2<Complex<f64>>,
         tau: &Array2<f64>,
+        phases: &[Complex<f64>],
     ) {
         for (p, mut component) in velocity.outer_iter_mut().enumerate() {
             for ((i, j), value) in component.indexed_iter_mut() {
                 let displacement = tau[[j, p]] - tau[[i, p]];
                 *value += Complex::new(0.0, displacement) * ham[[i, j]];
+            }
+            for ((i, j), value) in component.indexed_iter_mut() {
+                *value *= phases[i].conj() * phases[j];
             }
         }
     }
@@ -544,22 +553,42 @@ mod tests {
             0.31 * state as f64 - 0.17 * p as f64
         });
         let tau_states = Array2::from_shape_fn((nproj, nsta), |(p, state)| tau[[state, p]]);
+        let phases: Vec<_> = (0..nsta)
+            .map(|state| Complex::from_polar(1.0, 0.43 * state as f64))
+            .collect();
 
         let mut expected =
             Array3::from_shape_fn((nproj, nsta, nsta), |(p, i, j)| sample(i, j, p + 1));
         let mut actual = expected.clone();
-        reference_tau_term(&mut expected, &ham, &tau);
-        for (p, mut component) in actual.outer_iter_mut().enumerate() {
+        reference_projected_atom_gauge(&mut expected, &ham, &tau, &phases);
+        for (p, component) in actual.outer_iter_mut().enumerate() {
             let displacement_row = tau_states.row(p);
-            add_projected_tau_term(
-                component.view_mut(),
+            apply_projected_atom_gauge(
+                component,
                 ham.view(),
                 displacement_row
                     .as_slice()
                     .expect("projected displacements are contiguous"),
+                &phases,
             );
         }
         assert_eq!(actual, expected, "nsta={nsta} nproj={nproj}");
+    }
+
+    #[test]
+    fn projected_atom_gauge_preserves_signed_zero_cross_terms() {
+        // Dropping either 0 * H.re or 0 * H.im changes a sign bit here.
+        for (h, v_re, expected) in [
+            ((1.0, 1.0), -0.0, (0.0_f64, 0.0_f64)),
+            ((-1.0, 1.0), -0.0, (-0.0, 0.0)),
+            ((-1.0, -1.0), -1.0, (-1.0, -0.0)),
+        ] {
+            let ham = array![[Complex::new(h.0, h.1)]];
+            let mut v = array![[Complex::new(v_re, -0.0)]];
+            apply_projected_atom_gauge(v.view_mut(), ham.view(), &[0.0], &[Complex::new(1.0, 0.0)]);
+            assert_eq!(v[[0, 0]].re.to_bits(), expected.0.to_bits());
+            assert_eq!(v[[0, 0]].im.to_bits(), expected.1.to_bits());
+        }
     }
 
     /// A projection with zero directions must still return the atom-gauge
@@ -581,6 +610,7 @@ mod tests {
             .velocity_projected(on(&points), Gauge::Atom, &empty)
             .unwrap();
         assert_eq!(velocity.dim(), (2, 0, 2, 2));
+        assert!(velocity.into_raw_vec_and_offset().0.is_empty());
         for ik in 0..2 {
             assert_eq!(
                 ham.index_axis(Axis(0), ik),
