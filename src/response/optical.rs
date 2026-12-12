@@ -62,7 +62,6 @@
 //! ```
 
 use crate::ndarray_lapack::eigh_full;
-use ndarray::array;
 use ndarray::prelude::*;
 use ndarray_linalg::{Determinant, UPLO};
 use num_complex::Complex;
@@ -76,10 +75,7 @@ use super::config::{
     Integration, IntegrationDiagnostics, Parameters, ResponseAxis, direction_matrix, mesh_array,
     occupation_for, validate_broadening, validate_direction_values,
 };
-use super::kernel::{
-    OpticalQuadratureBuffers, eval_optical_kernel, eval_optical_kernel_occupations_many, fermi,
-    quadrature_optical_simplex,
-};
+use super::kernel::{OpticalQuadratureBuffers, optical_spectrum, quadrature_optical_simplex};
 use super::tracking::{build_tetrahedra_3d_diagavg, build_triangles_2d};
 use super::types::{SIMPLEX_GAP_TOL, VertexKernel};
 use super::{Response, global_band_track, permute_vertex};
@@ -186,8 +182,18 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         validate_broadening(eta_ev)?;
         let eta = eta_ev;
         let samples = resolved.len();
-        let widths: Vec<f64> = (0..samples)
-            .map(|index| occupation_for(resolved.point(index).0).energy_width())
+        // Only one axis can vary. A frequency sweep needs just one Fermi state;
+        // every temperature or chemical-potential sweep has a single frequency.
+        let fixed_omega = resolved.point(0).2;
+        let (frequencies, state_count) = match &resolved.axis {
+            ResponseAxis::Frequency(values) => (values.as_slice().unwrap(), 1),
+            _ => (std::slice::from_ref(&fixed_omega), samples),
+        };
+        let states = (0..state_count)
+            .map(|index| {
+                let (temperature, mu, _) = resolved.point(index);
+                Ok((mu, occupation_for(temperature).energy_width()?))
+            })
             .collect::<Result<Vec<_>>>()?;
         let k_mesh = mesh_array(&params.kmesh);
         let k_points = crate::kpoints::gen_kmesh::<f64>(&k_mesh)?;
@@ -327,88 +333,27 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 }
             }
 
+            let mut row = conductivity.row_mut(component);
+            let output = row.as_slice_mut().unwrap();
             match params.integration {
                 Integration::Direct => {
-                    if let ResponseAxis::Frequency(frequencies) = &resolved.axis
-                        && samples >= 4
-                    {
-                        let (_, mu, _) = resolved.point(0);
-                        integrate_direct_frequencies(
-                            &vertices,
-                            frequencies.as_slice().unwrap(),
-                            eta,
-                            mu,
-                            widths[0],
-                            determinant,
-                            conductivity.row_mut(component).as_slice_mut().unwrap(),
-                        );
-                        continue;
-                    }
-                    let values: Vec<Complex<f64>> = (0..samples)
-                        .into_par_iter()
-                        .map(|index| {
-                            let (_, mu, frequency) = resolved.point(index);
-                            vertices
-                                .iter()
-                                .map(|vertex| {
-                                    eval_optical_kernel(
-                                        vertex.band.as_slice().unwrap(),
-                                        &vertex.k_ab,
-                                        frequency,
-                                        eta,
-                                        mu,
-                                        widths[index],
-                                        self.nsta(),
-                                    )
-                                })
-                                .sum::<Complex<f64>>()
-                                / k_points.nrows() as f64
-                                / determinant
-                        })
-                        .collect();
-                    conductivity
-                        .row_mut(component)
-                        .assign(&Array1::from_vec(values));
+                    integrate_direct(&vertices, frequencies, eta, &states, determinant, output);
                 }
                 Integration::Simplex => {
-                    let values = match &resolved.axis {
-                        ResponseAxis::Frequency(frequencies) => {
-                            let (_, mu, _) = resolved.point(0);
-                            let (values, unsafe_count) = integrate_simplex(
-                                &vertices,
-                                &k_mesh,
-                                frequencies,
-                                eta,
-                                mu,
-                                widths[0],
-                            );
-                            unsafe_simplex_count = unsafe_simplex_count.max(unsafe_count);
-                            values
+                    // Share interpolation within a sweep, without a partial
+                    // spectrum per spatial chunk spanning an unbounded μ/T grid.
+                    const BLOCK: usize = 32;
+                    for (points, out) in states
+                        .chunks(BLOCK)
+                        .zip(output.chunks_mut(BLOCK.max(frequencies.len())))
+                    {
+                        let (values, unsafe_count) =
+                            integrate_simplex(&vertices, &k_mesh, frequencies, eta, points);
+                        unsafe_simplex_count = unsafe_simplex_count.max(unsafe_count);
+                        for (value, sum) in out.iter_mut().zip(values) {
+                            *value = sum / determinant;
                         }
-                        // A sampled temperature or chemical potential keeps one
-                        // frequency and redoes the quadrature on the shared
-                        // simplex decomposition.
-                        _ => {
-                            let mut values = Array1::<Complex<f64>>::zeros(samples);
-                            for index in 0..samples {
-                                let (_, mu, frequency) = resolved.point(index);
-                                let (sample, unsafe_count) = integrate_simplex(
-                                    &vertices,
-                                    &k_mesh,
-                                    &array![frequency],
-                                    eta,
-                                    mu,
-                                    widths[index],
-                                );
-                                values[index] = sample[0];
-                                unsafe_simplex_count = unsafe_simplex_count.max(unsafe_count);
-                            }
-                            values
-                        }
-                    };
-                    conductivity
-                        .row_mut(component)
-                        .assign(&(values / determinant));
+                    }
                 }
                 Integration::EnergyCut => unreachable!("rejected during validation"),
             }
@@ -437,42 +382,43 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     }
 }
 
-fn integrate_direct_frequencies(
+fn integrate_direct(
     vertices: &[VertexKernel],
     frequencies: &[f64],
     eta: f64,
-    mu: f64,
-    thermal_width: f64,
+    states: &[(f64, f64)],
     determinant: f64,
     output: &mut [Complex<f64>],
 ) {
-    // Split only the frequency axis. Each block shares the vertex matrices and
-    // adds complete per-k spectra in mesh order, regardless of the pool size.
+    // Split only the sampled axis. Each block adds complete per-k spectra in
+    // mesh order, regardless of the pool size.
     const MAX_BLOCK: usize = 16;
-    let block = (frequencies.len() / rayon::current_num_threads()).clamp(2, MAX_BLOCK);
+    let min_block = if frequencies.len() >= 4 { 2 } else { 1 };
+    let block = (output.len() / rayon::current_num_threads()).clamp(min_block, MAX_BLOCK);
     let nsta = vertices[0].band.len();
     output
         .par_chunks_mut(block)
-        .zip(frequencies.par_chunks(block))
-        .for_each(|(out, frequencies)| {
-            let mut occupations = vec![0.0; nsta];
+        .enumerate()
+        .for_each(|(index, out)| {
+            let start = index * block;
+            let range = start..start + out.len();
+            let (frequencies, states) = if frequencies.len() > 1 {
+                (&frequencies[range], states)
+            } else {
+                (frequencies, &states[range])
+            };
+            let mut occupations = vec![0.0; nsta * states.len()];
             let zero = Complex::new(0.0, 0.0);
             let mut sums = [zero; MAX_BLOCK];
             let spectrum = &mut [zero; MAX_BLOCK][..out.len()];
             for vertex in vertices {
-                let band = vertex.band.as_slice().unwrap();
-                for (occupation, &energy) in occupations.iter_mut().zip(band) {
-                    *occupation = fermi(energy, mu, thermal_width);
-                }
-                eval_optical_kernel_occupations_many(
-                    band,
-                    &occupations,
+                optical_spectrum(
+                    vertex.band.as_slice().unwrap(),
                     &vertex.k_ab,
                     frequencies,
                     eta,
-                    mu,
-                    thermal_width,
-                    nsta,
+                    states,
+                    &mut occupations,
                     spectrum,
                 );
                 for (sum, &value) in sums.iter_mut().zip(spectrum.iter()) {
@@ -488,26 +434,26 @@ fn integrate_direct_frequencies(
 fn integrate_simplex(
     vertices: &[VertexKernel],
     k_mesh: &Array1<usize>,
-    frequencies: &Array1<f64>,
+    frequencies: &[f64],
     broadening: f64,
-    chemical_potential: f64,
-    thermal_width: f64,
+    states: &[(f64, f64)],
 ) -> (Array1<Complex<f64>>, usize) {
-    // Fixed spatial chunks bound spectrum buffers and preserve summation order
-    // across Rayon thread counts. Interpolate each quadrature point once for
-    // the whole frequency grid, without storing every quadrature matrix.
+    // Fixed spatial chunks preserve summation order across Rayon thread counts.
+    // Interpolate one quadrature point at a time, then apply every sample.
     let cell_count: usize = k_mesh.iter().product();
     let chunk_count = cell_count.div_ceil(256);
-    let mut result = Array1::zeros(frequencies.len());
+    let samples = frequencies.len() * states.len();
+    let mut result = Array1::zeros(samples);
     let mut unsafe_count = 0;
     // Retain at most 32 partial spectra, independent of mesh size.
     for first_chunk in (0..chunk_count).step_by(32) {
         let chunks: Vec<_> = (first_chunk..chunk_count.min(first_chunk + 32))
             .into_par_iter()
             .map(|chunk| {
-                let mut total = Array1::<Complex<f64>>::zeros(frequencies.len());
+                let mut total = Array1::<Complex<f64>>::zeros(samples);
                 let mut quadrature_buffers = OpticalQuadratureBuffers::new(
                     vertices.first().map_or(0, |vertex| vertex.band.len()),
+                    states.len(),
                     frequencies.len(),
                 );
                 let mut unsafe_simplex_count = 0usize;
@@ -531,8 +477,7 @@ fn integrate_simplex(
                                     simplex,
                                     frequencies,
                                     broadening,
-                                    chemical_potential,
-                                    thermal_width,
+                                    states,
                                     &mut total,
                                     &mut quadrature_buffers,
                                 );
@@ -559,8 +504,7 @@ fn integrate_simplex(
                                     simplex,
                                     frequencies,
                                     broadening,
-                                    chemical_potential,
-                                    thermal_width,
+                                    states,
                                     &mut total,
                                     &mut quadrature_buffers,
                                 );
@@ -723,6 +667,7 @@ mod tests {
         let directions = [[1.0, 0.0], [1.0, 0.0]];
         for integration in [Integration::Direct, Integration::Simplex] {
             params.integration = integration;
+            params.conditions = Conditions::fixed(0.0, 0.0, 0.0);
             params.conditions.omega_ev = Sampling::Values(array![0.3]);
             let regular = model.response(&params).optical(directions, 0.0).unwrap();
             let expected = Complex::new(0.0, -0.25 * 0.3 / (4.0 - 0.3 * 0.3));
@@ -731,6 +676,131 @@ mod tests {
             assert!(model.response(&params).optical(directions, 0.0).is_err());
             params.conditions.omega_ev = Sampling::Values(array![0.3, 0.0, -0.3, 2.0]);
             assert!(model.response(&params).optical(directions, 0.0).is_err());
+
+            // The transition is blocked at the first two chemical potentials.
+            // Only a later active sample sees the pole; zero Kyy stays valid.
+            params.conditions.omega_ev = Sampling::Fixed(2.0);
+            params.conditions.mu_ev = Sampling::Values(array![2.0, -2.0]);
+            let blocked = model.response(&params).optical_tensor(0.0).unwrap();
+            assert!(
+                blocked
+                    .conductivity
+                    .iter()
+                    .all(|&z| z == Complex::default())
+            );
+            params.conditions.mu_ev = Sampling::Values(array![2.0, -2.0, 0.0]);
+            assert!(model.response(&params).optical_tensor(0.0).is_err());
+            let yy = model.response(&params).optical([[0., 1.]; 2], 0.0).unwrap();
+            assert!(yy.conductivity.iter().all(|&z| z == Complex::default()));
+        }
+    }
+
+    #[test]
+    fn chemical_potential_scan_includes_the_last_periodic_cell() {
+        // At kx=0: E± = c ± 1, Kxx = 1, c_j = cos((2j+1)π/N)/2.
+        // Only the final cell straddles two maxima of c. At μ* all other
+        // cells have at least 1/6 weight on a lower vertex and are blocked.
+        const N: usize = 257;
+        let phase = std::f64::consts::PI / N as f64;
+        let mut model =
+            Model::<false, 2>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+        model.set_onsite(&array![1., -1.], None).unwrap();
+        for sign in [-1, 1] {
+            model
+                .set_hop(
+                    Complex::new(0., -0.5 * sign as f64),
+                    0,
+                    1,
+                    &array![sign, 0],
+                    None,
+                )
+                .unwrap();
+        }
+        for orbital in 0..2 {
+            model
+                .set_hop(
+                    Complex::from_polar(0.25, phase),
+                    orbital,
+                    orbital,
+                    &array![0, 1],
+                    None,
+                )
+                .unwrap();
+        }
+        let high = phase.cos() / 2.;
+        let mu = 1. + high - (high - (3. * phase).cos() / 2.) / 12.;
+        let levels = Array1::from_shape_fn(35, |i| [mu, 0., 2.][i % 3]).slice_move(s![..;-1]);
+        let z = Complex::new(0.3, 0.2);
+        let full = Complex::new(0., -1.) * z / (4. - z * z);
+        for (integration, active) in [(Integration::Direct, 2.), (Integration::Simplex, 1.)] {
+            let mut conditions = Conditions::fixed(0., 0., z.re);
+            conditions.mu_ev = Sampling::Values(levels.clone());
+            let params = Parameters {
+                conditions,
+                kmesh: [1, N],
+                integration,
+            };
+            let result = model
+                .response(&params)
+                .optical([[1., 0.]; 2], z.im)
+                .unwrap();
+            assert_eq!(result.axis.sampled_values(), Some(&levels));
+            assert_eq!(result.conductivity.dim(), (1, levels.len()));
+            for (&value, &level) in result.conductivity.iter().zip(&levels) {
+                let weight = if level == mu {
+                    active / N as f64
+                } else if level == 0. {
+                    1.
+                } else {
+                    0.
+                };
+                assert!((value - full * weight).norm() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn temperature_scan_keeps_equal_occupations_in_the_midpoint_window() {
+        // All positive-T occupations round to 1/2, but the interband term
+        // tends to i/(2 k_B T z). At T=0 both levels are occupied instead.
+        let mut model =
+            Model::<false, 3>::new(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
+        model.set_onsite(&array![5e-19, -5e-19], None).unwrap();
+        for sign in [-1, 1] {
+            model
+                .set_hop(
+                    Complex::new(0., -0.5 * sign as f64),
+                    0,
+                    1,
+                    &array![sign, 0, 0],
+                    None,
+                )
+                .unwrap();
+        }
+        let z = Complex::new(0.3, 0.2);
+        let temperatures = Array1::from_shape_fn(35, |i| [0., 1000., 2000., 500.][i % 4]);
+        for integration in [Integration::Direct, Integration::Simplex] {
+            let mut conditions = Conditions::fixed(0., 2e-18, z.re);
+            conditions.t_kelvin = Sampling::Values(temperatures.clone());
+            let params = Parameters {
+                conditions,
+                kmesh: [1; 3],
+                integration,
+            };
+            let result = model.response(&params).optical_tensor(z.im).unwrap();
+            assert_eq!(
+                result.diagnostics.map(|d| d.unsafe_simplex_count),
+                (integration == Integration::Simplex).then_some(10)
+            );
+            assert_eq!(result.conductivity.dim(), (9, temperatures.len()));
+            for (&value, &t) in result.conductivity.row(0).iter().zip(&temperatures) {
+                let expected = if t == 0. {
+                    Complex::default()
+                } else {
+                    Complex::new(0., 0.5 / (crate::BOLTZMANN_CONSTANT_EV_PER_K * t)) / z
+                };
+                assert!((value - expected).norm() < 1e-12);
+            }
         }
     }
 
@@ -742,14 +812,26 @@ mod tests {
         ];
         let gap = 1e-18;
         let z = Complex::new(0.3, 0.2);
-        let actual = eval_optical_kernel(&[-gap / 2.0, gap / 2.0], &k, z.re, z.im, 0.0, 1.0, 2);
-        // tanh(gap/4)/gap -> 1/4, so the pair tends to i/(2z).
-        let expected = Complex::new(0.0, 0.5) / z;
-        assert!((actual - expected).norm() < 1e-12);
-        assert_eq!(
-            eval_optical_kernel(&[0.0, 0.0], &k, z.re, z.im, 0.0, 1.0, 2),
-            Complex::new(0.0, 0.0)
-        );
+        // tanh(gap/4)/gap -> 1/4, so the pair tends to i/(2z). At
+        // exactly zero gap even the finite-T derivative must be omitted.
+        let mut totals = [Complex::default(); 2];
+        for (energies, expected) in [
+            ([-gap / 2.0, gap / 2.0], Complex::new(0.0, 0.5) / z),
+            ([0.0, 0.0], Complex::default()),
+        ] {
+            optical_spectrum(
+                &energies,
+                &k,
+                &[z.re],
+                z.im,
+                &[(0., 1.), (1., 0.)],
+                &mut [0.; 4],
+                &mut totals,
+            );
+            assert!((totals[0] - expected).norm() < 1e-12);
+            assert_eq!(totals[1], Complex::default());
+        }
+        assert_eq!(totals[0], Complex::default());
     }
 
     fn qwz_model(mass: f64) -> Model<false, 2> {
@@ -992,7 +1074,13 @@ mod tests {
                     .build()
                     .unwrap();
                 let (actual, unsafe_count) = pool.install(|| {
-                    integrate_simplex(&vertices, &array![cells, 1], &frequencies, 0.2, 0.0, 0.0)
+                    integrate_simplex(
+                        &vertices,
+                        &array![cells, 1],
+                        frequencies.as_slice().unwrap(),
+                        0.2,
+                        &[(0.0, 0.0)],
+                    )
                 });
                 assert_eq!(unsafe_count, 0);
                 for (&value, &expected) in actual.iter().zip(&exact) {

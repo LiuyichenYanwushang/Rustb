@@ -828,6 +828,41 @@ fn bench_response_paths(c: &mut Criterion) {
         });
     }
 
+    for (name, integration) in [
+        ("optical_direct_tensor_18", Integration::Direct),
+        ("optical_simplex_tensor_18", Integration::Simplex),
+    ] {
+        for (label, t_kelvin, mu_ev) in [
+            (
+                "mu16",
+                Sampling::Fixed(150.0),
+                Sampling::Values(Array1::linspace(2.5, 4.5, 16)),
+            ),
+            (
+                "temperature6",
+                Sampling::Values(array![300.0, 0.0, 1e-8, 150.0, 0.0, 4.0]),
+                Sampling::Fixed(3.0),
+            ),
+            ("fixed", Sampling::Fixed(0.0), Sampling::Fixed(3.0)),
+        ] {
+            let params = Parameters {
+                conditions: Conditions {
+                    t_kelvin,
+                    mu_ev,
+                    omega_ev: Sampling::Fixed(7.5),
+                },
+                kmesh: [9, 9],
+                integration,
+            };
+            group.bench_function(format!("{name}/{label}"), |b| {
+                b.iter(|| {
+                    let result = medium.response(black_box(&params)).optical_tensor(eta);
+                    black_box(result.unwrap())
+                })
+            });
+        }
+    }
+
     let geometry = Parameters {
         conditions: Conditions {
             t_kelvin: Sampling::Values(array![0.0, 100.0, 300.0]),
