@@ -42,10 +42,10 @@ use num_complex::Complex;
 use rayon::prelude::*;
 
 use crate::error::{Result, TbError};
-use crate::math::anti_comm;
 use crate::{Gauge, Model, RMatrixData, SpinDirection};
 
 use super::config::{Conditions, direction_matrix, validate_broadening, validate_direction_values};
+use super::primitives::band_velocities;
 
 /// Berry curvature and energies of every band at one k-point.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,17 +190,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         super::config::counters::count_eigen_decomposition();
         let (energies, eigenvectors) = eigh_full(&hamiltonian, UPLO::Lower)?;
 
-        let current: Array2<Complex<f64>> = if let Some(spin_matrix) = spin {
-            anti_comm(spin_matrix, &projected_velocity.index_axis(Axis(0), 0)) * 0.5
-        } else {
-            projected_velocity.index_axis(Axis(0), 0).to_owned()
-        };
-        let second_velocity = projected_velocity.index_axis(Axis(0), 1);
-        let bra = eigenvectors.mapv(|value| value.conj());
-        let ket = eigenvectors.t();
-        let current_band = bra.dot(&current.dot(&ket));
-        let velocity_band = bra.dot(&second_velocity.dot(&ket));
-        let kernel = current_band * velocity_band.reversed_axes();
+        let velocities = band_velocities(projected_velocity, hamiltonian, &eigenvectors, spin);
         let eta_squared = eta * eta;
         let mut berry_curvature = Array1::<f64>::zeros(self.nsta());
 
@@ -211,7 +201,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                     continue;
                 }
                 let difference = energies[band] - energies[other];
-                value += -2.0 * kernel[[band, other]].im / (difference * difference + eta_squared);
+                let product = velocities[[0, band, other]] * velocities[[1, other, band]];
+                value += -2.0 * product.im / (difference * difference + eta_squared);
             }
             berry_curvature[band] = value;
         }

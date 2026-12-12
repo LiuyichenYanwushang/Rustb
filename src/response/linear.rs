@@ -611,7 +611,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM,
                     .into_par_iter()
                     .map(|ik| {
                         model.compute_velocity_kernel(
-                            &kvec.row(ik).to_owned(),
+                            &kvec.row(ik),
                             &dir_a,
                             &dir_b,
                             None,

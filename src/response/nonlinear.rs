@@ -79,8 +79,8 @@
 
 use crate::ndarray_lapack::eigh_full;
 
-use ndarray::array;
 use ndarray::prelude::*;
+use ndarray::{ArrayBase, Data, array};
 use ndarray_linalg::*;
 use num_complex::Complex;
 use rayon::prelude::*;
@@ -414,7 +414,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM,
         let symmetrized = field_symmetry == FieldSymmetry::Symmetrized && field_1 != field_2;
         let compute = |k: ArrayView1<'_, f64>| {
             let data = model.compute_velocity_kernel(
-                &k.to_owned(),
+                &k,
                 &current,
                 &field_1,
                 Some(&field_2),
@@ -577,9 +577,9 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Callers must pass directions in `(dir_a, dir_b, dir_c)` order.
     /// [`Response::intrinsic_hall`] maps its current-first input
     /// `(current=c, field_1=a, field_2=b)` to this internal order.
-    pub(crate) fn berry_connection_dipole_onek(
+    pub(crate) fn berry_connection_dipole_onek<S: Data<Elem = f64>>(
         &self,
-        k_vec: &Array1<f64>,
+        k_vec: &ArrayBase<S, Ix1>,
         dir_a: &Array1<f64>,
         dir_b: &Array1<f64>,
         dir_c: &Array1<f64>,
@@ -616,23 +616,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 message: "nonlinear Hall band-gap subtraction overflows".into(),
             });
         }
-        let ut = evec.mapv(|x| x.conj());
-        let uc = evec.t();
-        let to_band = |op: &Array2<Complex<f64>>| -> Array2<Complex<f64>> { ut.dot(&op.dot(&uc)) };
-
-        // Transform projected matrices to eigenbasis in one shot per projection.
-        let v0: Array2<Complex<f64>> = v_proj.slice(s![0, .., ..]).to_owned();
-        let v1: Array2<Complex<f64>> = v_proj.slice(s![1, .., ..]).to_owned();
-        let v2: Array2<Complex<f64>> = v_proj.slice(s![2, .., ..]).to_owned();
-        let v_1 = to_band(&v0); // v^a  (dir_a)
-        let v_2 = to_band(&v1); // v^b  (dir_b)
-        let v_3 = to_band(&v2); // v^c  (dir_c)
-        let mut U0 = Array2::<f64>::zeros((self.nsta(), self.nsta()));
-        for i in 0..self.nsta() {
-            for j in 0..self.nsta() {
-                U0[[i, j]] = intrinsic_inverse_gap(band[[i]] - band[[j]]);
-            }
-        }
+        let velocities = super::primitives::band_velocities(v_proj, hamk, &evec, None);
+        let v_1 = velocities.index_axis(Axis(0), 0); // v^a  (dir_a)
+        let v_2 = velocities.index_axis(Axis(0), 1); // v^b  (dir_b)
+        let v_3 = velocities.index_axis(Axis(0), 2); // v^c  (dir_c)
+        let U3 = Array2::from_shape_fn(v_1.raw_dim(), |(i, j)| {
+            Complex::new(intrinsic_inverse_gap(band[i] - band[j]).powi(3), 0.0)
+        });
 
         let partial_ve_1 = v_1.diag().map(|x| x.re);
         let partial_ve_2 = v_2.diag().map(|x| x.re);
@@ -650,8 +640,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         //         = 2·v^c·G^{ab} − ½(v^a·G^{bc} + v^b·G^{ac})
         //         = Q^{ab;c}
         // Return −omega = −Q^{ab;c} (overall −e³/ħ factor separate).
-        let calc_G = |va: &Array2<Complex<f64>>, vb: &Array2<Complex<f64>>| -> Array1<f64> {
-            let U3 = U0.map(|x| Complex::<f64>::new(x.powi(3), 0.0));
+        let calc_G = |va: &ArrayView2<'_, Complex<f64>>, vb: &ArrayView2<'_, Complex<f64>>| {
             let A = va * &U3;
             let mut G = Array1::<f64>::zeros(self.nsta());
             for i in 0..self.nsta() {
@@ -701,7 +690,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let results: Vec<Result<_>> = k_vec
             .axis_iter(Axis(0))
             .into_par_iter()
-            .map(|x| self.berry_connection_dipole_onek(&x.to_owned(), dir_a, dir_b, dir_c))
+            .map(|x| self.berry_connection_dipole_onek(&x, dir_a, dir_b, dir_c))
             .collect();
         let results: Vec<_> = results.into_iter().collect::<Result<_>>()?;
 
@@ -815,7 +804,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM,
                     .into_par_iter()
                     .map(|index| {
                         let data = model.compute_velocity_kernel(
-                            &k_points.row(index).to_owned(),
+                            &k_points.row(index),
                             &field_1,
                             &field_2,
                             Some(&current),

@@ -51,6 +51,7 @@
 //! # }
 //! ```
 
+use crate::math::all_finite;
 use crate::ndarray_lapack::eigh_full;
 
 use ndarray::Data;
@@ -65,7 +66,7 @@ use crate::response::config::{
     occupation_for, validate_broadening, validate_direction_values,
 };
 use crate::response::linear::integrate_occupied_geometry;
-use crate::response::{Response, collect_tracked_vertices};
+use crate::response::{Response, band_velocities, collect_tracked_vertices};
 #[cfg(test)]
 use crate::thermodynamics::Occupation;
 use crate::{Gauge, Model, RMatrixData};
@@ -174,11 +175,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             });
         }
         let (projected_velocity, hamiltonian) = self.gen_v_projected(k, Gauge::Atom, direction);
-        if projected_velocity
-            .iter()
-            .chain(hamiltonian.iter())
-            .any(|value| !value.re.is_finite() || !value.im.is_finite())
-        {
+        if !all_finite(&projected_velocity) || !all_finite(&hamiltonian) {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "quantum_geometry",
                 message: "Bloch Hamiltonian or projected velocities are nonfinite".into(),
@@ -187,24 +184,15 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         #[cfg(test)]
         crate::response::config::counters::count_eigen_decomposition();
         let (energies, eigenvectors) = eigh_full(&hamiltonian, UPLO::Lower)?;
-        let bra = eigenvectors.mapv(|value| value.conj());
-        let ket = eigenvectors.t();
-
-        let velocity_a = projected_velocity.index_axis(Axis(0), 0);
-        let velocity_b = projected_velocity.index_axis(Axis(0), 1);
-        let a_band = bra.dot(&velocity_a.dot(&ket));
-        let b_band = bra.dot(&velocity_b.dot(&ket));
-        if energies.iter().any(|value| !value.is_finite())
-            || a_band
-                .iter()
-                .chain(b_band.iter())
-                .any(|value| !value.re.is_finite() || !value.im.is_finite())
-        {
+        let velocities = band_velocities(projected_velocity, hamiltonian, &eigenvectors, None);
+        if energies.iter().any(|value| !value.is_finite()) || !all_finite(&velocities) {
             return Err(TbError::InvalidResponseParameter {
                 parameter: "quantum_geometry",
                 message: "band energies or band-projected velocities are nonfinite".into(),
             });
         }
+        let a_band = velocities.index_axis(Axis(0), 0);
+        let b_band = velocities.index_axis(Axis(0), 1);
         let mut metric = Array1::<f64>::zeros(self.nsta());
         let mut berry_curvature = Array1::<f64>::zeros(self.nsta());
 
@@ -386,7 +374,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM,
                     .into_par_iter()
                     .map(|index| {
                         model.compute_velocity_kernel(
-                            &k_points.row(index).to_owned(),
+                            &k_points.row(index),
                             &direction_a,
                             &direction_b,
                             None,
