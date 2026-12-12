@@ -1,5 +1,9 @@
 # Rustb 0.8.0 — response and DOS baseline
 
+For the separate comparison **from** 0.8.0 (`a4a5b7a`) to `0c8bcd5`, see the
+[response, Bloch and DOS follow-up](RESPONSE_FOLLOWUP.md). The numbers below
+use the earlier baseline and should not be combined with the new ratios.
+
 A is `ac7d80d`; B is the revision introducing this report, including the
 periodic-cell and line-intersection fixes. Both use **B's benchmark sources**.
 The largest gains here are in multi-μ EnergyCut and multi-frequency optical
