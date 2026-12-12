@@ -91,7 +91,7 @@ struct ModelWire {
     dim_r: usize,
     spin: bool,
     lat: Array2<f64>,
-    // Full state centres, not common per-orbital centres: never pass through tb_model.
+    // Full state centres, not the common per-orbital centres expected by Model::new.
     orb: Array2<f64>,
     orb_projection: Vec<OrbProj>,
     // `Atom` carries typed orbital IDs; `atoms_from_wire` rebuilds and

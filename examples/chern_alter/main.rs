@@ -1,9 +1,8 @@
 use Rustb::*;
-use gnuplot::{AxesCommon, Color, Figure, Fix};
 use ndarray::*;
 use num_complex::Complex;
 use std::f64::consts::PI;
-fn main() {
+fn main() -> Result<()> {
     let li: Complex<f64> = 1.0 * Complex::i();
     let t = 0.8 + 0.0 * li;
     let lm_so = 0.5 + 0.0 * li;
@@ -12,44 +11,42 @@ fn main() {
     let a0 = 1.0;
     let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]) * a0; //正方晶格
     let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-    let mut model = Model::<true, 2>::tb_model(lat, orb, None).unwrap();
-    model.set_onsite(&arr1(&[J, -J]), SpinDirection::Z);
+    let mut model = Model::<true, 2>::new(lat, orb, None)?;
+    model.set_onsite(&arr1(&[J, -J]), SpinDirection::Z)?;
     //底层最近邻hopping
-    model.add_hop(t + delta, 0, 0, &array![-1, 0], None);
-    model.add_hop(t - delta, 0, 0, &array![0, -1], None);
-    model.add_hop(t - delta, 1, 1, &array![-1, 0], None);
-    model.add_hop(t + delta, 1, 1, &array![0, -1], None);
+    model.add_hop(t + delta, 0, 0, &array![-1, 0], None)?;
+    model.add_hop(t - delta, 0, 0, &array![0, -1], None)?;
+    model.add_hop(t - delta, 1, 1, &array![-1, 0], None)?;
+    model.add_hop(t + delta, 1, 1, &array![0, -1], None)?;
     //添加SOC项
-    model.add_hop(lm_so, 0, 1, &array![0, 0], SpinDirection::Z);
-    model.add_hop(lm_so, 0, 1, &array![0, -1], SpinDirection::Z);
-    model.add_hop(lm_so, 0, 1, &array![-1, 0], SpinDirection::Z);
-    model.add_hop(lm_so, 0, 1, &array![-1, -1], SpinDirection::Z);
+    model.add_hop(lm_so, 0, 1, &array![0, 0], SpinDirection::Z)?;
+    model.add_hop(lm_so, 0, 1, &array![0, -1], SpinDirection::Z)?;
+    model.add_hop(lm_so, 0, 1, &array![-1, 0], SpinDirection::Z)?;
+    model.add_hop(lm_so, 0, 1, &array![-1, -1], SpinDirection::Z)?;
 
     let nk: usize = 1001;
     let path = array![[0.0, 0.0], [0.0, 0.5], [0.5, 0.5], [0.0, 0.5], [0.0, 0.0]];
     let label = vec!["G", "X", "M", "Y'", "G"];
-    model
-        .show_band(&path, &label, nk, "target/example-output/chern_alter")
-        .expect("example output failed");
+    let path = model.kpath(&path, nk)?;
+    let bands = model.energies(on(&path).parallel())?;
+    plot::bands(&path, &bands, &label, "target/example-output/chern_alter")?;
 
     //画一下贝利曲率的分布
     let T = 100.0;
     let nk: usize = 1000;
     let kmesh = arr1(&[nk, nk]);
-    let kvec = gen_kmesh(&kmesh).unwrap();
+    let kvec = gen_kmesh(&kmesh)?;
     let kvec = PI * model.lat.dot(&(kvec.reversed_axes()));
     //let kvec=model.lat.dot(&(kvec.reversed_axes()));
     let kvec = kvec.reversed_axes();
     let berry_conditions = Conditions::fixed(T, 0.0, 0.0);
-    let berry_curv = model
-        .occupied_berry_curvature_on(
-            &kvec,
-            &berry_conditions,
-            [[1.0, 0.0], [0.0, 1.0]],
-            1e-3,
-            None,
-        )
-        .unwrap();
+    let berry_curv = model.occupied_berry_curvature_on(
+        &kvec,
+        &berry_conditions,
+        [[1.0, 0.0], [0.0, 1.0]],
+        1e-3,
+        None,
+    )?;
     let data = berry_curv.clone().into_shape((nk, nk)).unwrap();
     draw_heatmap(
         &data.map(|x| {
@@ -61,15 +58,15 @@ fn main() {
             a
         }),
         "target/example-output/chern_alter/heat_map.pdf",
-    );
+    )?;
     let hall_params = Parameters {
         conditions: Conditions::fixed(0.0, 0.0, 0.0),
         kmesh: [nk, nk],
         integration: Integration::Direct,
     };
     let conductivity = model
-        .hall_conductivity(&hall_params, [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)
-        .unwrap()
+        .response(&hall_params)
+        .hall([[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?
         .single()
         .unwrap();
     println!("{}", conductivity / (2.0 * PI));
@@ -88,27 +85,24 @@ fn main() {
         integration: Integration::Direct,
     };
     let sigma = model
-        .extrinsic_nonlinear_hall(
-            &extrinsic_params,
+        .response(&extrinsic_params)
+        .extrinsic_hall(
             [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]],
             1e-5,
             None,
             FieldSymmetry::Ordered,
-        )
-        .unwrap()
+        )?
         .conductivity;
     //开始绘制非线性电导
-    let mut fg = Figure::new();
-    let x: Vec<f64> = mu.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = sigma.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    //axes.set_y_range(Fix(-10.0),Fix(10.0));
-    axes.set_x_range(Fix(E_min), Fix(E_max));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/chern_alter/nonlinear_ex.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    plot::Axes {
+        x_range: Some((E_min, E_max)),
+        ..Default::default()
+    }
+    .line(
+        &mu.to_vec(),
+        &sigma.to_vec(),
+        "target/example-output/chern_alter/nonlinear_ex.pdf",
+    )?;
 
     let E_min = -1.0;
     let E_max = 1.0;
@@ -124,19 +118,17 @@ fn main() {
         integration: Integration::Direct,
     };
     let sigma = model
-        .intrinsic_nonlinear_hall(&intrinsic_params, [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
-        .unwrap()
+        .response(&intrinsic_params)
+        .intrinsic_hall([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])?
         .conductivity;
     //开始绘制非线性电导
-    let mut fg = Figure::new();
-    let x: Vec<f64> = mu.to_vec();
-    let axes = fg.axes2d();
-    let y: Vec<f64> = sigma.to_vec();
-    axes.lines(&x, &y, &[Color("black")]);
-    //axes.set_y_range(Fix(-10.0),Fix(10.0));
-    axes.set_x_range(Fix(E_min), Fix(E_max));
-    let mut pdf_name = String::new();
-    pdf_name.push_str("target/example-output/chern_alter/nonlinear_in.pdf");
-    fg.set_terminal("pdfcairo", &pdf_name);
-    fg.show().expect("example output failed");
+    plot::Axes {
+        x_range: Some((E_min, E_max)),
+        ..Default::default()
+    }
+    .line(
+        &mu.to_vec(),
+        &sigma.to_vec(),
+        "target/example-output/chern_alter/nonlinear_in.pdf",
+    )
 }

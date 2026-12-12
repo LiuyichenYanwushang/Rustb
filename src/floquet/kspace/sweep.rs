@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn shared_fft_batch_solves_centered_windows_without_a_singleton_retry() {
-        let model = Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
+        let model = Model::<false, 1>::new(array![[1.]], array![[0.], [0.5]], None).unwrap();
         let mut cache = FloquetHarmonicCache {
             harmonic_min: -2,
             harmonic_max: 2,
@@ -702,9 +702,8 @@ mod tests {
 
     #[test]
     fn same_cutoff_uses_one_highest_plan_and_grid_without_a_singleton_retry() {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
-        model.set_hop(1., 0, 1, &array![1], None);
+        let mut model = Model::<false, 1>::new(array![[1.]], array![[0.], [0.5]], None).unwrap();
+        model.set_hop(1., 0, 1, &array![1], None).unwrap();
         // The first mixed-h group must not consume (3,1) even though its
         // singleton grid is identical to the preceding two keys' grids.
         let keys = [
@@ -766,10 +765,10 @@ mod tests {
     #[test]
     fn thin_grid_batches_match_the_serial_inverse_without_replay() {
         let mut model =
-            Model::<false, 3>::tb_model(Array2::eye(3), array![[0., 0., 0.], [0.5, 0., 0.]], None)
+            Model::<false, 3>::new(Array2::eye(3), array![[0., 0., 0.], [0.5, 0., 0.]], None)
                 .unwrap();
         let r = array![2, 1, 1];
-        model.set_hop(1., 0, 1, &r, None);
+        model.set_hop(1., 0, 1, &r, None).unwrap();
         let plus = crate::find_R(&model.hamR, &r).unwrap();
         let minus = crate::find_R(&model.hamR, &(-&r)).unwrap();
         let mut cache = FloquetHarmonicCache {
@@ -839,9 +838,8 @@ mod tests {
 
     #[test]
     fn prefix_budget_counts_one_master_and_each_volume_on_its_grid() {
-        let mut model =
-            Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
-        model.set_hop(1., 0, 1, &array![1], None);
+        let mut model = Model::<false, 1>::new(array![[1.]], array![[0.], [0.5]], None).unwrap();
+        model.set_hop(1., 0, 1, &array![1], None).unwrap();
         let keys = [
             (1, 1),
             (2, 1),
@@ -874,7 +872,7 @@ mod tests {
 
     #[test]
     fn batch_admission_counts_volumes_plans_and_the_largest_recursive_scratch() {
-        let model = Model::<false, 1>::tb_model(array![[1.]], array![[0.], [0.5]], None).unwrap();
+        let model = Model::<false, 1>::new(array![[1.]], array![[0.], [0.5]], None).unwrap();
         let grid = KspaceGrid::for_polynomial(&model.hamR, 1, 2).unwrap();
         let (first, second) = ((1, 3), (6, 1));
         let scratch = model

@@ -10,39 +10,191 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
-//! model.set_onsite(&arr1(&[0.3, -0.3]), None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+//! model.set_onsite(&arr1(&[0.3, -0.3]), None)?;
 //!
 //! // H(k) in both gauges, and a batch sharing one Fourier preparation.
 //! let k = arr1(&[0.3, 0.15]);
-//! let h_atom = model.gen_ham(&k, Gauge::Atom);
-//! let h_lattice = model.gen_ham(&k, Gauge::Lattice);
+//! let h_atom = model.hamiltonian(at(&k), Gauge::Atom)?;
+//! let h_lattice = model.hamiltonian(at(&k), Gauge::Lattice)?;
 //! assert_eq!(h_atom.dim(), h_lattice.dim());
 //!
-//! let points = gen_kmesh::<f64>(&arr1(&[11usize, 11]))?;
-//! let hams = model.gen_ham_batch(&points, Gauge::Atom);
+//! let mesh = KMesh::new([11, 11])?;
+//! let hams = model.hamiltonian(on(&mesh), Gauge::Atom)?;
 //! assert_eq!(hams.dim(), (121, model.nsta(), model.nsta()));
 //!
 //! // Gaussian-broadened DOS on the same mesh.
-//! let (energy, dos) = model.dos(&arr1(&[11usize, 11]), -3.0, 3.0, 101, 0.05)?;
+//! let (energy, dos) = model.dos(&mesh, &EnergyGrid::new(-3.0, 3.0, 101)?, 0.05)?;
 //! assert_eq!(energy.len(), 101);
 //! assert_eq!(dos.len(), 101);
 //! assert!(dos.iter().all(|&d| d.is_finite() && d >= 0.0));
 //! # Ok(())
 //! # }
 //! ```
-use crate::Gauge;
-use crate::Model;
-use crate::RMatrixData;
-use crate::error::{Result, TbError};
-use crate::kpoints::gen_kmesh;
-use crate::solve_ham::Solve;
+use crate::error::{Result, TbError, check_array_size};
+use crate::solve_ham::{Solve, check_finite_hamiltonian};
+use crate::{Batch, EnergyGrid, Gauge, KMesh, Model, Point, RMatrixData, on};
 use ndarray::prelude::*;
 use ndarray::*;
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for crate::Point<'_> {}
+    impl Sealed for crate::Batch<'_> {}
+}
+
+/// Query-dependent output ranks for [`Model::hamiltonian`], [`Model::velocity`]
+/// and [`Model::velocity_projected`]. Use [`crate::at`] for a single matrix or
+/// [`crate::on`] for a batch; concrete calls need no trait import. An energy
+/// selection applies to eigenvalues, not to operators in the model basis.
+/// This trait is sealed: only these two query types select operator ranks.
+///
+/// ```compile_fail
+/// use Rustb::{at, Model, Gauge};
+/// fn invalid(model: &Model<false, 1>) {
+///     let _ = model.hamiltonian(at(&ndarray::array![0.0]).window(-1., 1., 0.), Gauge::Atom);
+/// }
+/// ```
+pub trait BlochQuery<M>: sealed::Sealed {
+    /// `(nsta, nsta)` for a point, `(nk, nsta, nsta)` for a batch.
+    type Hamiltonian;
+    /// `(n_proj, nsta, nsta)` for a point, with a leading `nk` axis for a batch.
+    type Velocity;
+
+    #[doc(hidden)]
+    fn eval_hamiltonian(self, model: &M, gauge: Gauge) -> Result<Self::Hamiltonian>;
+    #[doc(hidden)]
+    fn eval_velocity(
+        self,
+        model: &M,
+        gauge: Gauge,
+        directions: &ArrayRef2<f64>,
+    ) -> Result<(Self::Velocity, Self::Hamiltonian)>;
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, DIM, R>>
+    for Point<'_>
+{
+    type Hamiltonian = Array2<Complex<f64>>;
+    type Velocity = Array3<Complex<f64>>;
+
+    fn eval_hamiltonian(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        gauge: Gauge,
+    ) -> Result<Self::Hamiltonian> {
+        let h = model.hamiltonian(on(&self.k.insert_axis(Axis(0))), gauge)?;
+        Ok(h.index_axis_move(Axis(0), 0))
+    }
+
+    fn eval_velocity(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        gauge: Gauge,
+        directions: &ArrayRef2<f64>,
+    ) -> Result<(Self::Velocity, Self::Hamiltonian)> {
+        let (v, h) =
+            model.velocity_projected(on(&self.k.insert_axis(Axis(0))), gauge, directions)?;
+        Ok((v.index_axis_move(Axis(0), 0), h.index_axis_move(Axis(0), 0)))
+    }
+}
+
+// Do not initialize Rayon for serial queries. Parallel queries still share the
+// Fourier preparation over each contiguous range of k-points.
+fn parallel_chunk(batch: &Batch<'_>) -> Option<usize> {
+    let nk = batch.points.nrows();
+    if batch.parallel_linalg() && nk > 1 {
+        let chunk = nk.div_ceil(rayon::current_num_threads());
+        (chunk < nk).then_some(chunk)
+    } else {
+        None
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, DIM, R>>
+    for Batch<'_>
+{
+    type Hamiltonian = Array3<Complex<f64>>;
+    type Velocity = Array4<Complex<f64>>;
+
+    fn eval_hamiltonian(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        gauge: Gauge,
+    ) -> Result<Self::Hamiltonian> {
+        model.validate_bloch_input(self.points, 0)?;
+        let h = if let Some(chunk) = parallel_chunk(&self) {
+            let mut out = Array3::zeros((self.points.nrows(), model.nsta(), model.nsta()));
+            self.points
+                .axis_chunks_iter(Axis(0), chunk)
+                .into_par_iter()
+                .zip(out.axis_chunks_iter_mut(Axis(0), chunk).into_par_iter())
+                .for_each(|(points, mut ham)| ham.assign(&model.gen_ham_batch(&points, gauge)));
+            out
+        } else {
+            model.gen_ham_batch(&self.points, gauge)
+        };
+        for ham in h.outer_iter() {
+            check_finite_hamiltonian(&ham)?;
+        }
+        Ok(h)
+    }
+
+    fn eval_velocity(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        gauge: Gauge,
+        directions: &ArrayRef2<f64>,
+    ) -> Result<(Self::Velocity, Self::Hamiltonian)> {
+        if directions.ncols() != DIM {
+            return Err(TbError::DimensionMismatch {
+                context: "velocity projection dimension".into(),
+                expected: DIM,
+                found: directions.ncols(),
+            });
+        }
+        let nproj = directions.nrows();
+        check_array_size::<f64>(&[nproj, DIM])?;
+        model.validate_bloch_input(self.points, nproj)?;
+        if directions.iter().any(|x| !x.is_finite()) {
+            return Err(TbError::Other(
+                "velocity projection weights must be finite".into(),
+            ));
+        }
+        let (v, h) = if let Some(chunk) = parallel_chunk(&self) {
+            let nk = self.points.nrows();
+            let n = model.nsta();
+            let mut v = Array4::zeros((nk, nproj, n, n));
+            let mut h = Array3::zeros((nk, n, n));
+            self.points
+                .axis_chunks_iter(Axis(0), chunk)
+                .into_par_iter()
+                .zip(v.axis_chunks_iter_mut(Axis(0), chunk).into_par_iter())
+                .zip(h.axis_chunks_iter_mut(Axis(0), chunk).into_par_iter())
+                .for_each(|((points, mut velocity), mut ham)| {
+                    let (vc, hc) = model.gen_v_projected_batch(&points, gauge, directions);
+                    velocity.assign(&vc);
+                    ham.assign(&hc);
+                });
+            (v, h)
+        } else {
+            model.gen_v_projected_batch(&self.points, gauge, directions)
+        };
+        for ham in h.outer_iter() {
+            check_finite_hamiltonian(&ham)?;
+        }
+        if v.iter().any(|z| !z.is_finite()) {
+            return Err(TbError::Other(
+                "velocity contains nonfinite matrix elements".into(),
+            ));
+        }
+        Ok((v, h))
+    }
+}
 
 pub(crate) fn apply_atom_gauge(
     mut matrix: ArrayViewMut2<'_, Complex<f64>>,
@@ -112,34 +264,45 @@ where
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
-    #[allow(non_snake_case)]
+    /// Fourier transform the real-space Hamiltonian at fractional reciprocal coordinates.
+    /// [`crate::at`] returns an `(nsta, nsta)` matrix and [`crate::on`] returns
+    /// `(nk, nsta, nsta)` in input order. A serial batch shares a single GEMM
+    /// for contiguous hopping blocks. [`Batch::parallel`] splits the batch into
+    /// independent ranges of points without changing their order.
+    ///
+    /// With each basis state's own fractional centre in [`Gauge::Atom`],
+    ///
+    /// ```math
+    /// H_{mn}(k)=\sum_R \langle m,0|\hat H|n,R\rangle
+    ///             e^{2\pi i k\cdot(R-\tau_m+\tau_n)}.
+    /// ```
+    ///
+    /// [`Gauge::Lattice`] omits the centres, giving a reciprocal-periodic matrix.
+    /// Returns an error for invalid models, incorrectly sized or nonfinite
+    /// points, or nonfinite transformed entries.
+    pub fn hamiltonian<Q: BlochQuery<Self>>(
+        &self,
+        query: Q,
+        gauge: Gauge,
+    ) -> Result<Q::Hamiltonian> {
+        query.eval_hamiltonian(self, gauge)
+    }
+
+    fn validate_bloch_input(&self, points: ArrayView2<'_, f64>, nproj: usize) -> Result<()> {
+        let nk = points.nrows();
+        let n = self.nsta();
+        // One H row plus one derivative row per projected direction. Bound
+        // the GEMM coefficients, outputs and position workspace before allocation.
+        check_array_size::<Complex<f64>>(&[nk, nproj + 1, self.hamR.nrows()])?;
+        check_array_size::<Complex<f64>>(&[nk, nproj + 1, n, n])?;
+        if R::HAS_RMATRIX && nproj > 0 {
+            check_array_size::<Complex<f64>>(&[nk, DIM, n, n])?;
+        }
+        self.validate_solver_input(points)
+    }
+
     #[inline(always)]
-    ///Performs Fourier transform, converting real-space Hamiltonian to reciprocal-space Hamiltonian.
-    ///
-    ///There are two gauge choices: lattice gauge and atomic gauge, corresponding to `Gauge::Lattice` and `Gauge::Atom`.
-    ///
-    ///For the atomic gauge, the transformation between real-space wavefunction $\ket{n\bm R}$ and reciprocal-space wavefunction $\ket{u_{\bm k,n}}$ is:
-    ///
-    ///$$\ket{u_{n\bm k}(\bm r)}=\sum_{\bm R} e^{i\bm k\cdot(\bm R+\bm\tau_n)}\ket{n\bm R}$$
-    ///
-    ///satisfying $\ket{u_{i\bm k}(\bm r+\bm R)}=\ket{u_{i\bm k}(\bm r)}$.
-    ///
-    ///For the Hamiltonian, we have:
-    ///$$
-    ///H_{mn,\bm k}=\bra{u_{m\bm k}}\hat H\ket{u_{n\bm k}}=\sum_{\bm R^\prime}\sum_{\bm R} \bra{m\bm R^\prime}\hat H\ket{n\bm R}e^{-i(\bm R'-\bm R+\bm\tau_m-\bm \tau_n)\cdot\bm k}.
-    ///$$
-    ///Due to translational symmetry, only $\bm R'-\bm R$ matters, thus:
-    ///$$
-    ///H_{mn,\bm k}=\sum_{\bm R} \bra{m\bm 0}\hat H\ket{n\bm R}e^{i(\bm R-\bm\tau_m+\bm \tau_n)\cdot\bm k}
-    ///$$
-    ///
-    ///For the lattice gauge, we have $$\ket{\phi_{n\bm k}}=\sum_{\bm R} e^{i\bm k\cdot\bm R}\ket{n\bm R},$$ so:
-    ///$$
-    ///H_{mn,\bm k}=\sum_{\bm R} \bra{m\bm 0}\hat H\ket{n\bm R}e^{i(\bm R)\cdot\bm k}
-    ///$$
-    ///
-    ///Here $\ket{\psi_{n\bm k}}$ is periodic in reciprocal space: $\ket{\phi_{n\bm k}(\bm r)}=\ket{\phi_{n\bm k+\bm G}(\bm r)}$.
-    pub fn gen_ham<S: Data<Elem = f64>>(
+    pub(crate) fn gen_ham<S: Data<Elem = f64>>(
         &self,
         kvec: &ArrayBase<S, Ix1>,
         gauge: Gauge,
@@ -155,7 +318,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// This method does not create Rayon jobs. Callers choose the batch size
     /// and BLAS thread policy; the returned matrices occupy `nk * nsta²`
     /// complex numbers. Both lattice and atom gauges match [`Self::gen_ham`].
-    pub fn gen_ham_batch<S: Data<Elem = f64>>(
+    pub(crate) fn gen_ham_batch<S: Data<Elem = f64>>(
         &self,
         points: &ArrayBase<S, Ix2>,
         gauge: Gauge,
@@ -224,84 +387,86 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// \delta(x) \approx \frac{1}{\sqrt{2\pi}\,\sigma}\, e^{-x^2 / (2\sigma^2)}
     /// ```
     ///
-    /// # Algorithm
-    ///
-    /// 1. Generate a uniform k-mesh from `k_mesh`
-    /// 2. Diagonalize $H(\mathbf{k})$ at every k-point in parallel
-    /// 3. Convolve eigenvalues with the Gaussian kernel and sum
-    ///
-    /// The smoothness depends on both the k-point density and $\sigma$.
-    ///
-    /// # Arguments
-    ///
-    /// * `k_mesh` — k-points along each direction, e.g. `[51, 51]`
-    /// * `E_min`, `E_max` — Energy range
-    /// * `E_n` — Number of energy bins
-    /// * `sigma` — Gaussian smearing width (same units as energy)
-    ///
-    /// # Returns
-    ///
-    /// `(energies, dos)` — energy grid and corresponding DOS.
-    #[allow(non_snake_case)]
+    /// Diagonalizes `mesh` in parallel and returns `(energies, dos)` on `energy`.
+    /// The energy range must have positive span and `sigma` must be finite
+    /// and positive, in the same energy units as the Hamiltonian.
     pub fn dos(
         &self,
-        k_mesh: &Array1<usize>,
-        E_min: f64,
-        E_max: f64,
-        E_n: usize,
+        mesh: &KMesh<DIM>,
+        energy: &EnergyGrid,
         sigma: f64,
     ) -> Result<(Array1<f64>, Array1<f64>)> {
-        self.validate()?;
-        if !E_min.is_finite() || !E_max.is_finite() || E_min >= E_max {
-            return Err(TbError::InvalidEnergyRange {
-                min: E_min,
-                max: E_max,
-            });
-        }
-        if E_n == 0 {
-            return Err(TbError::InvalidDosParameter {
-                parameter: "E_n",
-                message: "number of energy bins must be at least 1".to_string(),
-            });
-        }
-        if !sigma.is_finite() || sigma <= 0.0 {
-            return Err(TbError::InvalidDosParameter {
-                parameter: "sigma",
-                message: "Gaussian smearing width must be finite and positive".to_string(),
-            });
-        }
-        let kvec: Array2<f64> = gen_kmesh(&k_mesh)?;
-        let nk = kvec.len_of(Axis(0));
-        let eigenvalues = self.solve_band_all_parallel(&kvec)?;
-        let E = Array1::linspace(E_min, E_max, E_n);
-        let _dim: usize = k_mesh.len();
-        let centre = eigenvalues.into_raw_vec_and_offset().0.into_par_iter();
-        let sigma0 = 1.0 / sigma;
-        let pi0 = 1.0 / (2.0 * PI).sqrt();
-        let _dos = Array1::<f64>::zeros(E_n);
-        let dos = centre
-            .fold(
-                || Array1::<f64>::zeros(E_n),
-                |acc, x| {
-                    let A: Array1<f64> = (&E - x) * sigma0;
-                    let f: Array1<f64> = (-&A * &A / 2.0).mapv(|x: f64| x.exp()) * sigma0 * pi0;
-                    acc + &f
-                },
-            )
-            .reduce(|| Array1::<f64>::zeros(E_n), |acc, x| acc + x);
-        let dos = dos / (nk as f64);
-        Ok((E, dos))
+        validate_dos(energy, sigma)?;
+        density_of_states(&self.energies(on(mesh).parallel())?, energy, sigma)
     }
+}
+
+// Shared by electronic and magnon DOS. Check before diagonalizing the mesh.
+pub(crate) fn validate_dos(energy: &EnergyGrid, sigma: f64) -> Result<()> {
+    energy.validate_dos()?;
+    if !sigma.is_finite() || sigma <= 0.0 || !((2.0 * PI).sqrt().recip() / sigma).is_finite() {
+        return Err(TbError::InvalidDosParameter {
+            parameter: "sigma",
+            message: "Gaussian width and peak must be finite and positive".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn density_of_states(
+    bands: &Array2<f64>,
+    energy: &EnergyGrid,
+    sigma: f64,
+) -> Result<(Array1<f64>, Array1<f64>)> {
+    let grid = energy.values();
+    let mut dos = Array1::zeros(grid.len());
+    let peak = (2.0 * PI).sqrt().recip() / sigma;
+    // Independent energy bins keep the summation order fixed across thread counts.
+    Zip::from(&mut dos).and(grid).par_for_each(|density, &e| {
+        let mut sum = 0.0;
+        for &centre in bands {
+            let difference = e - centre;
+            let delta = if difference.is_finite() {
+                difference / sigma
+            } else {
+                // Opposite finite extremes can overflow before division.
+                e / sigma - centre / sigma
+            };
+            sum += (-0.5 * delta * delta).exp();
+        }
+        *density = sum / bands.nrows() as f64 * peak;
+    });
+    if dos.iter().any(|x| !x.is_finite()) {
+        return Err(TbError::Other("DOS contains nonfinite values".into()));
+    }
+    Ok((grid.clone(), dos))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::at;
+
+    #[test]
+    fn bloch_parallelism_respects_the_backend() {
+        let points = Array2::zeros((8, 1));
+        assert_eq!(parallel_chunk(&on(&points)), None);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let chunk = pool.install(|| parallel_chunk(&on(&points).parallel()));
+        if cfg!(any(feature = "netlib-static", feature = "netlib-system")) {
+            assert_eq!(chunk, None);
+        } else {
+            assert_eq!(chunk, Some(4));
+        }
+    }
 
     #[test]
     fn unequal_state_centres_match_analytic_bloch_phases_and_sewing() {
         fn check<const SPIN: bool>() {
-            let mut model = Model::<SPIN, 2>::tb_model_with_state_centres(
+            let mut model = Model::<SPIN, 2>::from_state_centres(
                 array![[1.3, 0.4], [-0.2, 1.7]],
                 array![[0.13, 0.21], [0.60, -0.14]],
                 None,
@@ -318,7 +483,8 @@ mod tests {
 
             let points = array![[0.17, -0.23], [-0.29, 0.31], [1.17, -1.23]];
             for gauge in [Gauge::Atom, Gauge::Lattice] {
-                let batch = model.gen_ham_batch(&points, gauge);
+                let batch = model.hamiltonian(on(&points), gauge).unwrap();
+                let parallel = model.hamiltonian(on(&points).parallel(), gauge).unwrap();
                 for (ik, k) in points.outer_iter().enumerate() {
                     // R + tau_down - tau_up = (1.47, -1.35).
                     let dot = if matches!(gauge, Gauge::Atom) {
@@ -331,8 +497,12 @@ mod tests {
                         [Complex::new(-0.4, 0.0), off_diagonal],
                         [off_diagonal.conj(), Complex::new(0.4, 0.0)],
                     ];
-                    let single = model.gen_ham(&k, gauge);
-                    for actual in [batch.index_axis(Axis(0), ik), single.view()] {
+                    let single = model.hamiltonian(at(&k), gauge).unwrap();
+                    for actual in [
+                        batch.index_axis(Axis(0), ik),
+                        parallel.index_axis(Axis(0), ik),
+                        single.view(),
+                    ] {
                         assert!(
                             actual
                                 .iter()
@@ -352,6 +522,67 @@ mod tests {
         }
         check::<true>();
         check::<false>();
+    }
+
+    #[test]
+    fn dos_uses_typed_grid_and_normalizes_by_k_count() {
+        let model = Model::<true, 1>::new(array![[1.]], array![[0.]], None).unwrap();
+        let mesh = KMesh::new([5]).unwrap();
+        let energy = EnergyGrid::new(-1., 1., 3).unwrap();
+        let (grid, dos) = model.dos(&mesh, &energy, 0.25).unwrap();
+        assert_eq!(&grid, energy.values());
+        for (&e, &density) in grid.iter().zip(&dos) {
+            let expected = 8.0 * (-8.0 * e * e).exp() / (2.0 * PI).sqrt();
+            assert!((density - expected).abs() < 1e-12);
+        }
+        for sigma in [0.0, f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+            assert!(matches!(
+                model.dos(&mesh, &energy, sigma),
+                Err(TbError::InvalidDosParameter { .. })
+            ));
+        }
+        let huge = EnergyGrid::new(1e308, 1.1e308, 2).unwrap();
+        let (_, tail) = density_of_states(&array![[-1e308]], &huge, 1e308).unwrap();
+        assert!((tail[0] * 1e308 - (-2.0f64).exp() / (2.0 * PI).sqrt()).abs() < 1e-14);
+        let same = EnergyGrid::new(0., 0., 1).unwrap();
+        assert!(matches!(
+            model.dos(&mesh, &same, 0.25),
+            Err(TbError::InvalidEnergyRange { .. })
+        ));
+    }
+
+    #[test]
+    fn bloch_queries_check_inputs_and_nonfinite_fourier_results() {
+        let mut model = Model::<false, 1>::new(array![[1.]], array![[0.]], None).unwrap();
+        let gauge = Gauge::Atom;
+        assert!(model.hamiltonian(at(&array![0., 0.]), gauge).is_err());
+        assert!(
+            model
+                .velocity(on(&array![[0.], [f64::NAN]]).parallel(), gauge)
+                .is_err()
+        );
+        let point = array![0.];
+        assert!(
+            model
+                .velocity_projected(at(&point), gauge, &array![[f64::INFINITY]])
+                .is_err()
+        );
+        assert!(
+            model
+                .velocity_projected(at(&point), gauge, &array![[0., 1.]])
+                .is_err()
+        );
+        let empty = Array2::zeros((0, 1));
+        let (v, h) = model.velocity(on(&empty).parallel(), gauge).unwrap();
+        assert_eq!(v.dim(), (0, 1, 1, 1));
+        assert_eq!(h.dim(), (0, 1, 1));
+        let wrong = Array2::zeros((0, 2));
+        assert!(model.hamiltonian(on(&wrong), gauge).is_err());
+        model.add_hop(f64::MAX, 0, 0, &array![1], None).unwrap();
+        assert!(model.hamiltonian(at(&point), gauge).is_err());
+        assert!(model.velocity(at(&point), gauge).is_err());
+        model.hamR = Array2::zeros((2, 1));
+        assert!(model.velocity(on(&empty), gauge).is_err());
     }
 
     #[test]

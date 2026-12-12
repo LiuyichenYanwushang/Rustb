@@ -1,4 +1,5 @@
-//! hr-style real-space exchange input/output and plotting for [`Magnon`].
+//! hr-style real-space exchange input/output for [`Magnon`].
+//! Pass previously computed magnon frequencies to [`crate::plot::bands`] for plotting.
 //!
 //! [`Magnon::output_hr`] writes a pair of files:
 //!
@@ -57,13 +58,10 @@
 use super::{Magnon, SPIN_COMPONENTS, SpiralOrder};
 use crate::atom_struct::Atom;
 use crate::error::{Result, TbError};
-use crate::kpath::Kpath;
-use crate::solve_ham::Solve;
-use ndarray::{Array1, Array2, Array3, Axis, s};
+use ndarray::{Array1, Array2, Array3};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Version of the Rustb magnon hr format written by [`Magnon::output_hr`].
@@ -123,7 +121,7 @@ struct MagnonMeta {
 
 impl<const DIM: usize> Magnon<DIM> {
     /// Write the hr pair for this model into `dir` with the given file prefix,
-    /// mirroring [`OutPut::output_hr`](crate::OutPut::output_hr).
+    /// mirroring [`Model::output_hr`](crate::Model::output_hr).
     ///
     /// The prefix is checked first, then the model is validated; nothing is
     /// written when either fails. Both files are written, and existing files
@@ -291,187 +289,13 @@ impl<const DIM: usize> Magnon<DIM> {
     }
 
     /// Write the crystal structure to `POSCAR` inside `path`, mirroring
-    /// [`OutPut::output_POSCAR`](crate::OutPut::output_POSCAR).
+    /// [`Model::output_poscar`](crate::Model::output_poscar).
     ///
     /// Requires atom metadata ([`Self::has_atoms`]); returns
     /// [`TbError::MissingAtomicStructure`] otherwise.
-    #[allow(non_snake_case)]
-    pub fn output_POSCAR(&self, path: &str) -> Result<()> {
+    pub fn output_poscar(&self, path: &str) -> Result<()> {
         self.validate()?;
-        if !self.has_atoms() {
-            return Err(TbError::MissingAtomicStructure);
-        }
-        fs::create_dir_all(path).map_err(|e| TbError::DirectoryCreation {
-            path: path.to_string(),
-            message: e.to_string(),
-        })?;
-        let poscar_path = PathBuf::from(path).join("POSCAR");
-        let mut file = File::create(&poscar_path)?;
-        writeln!(file, "Generate by Rustb")?;
-        writeln!(file, "1.0")?;
-        let lat_block = match DIM {
-            3 => format!(
-                "    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",
-                self.lat[[0, 0]],
-                self.lat[[0, 1]],
-                self.lat[[0, 2]],
-                self.lat[[1, 0]],
-                self.lat[[1, 1]],
-                self.lat[[1, 2]],
-                self.lat[[2, 0]],
-                self.lat[[2, 1]],
-                self.lat[[2, 2]],
-            ),
-            2 => format!(
-                "    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",
-                self.lat[[0, 0]],
-                self.lat[[0, 1]],
-                0.0,
-                self.lat[[1, 0]],
-                self.lat[[1, 1]],
-                0.0,
-                0.0,
-                0.0,
-                10.0,
-            ),
-            1 => format!(
-                "    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}\n    {:>15.8}    {:>15.8}    {:>15.8}",
-                self.lat[[0, 0]],
-                0.0,
-                0.0,
-                0.0,
-                10.0,
-                0.0,
-                0.0,
-                0.0,
-                10.0,
-            ),
-            _ => {
-                return Err(TbError::InvalidDimension {
-                    dim: DIM,
-                    supported: vec![1, 2, 3],
-                });
-            }
-        };
-        writeln!(file, "{lat_block}")?;
-        let mut atom_types = Vec::new();
-        let mut atom_nums = Vec::new();
-        let mut grouped_positions: Vec<Vec<Array1<f64>>> = Vec::new();
-        let positions = self.atom_position();
-        for (i, atom) in self.atoms.iter().enumerate() {
-            if let Some(idx) = atom_types.iter().position(|t| *t == atom.atom_type()) {
-                atom_nums[idx] += 1;
-                grouped_positions[idx].push(positions.row(i).to_owned());
-            } else {
-                atom_types.push(atom.atom_type());
-                atom_nums.push(1usize);
-                grouped_positions.push(vec![positions.row(i).to_owned()]);
-            }
-        }
-        let mut species_line = String::new();
-        for atom_type in &atom_types {
-            species_line.push_str(&format!("   {atom_type}"));
-        }
-        writeln!(file, "{species_line}")?;
-        let mut counts_line = String::new();
-        for count in &atom_nums {
-            counts_line.push_str(&format!("{count:>4}"));
-        }
-        writeln!(file, "{counts_line}")?;
-        writeln!(file, "Direct")?;
-        for group in &grouped_positions {
-            for pos in group {
-                let (x, y, z) = match DIM {
-                    3 => (pos[0], pos[1], pos[2]),
-                    2 => (pos[0], pos[1], 0.0),
-                    1 => (pos[0], 0.0, 0.0),
-                    _ => unreachable!(),
-                };
-                writeln!(file, "    {:>15.8}    {:>15.8}    {:>15.8}", x, y, z)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Compute and plot the magnon band structure along a high-symmetry path,
-    /// mirroring [`OutPut::show_band`](crate::OutPut::show_band).
-    ///
-    /// Writes `BAND.dat`, `KLABELS`, `print.py`, and `plot.pdf` into `name`.
-    #[allow(non_snake_case)]
-    pub fn show_band(
-        &self,
-        path: &Array2<f64>,
-        label: &[&str],
-        nk: usize,
-        name: &str,
-    ) -> Result<()> {
-        use gnuplot::AutoOption::*;
-        use gnuplot::AxesCommon;
-        use gnuplot::Tick::*;
-        use gnuplot::{Color, Figure, Font, LineStyle, Solid};
-
-        self.validate()?;
-        if path.len_of(Axis(0)) != label.len() {
-            return Err(TbError::PathLengthMismatch {
-                expected: path.len_of(Axis(0)),
-                actual: label.len(),
-            });
-        }
-        let (k_vec, k_dist, k_node) = self.k_path(path, nk)?;
-        let eval = self.solve_band_all_parallel(&k_vec)?;
-        fs::create_dir_all(name).map_err(|e| TbError::DirectoryCreation {
-            path: name.to_string(),
-            message: e.to_string(),
-        })?;
-        let out_dir = PathBuf::from(name);
-
-        let mut file = File::create(out_dir.join("BAND.dat"))?;
-        for i in 0..nk {
-            let mut line = format!("{:.6}", k_dist[[i]]);
-            for j in 0..self.nspin() {
-                if eval[[i, j]] >= 0.0 {
-                    line.push_str("     ");
-                } else {
-                    line.push_str("    ");
-                }
-                line.push_str(&format!("{:.6}", eval[[i, j]]));
-            }
-            writeln!(file, "{line}")?;
-        }
-
-        let mut file = File::create(out_dir.join("KLABELS"))?;
-        for i in 0..path.len_of(Axis(0)) {
-            writeln!(file, "{:.6}      {}", k_node[[i]], label[i])?;
-        }
-
-        let mut file = File::create(out_dir.join("print.py"))?;
-        writeln!(
-            file,
-            "import numpy as np\nimport matplotlib.pyplot as plt\ndata=np.loadtxt('BAND.dat')\nk_nodes=[]\nlabel=[]\nf=open('KLABELS')\nfor i in f.readlines():\n    k_nodes.append(float(i.split()[0]))\n    label.append(i.split()[1])\nfig,ax=plt.subplots()\nax.plot(data[:,0],data[:,1:],c='b')\nfor x in k_nodes:\n    ax.axvline(x,c='k')\nax.set_xticks(k_nodes)\nax.set_xticklabels(label)\nax.set_ylabel('Energy (eV)')\nax.set_xlim([0,k_nodes[-1]])\nfig.savefig('band.pdf')"
-        )?;
-
-        let mut fg = Figure::new();
-        let x: Vec<f64> = k_dist.to_vec();
-        let axes = fg.axes2d();
-        for i in 0..self.nspin() {
-            let y: Vec<f64> = eval.slice(s![.., i]).to_owned().to_vec();
-            axes.lines(&x, &y, &[Color("black"), LineStyle(Solid)]);
-        }
-        let axes = axes.set_x_range(Fix(0.0), Fix(k_node[[k_node.len() - 1]]));
-        let mut show_ticks = Vec::new();
-        for i in 0..k_node.len() {
-            show_ticks.push(Major(k_node[[i]], Fix(label[i])));
-        }
-        axes.set_x_ticks_custom(
-            show_ticks.into_iter(),
-            &[],
-            &[Font("Times New Roman", 24.0)],
-        );
-        let pdf_path = out_dir.join("plot.pdf");
-        fg.set_terminal("pdfcairo", &pdf_path.to_string_lossy());
-        fg.show()
-            .map_err(|e| TbError::Other(format!("gnuplot: {e}")))?;
-        Ok(())
+        crate::output::write_poscar(path, &self.lat, &self.atoms)
     }
 
     fn write_hr_body(&self, path: &Path) -> Result<()> {
@@ -1328,18 +1152,23 @@ mod tests {
     }
 
     #[test]
-    fn test_show_band_rejects_mismatched_labels_and_short_nk() {
+    fn magnon_band_plot_rejects_mismatched_labels_and_short_paths() -> Result<()> {
+        use crate::{Kpath, Solve, on, plot};
         let magnon = chain(0.01);
-        let path = array![[0.0], [0.5], [0.0]];
+        let nodes = array![[0.0], [0.5], [0.0]];
+        assert!(magnon.kpath(&nodes, 2).is_err());
+        let path = magnon.kpath(&nodes, 11)?;
+        let frequencies = magnon.energies(on(&path).parallel())?;
+        let dir = temp_dir("invalid-labels");
         assert!(matches!(
-            magnon.show_band(&path, &["G", "X"], 11, "unused_dir"),
-            Err(TbError::PathLengthMismatch { .. })
+            plot::bands(&path, &frequencies, &["G", "X"], &dir),
+            Err(TbError::PathLengthMismatch {
+                expected: 3,
+                actual: 2
+            })
         ));
-        assert!(
-            magnon
-                .show_band(&path, &["G", "X", "G"], 2, "unused_dir")
-                .is_err()
-        );
+        assert!(!Path::new(&dir).exists());
+        Ok(())
     }
 
     #[test]
@@ -1349,7 +1178,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let bare = chain(0.01);
         assert!(matches!(
-            bare.output_POSCAR(&dir),
+            bare.output_poscar(&dir),
             Err(TbError::MissingAtomicStructure)
         ));
         let with_atoms = bare
@@ -1361,7 +1190,7 @@ mod tests {
                 vec![0],
             )
             .unwrap();
-        with_atoms.output_POSCAR(&dir).unwrap();
+        with_atoms.output_poscar(&dir).unwrap();
         let text = std::fs::read_to_string(PathBuf::from(&dir).join("POSCAR")).unwrap();
         assert!(text.contains("Fe"));
         assert!(text.contains("O"));

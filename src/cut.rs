@@ -17,8 +17,8 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
-//! model.add_hop(-1.0, 0, 1, &array![0, 0], None);
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
+//! model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
 //!
 //! // A slab keeps the in-plane periodicity and removes hopping across the
 //! // cut direction; the lattice vector along the cut is scaled by num.
@@ -508,7 +508,7 @@ mod ownership_tests {
 
     fn check_asymmetric_cut<R: RMatrixData>() {
         for with_atoms in [false, true] {
-            let mut model = Model::<true, 1, R>::tb_model_with_state_centres(
+            let mut model = Model::<true, 1, R>::from_state_centres(
                 array![[2.0]],
                 array![[1.1], [-0.2]],
                 with_atoms.then(|| {
@@ -571,7 +571,7 @@ mod ownership_tests {
 
     #[test]
     fn dot_selects_paired_slots_without_discarding_down_centres() {
-        let model = Model::<true, 2, HasRMatrix>::tb_model_with_state_centres(
+        let model = Model::<true, 2, HasRMatrix>::from_state_centres(
             Array2::eye(2),
             array![[0.4, 0.4], [0.8, 0.8]],
             None,
@@ -586,7 +586,7 @@ mod ownership_tests {
         );
         dot.validate().unwrap();
 
-        let model = Model::<true, 3, HasRMatrix>::tb_model_with_state_centres(
+        let model = Model::<true, 3, HasRMatrix>::from_state_centres(
             Array2::eye(3),
             array![[0.1, 0.1, 0.2], [0.9, 0.9, 0.3]],
             Some(vec![Atom::with_orbitals(
@@ -609,7 +609,7 @@ mod ownership_tests {
         // instead of orbitals, so every non-empty 3D cut_dot built a
         // wrong-shaped Hamiltonian and failed validate().
         let orbital_model = |spin: bool| -> Result<Model<false, 3>> {
-            let mut model = Model::<false, 3>::tb_model(
+            let mut model = Model::<false, 3>::new(
                 Array2::eye(3),
                 array![[0.2, 0.2, 0.0]],
                 Some(vec![Atom::with_orbitals(
@@ -618,8 +618,8 @@ mod ownership_tests {
                     [OrbitalId::new(0)],
                 )]),
             )?;
-            model.add_hop(-1.0, 0, 0, &array![1, 0, 0], None);
-            model.add_hop(-1.0, 0, 0, &array![0, 1, 0], None);
+            model.add_hop(-1.0, 0, 0, &array![1, 0, 0], None)?;
+            model.add_hop(-1.0, 0, 0, &array![0, 1, 0], None)?;
             let _ = spin;
             Ok(model)
         };
@@ -631,7 +631,7 @@ mod ownership_tests {
         assert_eq!(dot.nsta(), 1);
 
         // Spinful variant exercises the nsta doubling path.
-        let mut spinful = Model::<true, 3>::tb_model(
+        let mut spinful = Model::<true, 3>::new(
             Array2::eye(3),
             array![[0.2, 0.2, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -641,8 +641,8 @@ mod ownership_tests {
             )]),
         )
         .unwrap();
-        spinful.add_hop(-1.0, 0, 0, &array![1, 0, 0], None);
-        spinful.add_hop(-1.0, 0, 0, &array![0, 1, 0], None);
+        spinful.add_hop(-1.0, 0, 0, &array![1, 0, 0], None).unwrap();
+        spinful.add_hop(-1.0, 0, 0, &array![0, 1, 0], None).unwrap();
         let dot = spinful.cut_dot(1, 4, Some(vec![0, 1])).unwrap();
         dot.validate().unwrap();
         assert_eq!(dot.norb(), 1);
@@ -653,7 +653,7 @@ mod ownership_tests {
     fn cut_dot_rejects_empty_selection() {
         // Regression: the 3D cut_dot path returned an invalid zero-orbital
         // model without validate() when the shape selected nothing.
-        let mut model = Model::<false, 3>::tb_model(
+        let mut model = Model::<false, 3>::new(
             Array2::eye(3),
             array![[0.9, 0.9, 0.0]],
             Some(vec![Atom::with_orbitals(
@@ -663,7 +663,7 @@ mod ownership_tests {
             )]),
         )
         .unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1, 0, 0], None);
+        model.add_hop(-1.0, 0, 0, &array![1, 0, 0], None).unwrap();
         let result = model.cut_dot(1, 3, Some(vec![0, 1]));
         assert!(matches!(result, Err(TbError::NoOrbitals)));
     }
@@ -671,7 +671,7 @@ mod ownership_tests {
     #[test]
     fn cut_dot_rejects_an_explicit_direction_for_2d_models() {
         let model =
-            Model::<false, 2>::tb_model(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
+            Model::<false, 2>::new(array![[1.0, 0.0], [0.0, 1.0]], array![[0.0, 0.0]], None)
                 .unwrap();
         let error = model.cut_dot(1, 4, Some(vec![0, 1])).unwrap_err();
         assert!(error.to_string().contains("2D"), "{error}");
@@ -684,8 +684,8 @@ mod ownership_tests {
         // diagonal was copied unchanged. 1D, lat=2, orb=0.25, two layers:
         // correct diagonals are 0.5 and 2.5 A.
         let mut model =
-            Model::<false, 1, HasRMatrix>::tb_model(array![[2.0]], array![[0.25]], None).unwrap();
-        model.add_hop(-1.0, 0, 0, &array![1], None);
+            Model::<false, 1, HasRMatrix>::new(array![[2.0]], array![[0.25]], None).unwrap();
+        model.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
 
         let cut = model.cut_piece(2, 0).unwrap();
         cut.validate().unwrap();
@@ -713,7 +713,7 @@ mod ownership_tests {
         // Hamiltonian relabeling; a bare floor into [0, 1) would leave the
         // Hamiltonian uncompensated and silently change the physics.
         let boundary_model = |orb_x: f64| {
-            let mut model = Model::<false, 1>::tb_model(
+            let mut model = Model::<false, 1>::new(
                 array![[1.0]],
                 array![[orb_x]],
                 Some(vec![Atom::with_orbitals(
@@ -723,7 +723,7 @@ mod ownership_tests {
                 )]),
             )
             .unwrap();
-            model.add_hop(-1.0, 0, 0, &array![1], None);
+            model.add_hop(-1.0, 0, 0, &array![1], None).unwrap();
             model
         };
 
@@ -763,8 +763,7 @@ mod ownership_tests {
     #[test]
     fn orbital_only_dot_uses_orbital_positions() {
         let model =
-            Model::<false, 2>::tb_model(Array2::eye(2), array![[0.2, 0.2], [0.8, 0.8]], None)
-                .unwrap();
+            Model::<false, 2>::new(Array2::eye(2), array![[0.2, 0.2], [0.8, 0.8]], None).unwrap();
         let dot = model.cut_dot(1, 3, None).unwrap();
 
         assert!(dot.norb() > 0);
@@ -774,7 +773,7 @@ mod ownership_tests {
 
     #[test]
     fn dot_selection_follows_non_contiguous_orbital_ids() {
-        let model = Model::<false, 2>::tb_model(
+        let model = Model::<false, 2>::new(
             Array2::eye(2),
             array![[0.8, 0.8], [0.2, 0.2]],
             Some(vec![
@@ -791,7 +790,7 @@ mod ownership_tests {
 
     #[test]
     fn cuts_reject_invalid_atom_orbital_references_at_entry() {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             Array2::eye(2),
             array![[0.2, 0.2]],
             Some(vec![Atom::with_orbitals(
@@ -815,7 +814,7 @@ mod ownership_tests {
 
     #[test]
     fn cut_piece_replicates_optional_atom_moments() {
-        let mut model = Model::<false, 2>::tb_model(
+        let mut model = Model::<false, 2>::new(
             Array2::eye(2),
             array![[0.2, 0.2]],
             Some(vec![Atom::with_orbitals(

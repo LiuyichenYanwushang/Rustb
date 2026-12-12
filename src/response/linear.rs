@@ -2,15 +2,15 @@
 //!
 //! ## Theory
 //!
-//! The quantum geometric tensor is
+//! For an isolated band the quantum geometric tensor is
 //!
 //! ```math
 //! G^{ab}_n(\mathbf{k}) = \sum_{m\ne n}
-//!   \frac{\langle\partial_a u_n|u_m\rangle\langle u_m|\partial_b u_n\rangle}
-//!        {(E_n-E_m)^2} = g^{ab}_n - \frac{i}{2}\Omega^{ab}_n
+//!   \langle\partial_a u_n|u_m\rangle\langle u_m|\partial_b u_n\rangle
+//!   = g^{ab}_n - \frac{i}{2}\Omega^{ab}_n.
 //! ```
 //!
-//! In terms of velocity matrix elements $v^\alpha_{nm} = \langle u_n|\partial_\alpha H|u_m\rangle$:
+//! The broadened expression uses velocity matrix elements $v^\alpha_{nm} = \langle u_n|\partial_\alpha H|u_m\rangle$:
 //!
 //! ```math
 //! G^{ab}_n(\mathbf{k}) = \sum_{m\ne n} \frac{v^a_{nm} v^b_{mn}}{(E_n-E_m)^2 + \eta^2}
@@ -24,19 +24,23 @@
 //! \Omega^{ab}_n = -2\operatorname{Im} G^{ab}_n
 //! ```
 //!
-//! The **anomalous Hall conductivity** (AHC) at $T=0$ is
+//! For a charge current, [`Response::hall`] returns the occupation-weighted
+//! curvature integral over fractional momenta, divided by the **signed**
+//! determinant of the real-space lattice matrix $A$:
 //!
 //! ```math
-//! \sigma^{xy}_{\text{AHC}}(\mu) = -\frac{e^2}{\hbar}\sum_n
-//! \int_{\text{BZ}} \Theta(\mu-E_n)\Omega^{xy}_n(\mathbf{k})\,d\mathbf{k}
+//! I^{xy}(\mu,T) = \frac{1}{\det A}\sum_n
+//! \int_{[0,1)^d} f(E_n;\mu,T)\,\Omega^{xy}_n(\mathbf{k})\,d^d k_{\rm frac}.
 //! ```
+//!
+//! The physical charge Hall prefactor $-e^2/\hbar$ is not included.
 //!
 //! ## API
 //!
 //! | Method | Path | Formula |
 //! |--------|------|---------|
-//! | `BerryCurvature::berry_curvature_at` | one k-point | band-resolved $\Omega_n^{ab}$ |
-//! | `Model::hall_conductivity` | direct sum or energy cut | $\sigma_{\text{AHC}}(\mu)$ |
+//! | [`Model::berry_curvature_at`](crate::Model::berry_curvature_at) | one k-point | band-resolved $\Omega_n^{ab}$ |
+//! | [`Response::hall`] | direct sum or energy cut | $I^{ab}(\mu,T)$ |
 //!
 //! # Examples
 //!
@@ -47,11 +51,11 @@
 //! # fn main() -> Result<()> {
 //! let lat = arr2(&[[3.0_f64.sqrt(), -1.0], [3.0_f64.sqrt(), 1.0]]);
 //! let orb = arr2(&[[0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0]]);
-//! let mut model = Model::<false, 2>::tb_model(lat, orb, None)?;
+//! let mut model = Model::<false, 2>::new(lat, orb, None)?;
 //! for r in [[0, 0], [-1, 0], [0, -1]] {
-//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None);
+//!     model.add_hop(-2.7, 0, 1, &array![r[0], r[1]], None)?;
 //! }
-//! model.set_onsite(&arr1(&[0.2, -0.2]), None);
+//! model.set_onsite(&arr1(&[0.2, -0.2]), None)?;
 //!
 //! // Fixed conditions: exactly one scalar, available through single().
 //! let fixed: Parameters<2> = Parameters {
@@ -59,7 +63,7 @@
 //!     kmesh: [41, 41],
 //!     integration: Integration::Direct,
 //! };
-//! let one = model.hall_conductivity(&fixed, [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
+//! let one = model.response(&fixed).hall([[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
 //! assert!(one.single().is_some());
 //!
 //! // Sweep the chemical potential. EnergyCut requires ascending samples and
@@ -73,12 +77,11 @@
 //!     kmesh: [41, 41],
 //!     integration: Integration::EnergyCut,
 //! };
-//! let swept = model.hall_conductivity(&scan, [[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
+//! let swept = model.response(&scan).hall([[1.0, 0.0], [0.0, 1.0]], 1e-3, None)?;
 //! assert_eq!(swept.conductivity.len(), 11);
 //!
 //! // A spinless model cannot evaluate a spin current.
-//! let rejected = model.hall_conductivity(
-//!     &fixed,
+//! let rejected = model.response(&fixed).hall(
 //!     [[1.0, 0.0], [0.0, 1.0]],
 //!     1e-3,
 //!     Some(SpinDirection::Z),
@@ -92,19 +95,18 @@ use ndarray::array;
 
 use ndarray::prelude::*;
 use ndarray_linalg::*;
-use num_complex::Complex;
 use rayon::prelude::*;
 
+use super::Response;
 use crate::Gauge;
-use crate::Model;
 use crate::RMatrixData;
 use crate::SpinDirection;
 use crate::error::{Result, TbError};
 use crate::thermodynamics::Occupation;
 
 use super::config::{
-    Integration, Parameters, ResponseAxis, direction_matrix, mesh_array, occupation_for,
-    validate_broadening, validate_direction_values, validate_sorted,
+    Integration, ResponseAxis, direction_matrix, mesh_array, occupation_for, validate_broadening,
+    validate_direction_values, validate_sorted,
 };
 use super::energy_cut::{integrate_fermi_cut_2d, integrate_fermi_cut_3d};
 use super::kernel::quadrature_occupied_geometry_simplex;
@@ -124,8 +126,9 @@ pub struct HallConductivityResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::response::{BerryCurvature, Conditions};
-    use crate::{HasRMatrix, NoRMatrix};
+    use crate::response::{Conditions, Parameters};
+    use crate::{HasRMatrix, Model, NoRMatrix};
+    use num_complex::Complex;
 
     #[test]
     fn direct_hall_tiles_preserve_order_and_occupations() {
@@ -183,18 +186,18 @@ mod tests {
             // Two QWZ sectors with separated band energies. The direct sum
             // is assembled without the spin-matrix builder under test.
             let mut up =
-                Model::<false, 2, R>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None)
-                    .unwrap();
-            up.set_onsite(&array![-1.0, 1.0], None);
+                Model::<false, 2, R>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+            up.set_onsite(&array![-1.0, 1.0], None).unwrap();
             let x = array![1, 0];
             let y = array![0, 1];
-            up.add_hop(Complex::new(0.0, -0.5), 0, 1, &x, None);
-            up.add_hop(Complex::new(0.0, 0.5), 0, 1, &(-&x), None);
-            up.add_hop(-0.5, 0, 1, &y, None);
-            up.add_hop(0.5, 0, 1, &(-&y), None);
+            up.add_hop(Complex::new(0.0, -0.5), 0, 1, &x, None).unwrap();
+            up.add_hop(Complex::new(0.0, 0.5), 0, 1, &(-&x), None)
+                .unwrap();
+            up.add_hop(-0.5, 0, 1, &y, None).unwrap();
+            up.add_hop(0.5, 0, 1, &(-&y), None).unwrap();
             for r in [x, y] {
-                up.add_hop(0.5, 0, 0, &r, None);
-                up.add_hop(-0.5, 1, 1, &r, None);
+                up.add_hop(0.5, 0, 0, &r, None).unwrap();
+                up.add_hop(-0.5, 1, 1, &r, None).unwrap();
             }
             if R::HAS_RMATRIX {
                 // Nonzero Hermitian position elements exercise the velocity
@@ -209,9 +212,9 @@ mod tests {
             }
             let mut down = up.clone();
             down.ham *= Complex::new(1.6, 0.0);
-            down.add_onsite(&array![0.23, 0.23], None);
+            down.add_onsite(&array![0.23, 0.23], None).unwrap();
             let mut spinful =
-                Model::<true, 2, R>::tb_model(up.lat.clone(), up.orb.clone(), None).unwrap();
+                Model::<true, 2, R>::new(up.lat.clone(), up.orb.clone(), None).unwrap();
             spinful.hamR = up.hamR.clone();
             spinful.ham = Array3::zeros((up.hamR.nrows(), 4, 4));
             spinful.ham.slice_mut(s![.., ..2, ..2]).assign(&up.ham);
@@ -236,22 +239,26 @@ mod tests {
             for integration in [Integration::Direct, Integration::EnergyCut] {
                 params.integration = integration;
                 let up_response = up
-                    .hall_conductivity(&params, directions, eta_ev, None)
+                    .response(&params)
+                    .hall(directions, eta_ev, None)
                     .unwrap()
                     .single()
                     .unwrap();
                 let down_response = down
-                    .hall_conductivity(&params, directions, eta_ev, None)
+                    .response(&params)
+                    .hall(directions, eta_ev, None)
                     .unwrap()
                     .single()
                     .unwrap();
                 let charge = spinful
-                    .hall_conductivity(&params, directions, eta_ev, None)
+                    .response(&params)
+                    .hall(directions, eta_ev, None)
                     .unwrap()
                     .single()
                     .unwrap();
                 let spin = spinful
-                    .hall_conductivity(&params, directions, eta_ev, Some(SpinDirection::Z))
+                    .response(&params)
+                    .hall(directions, eta_ev, Some(SpinDirection::Z))
                     .unwrap()
                     .single()
                     .unwrap();
@@ -260,7 +267,8 @@ mod tests {
                 assert!((charge - (up_response + down_response)).abs() < 1e-10);
                 assert!((spin - 0.5 * (up_response - down_response)).abs() < 1e-10);
                 assert!(matches!(
-                    up.hall_conductivity(&params, directions, eta_ev, Some(SpinDirection::Z)),
+                    up.response(&params)
+                        .hall(directions, eta_ev, Some(SpinDirection::Z)),
                     Err(TbError::SpinNotAllowed(SpinDirection::Z))
                 ));
             }
@@ -300,6 +308,16 @@ mod tests {
                 ));
             }
             let conditions = Conditions::fixed(0.0, -1.4, 0.0);
+            assert!(matches!(
+                up.occupied_berry_curvature_on(
+                    &points,
+                    &conditions,
+                    directions,
+                    eta_ev,
+                    Some(SpinDirection::X),
+                ),
+                Err(TbError::SpinNotAllowed(SpinDirection::X))
+            ));
             let up_values = up
                 .occupied_berry_curvature_on(&points, &conditions, directions, eta_ev, None)
                 .unwrap();
@@ -425,56 +443,6 @@ pub(crate) fn integrate_occupied_geometry(
     (total_g, total_o, unsafe_count)
 }
 
-impl<const DIM: usize, R: RMatrixData> Model<true, DIM, R> {
-    /// Evaluate charge or spin Hall conductivity.
-    ///
-    /// `directions[0]` and `directions[1]` are the two tensor indices and
-    /// `eta_ev` broadens the Berry-curvature denominator; `spin` selects the
-    /// spin current (`None` = charge current) and is converted into one model
-    /// spin matrix shared by every k-point. `params` carries the thermodynamic
-    /// `conditions` (at most one axis sampled), the `kmesh` and `integration`.
-    ///
-    /// `conditions.omega_ev` must be `Sampling::Fixed(0.0)` because the
-    /// response is DC. The returned array has one value per sample of the
-    /// sampled axis. Eigenstates, velocity kernels and band tracking are
-    /// prepared once; weighting and integration still run for each sample.
-    /// Temperature scans repeat the energy cuts and convolution on shared
-    /// vertices. Energy-cut integration requires an ascending sampled chemical
-    /// potential.
-    pub fn hall_conductivity(
-        &self,
-        params: &Parameters<DIM>,
-        directions: [[f64; DIM]; 2],
-        eta_ev: f64,
-        spin: Option<SpinDirection>,
-    ) -> Result<HallConductivityResult> {
-        self.hall_conductivity_impl(params, directions, eta_ev, spin, |direction| {
-            Ok(self.build_spin_matrix(direction))
-        })
-    }
-}
-
-impl<const DIM: usize, R: RMatrixData> Model<false, DIM, R> {
-    /// Evaluate charge Hall conductivity.
-    ///
-    /// Identical to the spinful entry point except that a nonempty `spin`
-    /// request returns [`TbError::SpinNotAllowed`]: a model without spin has no
-    /// spin current. See
-    /// [`Model::<true, DIM, R>::hall_conductivity`] for the remaining argument
-    /// contract.
-    pub fn hall_conductivity(
-        &self,
-        params: &Parameters<DIM>,
-        directions: [[f64; DIM]; 2],
-        eta_ev: f64,
-        spin: Option<SpinDirection>,
-    ) -> Result<HallConductivityResult> {
-        self.hall_conductivity_impl(params, directions, eta_ev, spin, |direction| {
-            Err(TbError::SpinNotAllowed(direction))
-        })
-    }
-}
-
 struct HallBandBlock {
     energies: Vec<f64>,
     curvature: Vec<f64>,
@@ -520,18 +488,34 @@ fn sum_direct_hall(
     sums
 }
 
-impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
-    fn hall_conductivity_impl(
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Response<'_, SPIN, DIM, R> {
+    /// Evaluate charge or spin Hall conductivity by direct sum or energy cut.
+    ///
+    /// `directions[0]` and `directions[1]` are the two tensor indices and
+    /// `eta_ev` broadens the Berry-curvature denominator; `spin` selects the
+    /// spin current (`None` = charge current) and is converted into one model
+    /// spin matrix shared by every k-point. Requesting a spin current on a
+    /// spinless model returns [`TbError::SpinNotAllowed`]. The returned values
+    /// are occupation-weighted curvature integrals divided by `det(lat)`, not
+    /// `abs(det(lat))`. No charge Hall prefactor $-e^2/\hbar$ is applied.
+    ///
+    /// `conditions.omega_ev` must be `Sampling::Fixed(0.0)` because the
+    /// response is DC. The returned array has one value per sample of the
+    /// sampled axis. Eigenstates, velocity kernels and band tracking are
+    /// prepared once; weighting and integration still run for each sample.
+    /// Temperature scans repeat the energy cuts and convolution on shared
+    /// vertices. Energy-cut integration requires an ascending sampled chemical
+    /// potential.
+    pub fn hall(
         &self,
-        params: &Parameters<DIM>,
         directions: [[f64; DIM]; 2],
         eta_ev: f64,
         spin: Option<SpinDirection>,
-        build_spin: impl FnOnce(SpinDirection) -> Result<Array2<Complex<f64>>>,
     ) -> Result<HallConductivityResult> {
+        let (model, params) = (self.model, self.params);
         let resolved = params.validate_grid_response()?;
         resolved.require_dc()?;
-        self.validate()?;
+        model.validate()?;
         if !SPIN && let Some(direction) = spin {
             return Err(TbError::SpinNotAllowed(direction));
         }
@@ -540,9 +524,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             Integration::Simplex => {
                 return Err(TbError::InvalidResponseParameter {
                     parameter: "integration",
-                    message:
-                        "hall_conductivity supports Integration::Direct or EnergyCut, not Simplex"
-                            .into(),
+                    message: "hall supports Integration::Direct or EnergyCut, not Simplex".into(),
                 });
             }
         }
@@ -558,10 +540,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 });
             }
         }
-        let spin = spin.map(build_spin).transpose()?;
+        let spin = spin.map(|direction| model.build_spin_matrix(direction));
 
         let k_mesh = mesh_array(&params.kmesh);
-        let determinant = self.lat.det()?;
+        let determinant = model.lat.det()?;
         let direction = direction_matrix(&directions);
         let direction = &direction;
         let dir_a = direction.row(0).to_owned();
@@ -573,7 +555,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 let prepare_guard = crate::response::config::profile::prepare();
                 let kvec: Array2<f64> = crate::kpoints::gen_kmesh(&k_mesh)?;
                 let nk = kvec.nrows();
-                let nsta = self.nsta();
+                let nsta = model.nsta();
                 // Aim for about 128 KiB of energies and curvatures per tile,
                 // but keep whole k-points and enough tiles for parallel preparation.
                 let k_per_block = (8192 / nsta)
@@ -588,7 +570,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                         let mut energies = Vec::with_capacity(len);
                         let mut curvature = Vec::with_capacity(len);
                         for ik in start..stop {
-                            let bands = self.berry_curvature_at_impl(
+                            let bands = model.berry_curvature_at_impl(
                                 &kvec.row(ik),
                                 direction,
                                 spin.as_ref(),
@@ -628,7 +610,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 let all_pts: Vec<Result<_>> = (0..kvec.nrows())
                     .into_par_iter()
                     .map(|ik| {
-                        self.compute_velocity_kernel(
+                        model.compute_velocity_kernel(
                             &kvec.row(ik).to_owned(),
                             &dir_a,
                             &dir_b,

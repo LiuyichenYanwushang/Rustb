@@ -13,7 +13,7 @@
 
 use Rustb::floquet::{Floquet, FloquetDrive, FloquetTruncation, LightMode, fold_quasienergy};
 use Rustb::magnon::floquet::{DrivenExchange, DrivenHubbardParams};
-use Rustb::{Kpath, Solve};
+use Rustb::{Kpath, Solve, at};
 use ndarray::{Array2, array};
 use ndarray_linalg::Inverse;
 use num_complex::Complex;
@@ -75,13 +75,13 @@ fn main() -> Rustb::Result<()> {
     // omitting 2*pi, as in every Rustb Kpath implementation.
     let magnon = exchange.honeycomb_magnon(spin, anisotropy)?;
     let nodes = array![[0.0, 0.0], [1.0 / 3.0, 2.0 / 3.0], [0.5, 0.5], [0.0, 0.0]];
-    let (points, distances, _) = magnon.k_path(&nodes, 73)?;
+    let kpath = magnon.kpath(&nodes, 73)?;
     println!("#       kx         ky   distance     omega_up    omega_down     solver");
     let mut worst: f64 = 0.0;
-    for (point, path) in points.rows().into_iter().zip(distances.iter()) {
+    for (point, path) in kpath.points.rows().into_iter().zip(kpath.distance.iter()) {
         let k = [point[0], point[1]];
         let (up, down) = exchange.honeycomb_dispersion(spin, anisotropy, &k)?;
-        let bands = magnon.solve_band_onek(&array![k[0], k[1]])?;
+        let bands = magnon.energies(at(&point))?;
         let mut expected = [up, down];
         expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
         for band in 0..2 {
@@ -154,10 +154,12 @@ fn main() -> Rustb::Result<()> {
             array![Complex::new(0.02, 0.0), Complex::new(0.0, 0.02)],
         )],
     };
-    let sambe = magnon.floquet_model(&drive, &FloquetTruncation { n_max: 2 })?;
+    let sambe = magnon
+        .driven(&drive)
+        .sambe(&FloquetTruncation { n_max: 2 })?;
     let quasi = sambe.quasienergies_at(&q)?;
-    let averaged = magnon.floquet_effective_model(&drive, None)?;
-    let bands = averaged.solve_band_onek(&q)?;
+    let averaged = magnon.driven(&drive).effective(None)?;
+    let bands = averaged.energies(at(&q))?;
     let residual = (0..quasi.len())
         .map(|index| (quasi[index] - fold_quasienergy(bands[index], drive.omega0_ev)).abs())
         .fold(0.0f64, f64::max);

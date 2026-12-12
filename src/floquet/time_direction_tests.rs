@@ -36,10 +36,10 @@ fn propagated_positive_energy(omega: f64, steps: usize, reverse: bool) -> f64 {
 
 #[test]
 fn sambe_matches_forward_time_not_reversed_protocol() {
-    let mut model = Model::<false, 1>::tb_model(array![[2.0]], array![[0.0], [0.5]], None).unwrap();
-    model.set_hop(0.23, 0, 0, &array![0], None);
-    model.set_hop(-0.23, 1, 1, &array![0], None);
-    model.set_hop(0.31, 0, 1, &array![0], None);
+    let mut model = Model::<false, 1>::new(array![[2.0]], array![[0.0], [0.5]], None).unwrap();
+    model.set_hop(0.23, 0, 0, &array![0], None).unwrap();
+    model.set_hop(-0.23, 1, 1, &array![0], None).unwrap();
+    model.set_hop(0.31, 0, 1, &array![0], None).unwrap();
     let drive = FloquetDrive::with_modes(
         3.0,
         vec![
@@ -48,7 +48,8 @@ fn sambe_matches_forward_time_not_reversed_protocol() {
         ],
     );
     let sambe = model
-        .floquet_model(&drive, &FloquetTruncation::new(10))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(10))
         .unwrap();
     let eigenvalues =
         eigvalsh_v(&sambe.gen_ham(&array![0.0], Gauge::Lattice), UPLO::Lower).unwrap();
@@ -80,10 +81,10 @@ fn sambe_matches_forward_time_not_reversed_protocol() {
 
 #[test]
 fn van_vleck_orders_converge_to_forward_propagation() {
-    let mut model = Model::<false, 1>::tb_model(array![[2.0]], array![[0.0], [0.5]], None).unwrap();
-    model.set_hop(0.23, 0, 0, &array![0], None);
-    model.set_hop(-0.23, 1, 1, &array![0], None);
-    model.set_hop(0.31, 0, 1, &array![0], None);
+    let mut model = Model::<false, 1>::new(array![[2.0]], array![[0.0], [0.5]], None).unwrap();
+    model.set_hop(0.23, 0, 0, &array![0], None).unwrap();
+    model.set_hop(-0.23, 1, 1, &array![0], None).unwrap();
+    model.set_hop(0.31, 0, 1, &array![0], None).unwrap();
     let mut errors = Vec::new();
     // The first-order coefficient is relatively small for this drive. Compare
     // the inverse-frequency slopes in the asymptotic window, not at W=6 eV
@@ -102,9 +103,7 @@ fn van_vleck_orders_converge_to_forward_propagation() {
             let options = FloquetEffectiveOptions::default()
                 .with_order(order)
                 .with_harmonic_max(20);
-            let effective = model
-                .floquet_effective_model(&drive, Some(&options))
-                .unwrap();
+            let effective = model.driven(&drive).effective(Some(&options)).unwrap();
             let levels = eigvalsh_v(
                 &effective.gen_ham(&array![0.0], Gauge::Lattice),
                 UPLO::Lower,

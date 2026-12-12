@@ -4,7 +4,6 @@ use crate::model::{CollinearModel, Model};
 use cryspglib::spin_group::{CollinearAction, CollinearSpinGroup};
 use ndarray::{Array1, Array2};
 use num_complex::Complex64;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One operation of a collinear two-channel corepresentation.
@@ -1415,9 +1414,7 @@ impl<R: RMatrixData> CollinearModel<3, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Solve;
-    use crate::crystal_symmetry::{CrystalSymmetry, SymmetryParameters};
-    use crate::wannier90::Wannier90;
+    use crate::{Solve, SymmetryParameters, at, on};
     use ndarray::array;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1425,12 +1422,8 @@ mod tests {
     #[ignore = "loads the external MgFe6Ge6 Wannier90 dataset"]
     fn debug_standard_actions_snapped() {
         let base = "/mnt/e/vasp计算结果/altermagnetic/odd_parity_wave/material/MgFe6Ge6/data_new";
-        let model = <Model<false, 3> as Wannier90>::from_hr(
-            &format!("{base}/up/"),
-            "wannier90",
-            7.62075874,
-        )
-        .unwrap();
+        let model =
+            Model::<false, 3>::from_hr(&format!("{base}/up/"), "wannier90", 7.62075874).unwrap();
         let mut snapped = model.clone();
         for atom in &snapped.atoms {
             for orbital in atom.orbitals() {
@@ -1480,18 +1473,10 @@ mod tests {
     #[ignore = "loads the external MgFe6Ge6 Wannier90 dataset"]
     fn debug_pair_flags() {
         let base = "/mnt/e/vasp计算结果/altermagnetic/odd_parity_wave/material/MgFe6Ge6/data_new";
-        let up = <Model<false, 3> as Wannier90>::from_hr(
-            &format!("{base}/up/"),
-            "wannier90",
-            7.62075874,
-        )
-        .unwrap();
-        let dn = <Model<false, 3> as Wannier90>::from_hr(
-            &format!("{base}/dn/"),
-            "wannier90",
-            7.62075874,
-        )
-        .unwrap();
+        let up =
+            Model::<false, 3>::from_hr(&format!("{base}/up/"), "wannier90", 7.62075874).unwrap();
+        let dn =
+            Model::<false, 3>::from_hr(&format!("{base}/dn/"), "wannier90", 7.62075874).unwrap();
         let snap = |model: &Model<false, 3>| {
             let mut snapped = model.clone();
             for atom in &snapped.atoms {
@@ -1587,13 +1572,13 @@ mod tests {
                 crate::OrbitalId::new(2),
             ],
         );
-        let mut model = Model::<false, 3>::tb_model(lattice, centres, Some(vec![atom])).unwrap();
+        let mut model = Model::<false, 3>::new(lattice, centres, Some(vec![atom])).unwrap();
         model.orb_projection = vec![crate::OrbProj::px, crate::OrbProj::py, crate::OrbProj::pz];
         model
     }
 
     fn displaced_s_model_with_positions(x: f64) -> Model<false, 3, crate::HasRMatrix> {
-        Model::tb_model(
+        Model::new(
             array![[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]],
             array![[x, 0.0, 0.0]],
             Some(vec![crate::Atom::with_orbitals(
@@ -1620,7 +1605,7 @@ mod tests {
                 Atom::with_orbitals(site.to_owned(), AtomType::Si, [OrbitalId::new(i)])
             })
             .collect();
-        let model = Model::<false, 3>::tb_model(Array2::eye(3), centres, Some(atoms)).unwrap();
+        let model = Model::<false, 3>::new(Array2::eye(3), centres, Some(atoms)).unwrap();
         let mut group = model
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
             .unwrap();
@@ -1649,7 +1634,7 @@ mod tests {
     fn already_symmetric_hoppings_keep_their_orbital_cell_gauge() {
         use crate::{Atom, AtomType, HasRMatrix, OrbitalId};
 
-        let mut model = Model::<false, 3, HasRMatrix>::tb_model(
+        let mut model = Model::<false, 3, HasRMatrix>::new(
             array![[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]],
             array![[1.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
             Some(vec![
@@ -1658,8 +1643,8 @@ mod tests {
             ]),
         )
         .unwrap();
-        model.set_hop(1.0, 0, 1, &array![0, 0, 0], None);
-        model.set_hop(1.0, 0, 1, &array![1, 0, 0], None);
+        model.set_hop(1.0, 0, 1, &array![0, 0, 0], None).unwrap();
+        model.set_hop(1.0, 0, 1, &array![1, 0, 0], None).unwrap();
         let group = model
             .magnetic_crystal_symmetry_from_atoms(&SymmetryParameters::default())
             .unwrap();
@@ -1701,7 +1686,9 @@ mod tests {
                     }
                 }
             }
-            let hab = projected.gen_ham(&k, crate::Gauge::Lattice)[[0, 1]];
+            let hab = projected
+                .hamiltonian(at(&k), crate::Gauge::Lattice)
+                .unwrap()[[0, 1]];
             assert!((hab.norm() - 2.0_f64.sqrt()).abs() < 1e-12);
         }
     }
@@ -1765,8 +1752,10 @@ mod tests {
         down.orb.fill(0.0);
         let hopping_up = Complex64::new(1.0, 2.0);
         let hopping_down = Complex64::new(3.0, 4.0);
-        up.set_hop(hopping_up, 0, 1, &array![0, 0, 0], None);
-        down.set_hop(hopping_down, 0, 1, &array![0, 0, 0], None);
+        up.set_hop(hopping_up, 0, 1, &array![0, 0, 0], None)
+            .unwrap();
+        down.set_hop(hopping_down, 0, 1, &array![0, 0, 0], None)
+            .unwrap();
         let parameters = HamiltonianSymmetrizationParameters::default();
         for (antiunitary, channel, expected_up, expected_down) in [
             (false, CollinearAction::Preserve, hopping_up, hopping_down),
@@ -1850,7 +1839,9 @@ mod tests {
             // The provisional geometrical centres stay at zero, while the
             // position projection keeps the two opposite onsite diagonals.
             model.orb.fill(0.0);
-            model.set_hop(Complex64::new(0.0, sign), 0, 0, &r_plus, None);
+            model
+                .set_hop(Complex64::new(0.0, sign), 0, 0, &r_plus, None)
+                .unwrap();
             for (index, vector) in model.hamR.rows().into_iter().enumerate() {
                 model.rmatrix[[index, 0, 0, 0]].im = dipole.im * vector[0] as f64;
             }
@@ -2229,18 +2220,10 @@ mod tests {
 
     fn real_pair_kernel_fixture() -> (Model<false, 3>, Model<false, 3>, Vec<PairOperation>) {
         let base = "/mnt/e/vasp计算结果/altermagnetic/odd_parity_wave/material/MgFe6Ge6/data_new";
-        let up = <Model<false, 3> as Wannier90>::from_hr(
-            &format!("{base}/up/"),
-            "wannier90",
-            7.62075874,
-        )
-        .unwrap();
-        let dn = <Model<false, 3> as Wannier90>::from_hr(
-            &format!("{base}/dn/"),
-            "wannier90",
-            7.62075874,
-        )
-        .unwrap();
+        let up =
+            Model::<false, 3>::from_hr(&format!("{base}/up/"), "wannier90", 7.62075874).unwrap();
+        let dn =
+            Model::<false, 3>::from_hr(&format!("{base}/dn/"), "wannier90", 7.62075874).unwrap();
         let structure = up.crystal_symmetry(&SymmetryParameters::default()).unwrap();
         // Historical synthetic kernel fixture, not a detected spin group: z
         // reversal is explicitly assigned BOTH Swap and antiunitarity here.
@@ -2317,8 +2300,9 @@ mod tests {
         operations: &[PairOperation],
         kpoints: &Array2<f64>,
     ) -> f64 {
-        let (e_up, _) = up.solve_all_parallel(kpoints).unwrap();
-        let (e_dn, _) = dn.solve_all_parallel(kpoints).unwrap();
+        let query = on(kpoints).parallel();
+        let e_up = up.eigenpairs(query).unwrap().energies;
+        let e_dn = dn.eigenpairs(query).unwrap().energies;
         let mut max = 0.0f64;
         for paired in operations {
             if paired.channel != CollinearAction::Swap {
@@ -2382,10 +2366,11 @@ mod tests {
             [0.0, 0.0, 0.25],
         ];
         let spectrum_error = spectrum_pair_error(&up, &dn, &operations, &kpoints);
-        let (before_up_e, _) = before_up.solve_all_parallel(&kpoints).unwrap();
-        let (before_dn_e, _) = before_dn.solve_all_parallel(&kpoints).unwrap();
-        let (after_up_e, _) = up.solve_all_parallel(&kpoints).unwrap();
-        let (after_dn_e, _) = dn.solve_all_parallel(&kpoints).unwrap();
+        let query = on(&kpoints).parallel();
+        let before_up_e = before_up.eigenpairs(query).unwrap().energies;
+        let before_dn_e = before_dn.eigenpairs(query).unwrap().energies;
+        let after_up_e = up.eigenpairs(query).unwrap().energies;
+        let after_dn_e = dn.eigenpairs(query).unwrap().energies;
         let mut band_change = 0.0f64;
         for ik in 0..kpoints.nrows() {
             for band in 0..before_up_e.ncols() {
@@ -2395,8 +2380,10 @@ mod tests {
                     band_change.max((before_dn_e[[ik, band]] - after_dn_e[[ik, band]]).abs());
             }
         }
-        let (gamma_up, _) = up.solve_all_parallel(&array![[0.0, 0.0, 0.0]]).unwrap();
-        let (gamma_dn, _) = dn.solve_all_parallel(&array![[0.0, 0.0, 0.0]]).unwrap();
+        let gamma_points = array![[0.0, 0.0, 0.0]];
+        let gamma_query = on(&gamma_points).parallel();
+        let gamma_up = up.eigenpairs(gamma_query).unwrap().energies;
+        let gamma_dn = dn.eigenpairs(gamma_query).unwrap().energies;
         let mut gamma = 0.0f64;
         for band in 0..gamma_up.ncols() {
             gamma = gamma.max((gamma_up[[0, band]] - gamma_dn[[0, band]]).abs());

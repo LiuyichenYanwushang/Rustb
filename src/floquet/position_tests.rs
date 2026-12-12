@@ -20,15 +20,20 @@ fn spinful_model<R: RMatrixData>() -> Model<true, 2, R> {
     ];
     atoms[0].set_magnetic_moment([0.3, -0.1, 0.2]).unwrap();
     let mut model =
-        Model::tb_model_with_state_centres(array![[1.6, 0.4], [-0.3, 1.2]], orb, Some(atoms))
-            .unwrap();
+        Model::from_state_centres(array![[1.6, 0.4], [-0.3, 1.2]], orb, Some(atoms)).unwrap();
     model.orb_projection = vec![OrbProj::s, OrbProj::px];
-    model.set_onsite(&array![0.6, -0.44], None);
-    model.add_onsite(&array![-0.19, 0.12], SpinDirection::Z);
-    model.set_hop(C::new(0.41, -0.22), 0, 1, &array![0, 0], None);
-    model.set_hop(C::new(-0.27, 0.18), 1, 0, &array![1, 0], SpinDirection::Y);
-    model.set_hop(0.23, 1, 0, &array![0, 1], None);
-    model.set_hop(0.0, 0, 0, &array![2, -1], None);
+    model.set_onsite(&array![0.6, -0.44], None).unwrap();
+    model
+        .add_onsite(&array![-0.19, 0.12], SpinDirection::Z)
+        .unwrap();
+    model
+        .set_hop(C::new(0.41, -0.22), 0, 1, &array![0, 0], None)
+        .unwrap();
+    model
+        .set_hop(C::new(-0.27, 0.18), 1, 0, &array![1, 0], SpinDirection::Y)
+        .unwrap();
+    model.set_hop(0.23, 1, 0, &array![0, 1], None).unwrap();
+    model.set_hop(0.0, 0, 0, &array![2, -1], None).unwrap();
     model
 }
 
@@ -249,7 +254,8 @@ fn unequal_spin_centres_position_sambe_and_effective_match_strong_field_quadratu
     const N: usize = 2;
     const SECTORS: usize = 2 * N + 1;
     let sambe = model
-        .floquet_model(&drive, &FloquetTruncation::new(N as isize))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(N as isize))
         .unwrap();
     assert_bare_position(&model, &sambe, SECTORS);
     // Even the corner photon blocks q = ±2N are sizeable on the r-only row.
@@ -280,9 +286,7 @@ fn unequal_spin_centres_position_sambe_and_effective_match_strong_field_quadratu
         let options = FloquetEffectiveOptions::new()
             .with_order(order)
             .with_harmonic_max(CUTOFF);
-        let out = model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
+        let out = model.driven(&drive).effective(Some(&options)).unwrap();
         assert_bare_position(&model, &out, 1);
         out
     });
@@ -307,13 +311,15 @@ fn unequal_spin_centres_position_sambe_and_effective_match_strong_field_quadratu
         .with_order(2)
         .with_harmonic_max(CUTOFF);
     let q0 = model
-        .floquet_effective_q_model(&drive, Some(&options), &array![0.0, 0.0])
+        .driven(&drive)
+        .effective_q(Some(&options), &array![0.0, 0.0])
         .unwrap();
     assert_eq!(q0.hamR, effective[2].hamR);
     assert_eq!(q0.ham, effective[2].ham);
     assert_eq!(q0.rmatrix.0, effective[2].rmatrix.0);
     let error = model
-        .floquet_effective_q_model(&drive, Some(&options), &array![1e-3, 0.0])
+        .driven(&drive)
+        .effective_q(Some(&options), &array![1e-3, 0.0])
         .unwrap_err();
     assert!(
         error.to_string().contains("nonzero q with HasRMatrix"),
@@ -328,8 +334,8 @@ fn unequal_spin_centres_match_all_orders_peierls_in_sambe_and_effective_models()
     let drive = strong_drive();
     let k = array![0.17, 0.31];
     let trunc = FloquetTruncation::new(2);
-    let bare_sambe = peierls.floquet_model(&drive, &trunc).unwrap();
-    let centre_sambe = centres.floquet_model(&drive, &trunc).unwrap();
+    let bare_sambe = peierls.driven(&drive).sambe(&trunc).unwrap();
+    let centre_sambe = centres.driven(&drive).sambe(&trunc).unwrap();
     assert_bare_position(&centres, &centre_sambe, trunc.n_sector().unwrap());
     bare_sambe.validate().unwrap();
     assert_eq!(bare_sambe.orb, centre_sambe.orb);
@@ -355,12 +361,8 @@ fn unequal_spin_centres_match_all_orders_peierls_in_sambe_and_effective_models()
         let options = FloquetEffectiveOptions::new()
             .with_order(order)
             .with_harmonic_max(CUTOFF);
-        let p = peierls
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
-        let c = centres
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
+        let p = peierls.driven(&drive).effective(Some(&options)).unwrap();
+        let c = centres.driven(&drive).effective(Some(&options)).unwrap();
         assert_bare_position(&centres, &c, 1);
         p.validate().unwrap();
         assert_eq!(p.orb, peierls.orb);
@@ -443,26 +445,20 @@ fn unequal_spin_centres_zero_drive_is_exact_for_both_position_types() {
         ] {
             for order in 0..=3 {
                 let options = FloquetEffectiveOptions::new().with_order(order);
+                assert_static(&model.driven(&drive).effective(Some(&options)).unwrap());
+                assert_static(&model.driven(&drive).mode_resolved(Some(&options)).unwrap());
                 assert_static(
                     &model
-                        .floquet_effective_model(&drive, Some(&options))
-                        .unwrap(),
-                );
-                assert_static(
-                    &model
-                        .floquet_effective_mode_resolved_model(&drive, Some(&options))
-                        .unwrap(),
-                );
-                assert_static(
-                    &model
-                        .floquet_effective_q_model(&drive, Some(&options), &array![0.0, 0.0])
+                        .driven(&drive)
+                        .effective_q(Some(&options), &array![0.0, 0.0])
                         .unwrap(),
                 );
             }
             let requests = [(0, 2), (1, 2), (2, 2), (3, 2)];
             let mut visited = 0;
             model
-                .floquet_effective_sweep(&drive, &requests, |key, out| {
+                .driven(&drive)
+                .sweep(&requests, |key, out| {
                     assert_eq!(key, requests[visited]);
                     visited += 1;
                     assert_static(out);
@@ -472,12 +468,14 @@ fn unequal_spin_centres_zero_drive_is_exact_for_both_position_types() {
             assert_eq!(visited, requests.len());
             assert_static(
                 &model
-                    .floquet_model(&drive, &FloquetTruncation::new(0))
+                    .driven(&drive)
+                    .sambe(&FloquetTruncation::new(0))
                     .unwrap(),
             );
 
             let sambe = model
-                .floquet_model(&drive, &FloquetTruncation::new(1))
+                .driven(&drive)
+                .sambe(&FloquetTruncation::new(1))
                 .unwrap();
             sambe.validate().unwrap();
             assert_eq!((sambe.norb(), sambe.nsta()), (6, 12));
@@ -514,11 +512,14 @@ fn position_sambe_matches_accelerated_frame_evolution() {
     use ndarray_linalg::{EigVals, UPLO};
 
     let mut model =
-        Model::<false, 1, HasRMatrix>::tb_model(array![[2.0]], array![[0.12], [0.63]], None)
-            .unwrap();
-    model.set_onsite(&array![0.53, -0.26], None);
-    model.set_hop(C::new(0.32, 0.14), 0, 1, &array![0], None);
-    model.set_hop(C::new(-0.19, 0.22), 0, 1, &array![1], None);
+        Model::<false, 1, HasRMatrix>::new(array![[2.0]], array![[0.12], [0.63]], None).unwrap();
+    model.set_onsite(&array![0.53, -0.26], None).unwrap();
+    model
+        .set_hop(C::new(0.32, 0.14), 0, 1, &array![0], None)
+        .unwrap();
+    model
+        .set_hop(C::new(-0.19, 0.22), 0, 1, &array![1], None)
+        .unwrap();
     model.rmatrix[[0, 0, 0, 1]] = C::new(0.35, -0.21);
     model.rmatrix[[0, 0, 1, 0]] = C::new(0.35, 0.21);
     let r = find_R(&model.hamR, &array![1]).unwrap();
@@ -581,7 +582,8 @@ fn position_sambe_matches_accelerated_frame_evolution() {
     }
     for n_max in [16, 20] {
         let sambe = model
-            .floquet_model(&drive, &FloquetTruncation::new(n_max))
+            .driven(&drive)
+            .sambe(&FloquetTruncation::new(n_max))
             .unwrap();
         let levels = eigvalsh_v(&sambe.gen_ham(&k, Gauge::Lattice), UPLO::Lower).unwrap();
         // This toy has only two levels in the central zone, well away from its
@@ -603,9 +605,8 @@ fn position_sambe_matches_accelerated_frame_evolution() {
 
 fn circular_dipoles(delta: f64, xi: f64) -> Model<false, 2, HasRMatrix> {
     let mut model =
-        Model::<false, 2, HasRMatrix>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None)
-            .unwrap();
-    model.set_onsite(&array![delta, -delta], None);
+        Model::<false, 2, HasRMatrix>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
+    model.set_onsite(&array![delta, -delta], None).unwrap();
     model.rmatrix[[0, 0, 0, 1]] = C::from(xi);
     model.rmatrix[[0, 0, 1, 0]] = C::from(xi);
     model.rmatrix[[0, 1, 0, 1]] = -C::I * xi;
@@ -631,9 +632,7 @@ fn circular_noncommuting_dipoles_have_a_signed_van_vleck_correction() {
             .enumerate()
         {
             let options = FloquetEffectiveOptions::new().with_order(order);
-            let out = model
-                .floquet_effective_model(&drive, Some(&options))
-                .unwrap();
+            let out = model.driven(&drive).effective(Some(&options)).unwrap();
             assert_matrix(
                 &out.ham.index_axis(Axis(0), 0).to_owned(),
                 &array![[C::from(expect), C::ZERO], [C::ZERO, C::from(-expect)]],
@@ -652,18 +651,14 @@ fn position_mode_resolved_keeps_sub_ulp_circular_shifts() {
         .with_order(1)
         .with_harmonic_max(1);
     let drive = FloquetDrive::with_modes(w, vec![mode.clone()]);
-    let single = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let single = model.driven(&drive).effective(Some(&options)).unwrap();
     assert_eq!(single.ham[[0, 0, 0]], C::ONE);
 
     // Each mode shift -W A² rounds away when added to the bare mass,
     // but the sum must be rounded only once, after the modes are combined.
     let count = 64;
     let drive = FloquetDrive::with_modes(w, vec![mode; count]);
-    let resolved = model
-        .floquet_effective_mode_resolved_model(&drive, Some(&options))
-        .unwrap();
+    let resolved = model.driven(&drive).mode_resolved(Some(&options)).unwrap();
     assert_eq!(
         resolved.ham[[0, 0, 0]],
         C::from(1.0 - count as f64 * w * a * a)
@@ -674,7 +669,7 @@ fn position_mode_resolved_keeps_sub_ulp_circular_shifts() {
 #[test]
 fn position_derivative_sidebands_keep_balanced_extreme_scales() {
     let mut model =
-        Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+        Model::<false, 1, HasRMatrix>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
     let trunc = FloquetTruncation::new(1);
     for (y, a, w) in [
         (1e-210, 1e200, 4.0),
@@ -685,7 +680,7 @@ fn position_derivative_sidebands_keep_balanced_extreme_scales() {
         model.rmatrix[[0, 0, 0, 1]] = C::from(y);
         model.rmatrix[[0, 0, 1, 0]] = C::from(y);
         let drive = FloquetDrive::with_modes(w, vec![LightMode::new(1, array![C::from(a)])]);
-        let out = model.floquet_model(&drive, &trunc).unwrap();
+        let out = model.driven(&drive).sambe(&trunc).unwrap();
         let expected = -0.5 * (w * (y * a));
         let got = out.ham[[0, 2, 5]];
         assert_eq!(got.re, 0.0);
@@ -701,8 +696,8 @@ fn position_derivative_sidebands_keep_balanced_extreme_scales() {
     model.rmatrix[[0, 0, 1, 0]] = C::from(f64::MAX / 4.0);
     let drive = FloquetDrive::with_modes(4.0, vec![LightMode::new(1, array![C::from(4.0)])]);
     for result in [
-        model.floquet_model(&drive, &trunc),
-        model.floquet_effective_model(&drive, None),
+        model.driven(&drive).sambe(&trunc),
+        model.driven(&drive).effective(None),
     ] {
         let error = result.unwrap_err();
         assert!(
@@ -714,12 +709,9 @@ fn position_derivative_sidebands_keep_balanced_extreme_scales() {
 
 #[test]
 fn position_keeps_small_peierls_coefficient_amplified_by_a_dipole() {
-    let mut model = Model::<false, 2, HasRMatrix>::tb_model(
-        Array2::eye(2),
-        array![[0.0, 0.0], [0.5, 0.0]],
-        None,
-    )
-    .unwrap();
+    let mut model =
+        Model::<false, 2, HasRMatrix>::new(Array2::eye(2), array![[0.0, 0.0], [0.5, 0.0]], None)
+            .unwrap();
     model.rmatrix[[0, 1, 0, 1]] = C::ONE;
     model.rmatrix[[0, 1, 1, 0]] = C::ONE;
     let drive = FloquetDrive::with_modes(
@@ -733,14 +725,13 @@ fn position_keeps_small_peierls_coefficient_amplified_by_a_dipole() {
     // is 16 W J_16(1), about 11.5 eV despite J_16(1) being below 1e-18.
     let expected = C::from(11.498_234_538_891_989);
     let sambe = model
-        .floquet_model(&drive, &FloquetTruncation::new(0))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(0))
         .unwrap();
     let options = FloquetEffectiveOptions::new()
         .with_order(0)
         .with_harmonic_max(0);
-    let effective = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let effective = model.driven(&drive).effective(Some(&options)).unwrap();
     let block = array![[C::ZERO, expected], [expected, C::ZERO]];
     assert_matrix(&sambe.ham.index_axis(Axis(0), 0).to_owned(), &block);
     assert_matrix(&effective.ham.index_axis(Axis(0), 0).to_owned(), &block);
@@ -750,7 +741,7 @@ fn position_keeps_small_peierls_coefficient_amplified_by_a_dipole() {
 fn position_cartesian_projection_preserves_small_components_in_cancellation() {
     let w = 2.0_f64.powi(60);
     let small = 2.0_f64.powi(-54);
-    let mut model = Model::<false, 3, HasRMatrix>::tb_model(
+    let mut model = Model::<false, 3, HasRMatrix>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
         None,
@@ -766,14 +757,14 @@ fn position_cartesian_projection_preserves_small_components_in_cancellation() {
         )],
     );
     let zero = model
-        .floquet_model(&drive, &FloquetTruncation::new(0))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(0))
         .unwrap();
     // J1(2^-54) = 2^-55 to much better than floating-point precision.
     assert!((zero.ham[[0, 0, 1]] - C::new(0.0, -32.0)).norm() < 1e-12);
 
     let mut model =
-        Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None)
-            .unwrap();
+        Model::<false, 3, HasRMatrix>::new(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
     for d in 0..3 {
         model.rmatrix[[0, d, 0, 1]] = C::ONE;
         model.rmatrix[[0, d, 1, 0]] = C::ONE;
@@ -783,7 +774,8 @@ fn position_cartesian_projection_preserves_small_components_in_cancellation() {
         vec![LightMode::new(1, array![C::ONE, C::from(small), -C::ONE])],
     );
     let sambe = model
-        .floquet_model(&drive, &FloquetTruncation::new(1))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(1))
         .unwrap();
     assert_eq!(sambe.ham[[0, 0, 3]], C::new(0.0, -32.0));
 }
@@ -804,8 +796,8 @@ fn position_cancelling_cartesian_drives_are_exactly_static() {
     );
     let static_drive = FloquetDrive::with_modes(w, vec![dc]);
     let trunc = FloquetTruncation::new(1);
-    let got = model.floquet_model(&drive, &trunc).unwrap();
-    let want = model.floquet_model(&static_drive, &trunc).unwrap();
+    let got = model.driven(&drive).sambe(&trunc).unwrap();
+    let want = model.driven(&static_drive).sambe(&trunc).unwrap();
     assert_eq!(got.hamR, want.hamR);
     assert_eq!(got.ham, want.ham);
 }
@@ -817,8 +809,7 @@ fn position_projection_retains_product_roundoff_in_cancellation() {
     let want = C::new(0.0, 32.0);
 
     let mut dipole =
-        Model::<false, 2, HasRMatrix>::tb_model(Array2::eye(2), Array2::zeros((2, 2)), None)
-            .unwrap();
+        Model::<false, 2, HasRMatrix>::new(Array2::eye(2), Array2::zeros((2, 2)), None).unwrap();
     for (d, y) in [1.0 - eps, 1.0].into_iter().enumerate() {
         dipole.rmatrix[[0, d, 0, 1]] = C::from(y);
         dipole.rmatrix[[0, d, 1, 0]] = C::from(y);
@@ -828,12 +819,13 @@ fn position_projection_retains_product_roundoff_in_cancellation() {
         vec![LightMode::new(1, array![C::from(1.0 + eps), -C::ONE])],
     );
     let sambe = dipole
-        .floquet_model(&drive, &FloquetTruncation::new(1))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(1))
         .unwrap();
     // (1+eps)(1-eps)-1 = -eps²; the derivative contributes -iW/2.
     assert_eq!(sambe.ham[[0, 0, 3]], want);
 
-    let mut phase = Model::<false, 3, HasRMatrix>::tb_model(
+    let mut phase = Model::<false, 3, HasRMatrix>::new(
         Array2::eye(3),
         array![[0.0, 0.0, 0.0], [1.0 - eps, 1.0, 0.0]],
         None,
@@ -846,7 +838,8 @@ fn position_projection_retains_product_roundoff_in_cancellation() {
         vec![LightMode::new(1, array![C::from(1.0 + eps), -C::ONE, C::I])],
     );
     let sambe = phase
-        .floquet_model(&drive, &FloquetTruncation::new(0))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(0))
         .unwrap();
     // -i W J1(-eps²) = +32i to floating-point accuracy.
     assert!((sambe.ham[[0, 0, 1]] - want).norm() < 1e-12);
@@ -854,9 +847,8 @@ fn position_projection_retains_product_roundoff_in_cancellation() {
 
 #[test]
 fn position_average_retains_hopping_when_large_dipole_terms_cancel() {
-    let mut model =
-        Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-    model.set_hop(1.0, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1, HasRMatrix>::new(array![[1.0]], array![[0.0]], None).unwrap();
+    model.set_hop(1.0, 0, 0, &array![1], None).unwrap();
     for translation in [-1, 1] {
         let r = find_R(&model.hamR, &array![translation]).unwrap();
         model.rmatrix[[r, 0, 0, 0]] = C::ONE;
@@ -865,9 +857,7 @@ fn position_average_retains_hopping_when_large_dipole_terms_cancel() {
     let options = FloquetEffectiveOptions::new()
         .with_order(0)
         .with_harmonic_max(0);
-    let out = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let out = model.driven(&drive).effective(Some(&options)).unwrap();
     // The dipole term is proportional to the time derivative of exp(∓i cos θ)
     // and averages to zero. Its opposite sidebands must not erase J_0(1).
     for translation in [-1, 1] {
@@ -886,9 +876,10 @@ fn position_order_two_survives_underflow_of_the_combined_frequency_scale() {
     let a = 2.0_f64.powi(-310);
     let w = 2.0_f64.powi(560);
     let mut model =
-        Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], Array2::zeros((4, 1)), None)
-            .unwrap();
-    model.set_onsite(&array![0.0, delta, 3.0 * delta, 0.0], None);
+        Model::<false, 1, HasRMatrix>::new(array![[1.0]], Array2::zeros((4, 1)), None).unwrap();
+    model
+        .set_onsite(&array![0.0, delta, 3.0 * delta, 0.0], None)
+        .unwrap();
     for (i, j, x) in [(0, 1, 1.0), (1, 3, 2.0), (0, 2, 1.0), (2, 3, -1.0)] {
         model.rmatrix[[0, 0, i, j]] = C::from(x);
         model.rmatrix[[0, 0, j, i]] = C::from(x);
@@ -901,9 +892,7 @@ fn position_order_two_survives_underflow_of_the_combined_frequency_scale() {
         let options = FloquetEffectiveOptions::new()
             .with_order(order)
             .with_harmonic_max(1);
-        let out = model
-            .floquet_effective_model(&drive, Some(&options))
-            .unwrap();
+        let out = model.driven(&drive).effective(Some(&options)).unwrap();
         assert_eq!(out.ham[[0, 0, 3]], C::from(expected), "order {order}");
         assert_eq!(out.ham[[0, 3, 0]], C::from(expected), "order {order}");
     }
@@ -912,9 +901,9 @@ fn position_order_two_survives_underflow_of_the_combined_frequency_scale() {
 #[test]
 fn position_sambe_retains_sidebands_between_wide_harmonics() {
     let mut model =
-        Model::<false, 2, HasRMatrix>::tb_model(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
+        Model::<false, 2, HasRMatrix>::new(Array2::eye(2), array![[0.0, 0.0]], None).unwrap();
     let (a, t, y) = (0.74, 0.39, 0.27);
-    model.set_hop(t, 0, 0, &array![1, 0], None);
+    model.set_hop(t, 0, 0, &array![1, 0], None).unwrap();
     let r = find_R(&model.hamR, &array![1, 0]).unwrap();
     let s = find_R(&model.hamR, &array![-1, 0]).unwrap();
     model.rmatrix[[r, 1, 0, 0]] = C::from(y);
@@ -929,7 +918,8 @@ fn position_sambe_retains_sidebands_between_wide_harmonics() {
         ],
     );
     let out = model
-        .floquet_model(&drive, &FloquetTruncation::new(1))
+        .driven(&drive)
+        .sambe(&FloquetTruncation::new(1))
         .unwrap();
     let row = find_R(&out.hamR, &array![1, 0]).unwrap();
 
@@ -973,8 +963,8 @@ fn position_floquet_public_branches_reject_nonhermitian_blocks_and_unnegatable_t
     use crate::TbError;
 
     let mut model =
-        Model::<false, 1, HasRMatrix>::tb_model(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
-    model.set_hop(0.0, 0, 0, &array![1], None);
+        Model::<false, 1, HasRMatrix>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+    model.set_hop(0.0, 0, 0, &array![1], None).unwrap();
     let row = find_R(&model.hamR, &array![1]).unwrap();
     let drive = FloquetDrive::with_modes(4.0, vec![LightMode::new(1, array![C::from(0.1)])]);
     let options = FloquetEffectiveOptions::new().with_order(0);
@@ -994,19 +984,21 @@ fn position_floquet_public_branches_reject_nonhermitian_blocks_and_unnegatable_t
         for (branch, result) in [
             (
                 "Sambe",
-                invalid.floquet_model(&drive, &FloquetTruncation::new(1)),
+                invalid.driven(&drive).sambe(&FloquetTruncation::new(1)),
             ),
             (
                 "effective",
-                invalid.floquet_effective_model(&drive, Some(&options)),
+                invalid.driven(&drive).effective(Some(&options)),
             ),
             (
                 "mode-resolved",
-                invalid.floquet_effective_mode_resolved_model(&drive, Some(&options)),
+                invalid.driven(&drive).mode_resolved(Some(&options)),
             ),
             (
                 "zero q",
-                invalid.floquet_effective_q_model(&drive, Some(&options), &array![0.0]),
+                invalid
+                    .driven(&drive)
+                    .effective_q(Some(&options), &array![0.0]),
             ),
         ] {
             let error = result.unwrap_err();

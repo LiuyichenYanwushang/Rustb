@@ -2,7 +2,7 @@
 
 use super::coefficients::BESSEL_CUTOFF_MARGIN;
 use super::{
-    FloquetDrive, FloquetEffectiveOptions, LightMode, PeierlsFourierMethod,
+    Floquet, FloquetDrive, FloquetEffectiveOptions, LightMode, PeierlsFourierMethod,
     drive_has_ac_components, effective_cache_max,
 };
 use crate::atom_struct::{Atom, AtomType, OrbProj, OrbitalId};
@@ -35,9 +35,9 @@ fn one_dimensional_model() -> Model<false, 1> {
         ),
         Atom::with_orbitals(arr1(&[0.37]), AtomType::O, [OrbitalId::new(2)]),
     ];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, Some(atoms)).unwrap();
+    let mut model = Model::<false, 1>::new(lat, orb, Some(atoms)).unwrap();
     model.orb_projection = vec![OrbProj::s, OrbProj::px, OrbProj::py];
-    model.set_onsite(&array![0.21, -0.33, 0.17], None);
+    model.set_onsite(&array![0.21, -0.33, 0.17], None).unwrap();
     for (row, column, cell, re, im) in [
         (0_usize, 1_usize, 0_isize, 0.41_f64, 0.19_f64),
         (1, 2, 0, -0.23, 0.31),
@@ -45,7 +45,9 @@ fn one_dimensional_model() -> Model<false, 1> {
         (1, 2, 1, 0.47, -0.36),
         (2, 0, -1, 0.29, 0.14),
     ] {
-        model.set_hop(Complex::new(re, im), row, column, &arr1(&[cell]), None);
+        model
+            .set_hop(Complex::new(re, im), row, column, &arr1(&[cell]), None)
+            .unwrap();
     }
     model
 }
@@ -61,9 +63,9 @@ fn two_dimensional_model() -> Model<false, 2> {
         ),
         Atom::with_orbitals(arr1(&[0.61, 0.43]), AtomType::N, [OrbitalId::new(2)]),
     ];
-    let mut model = Model::<false, 2>::tb_model(lat, orb, Some(atoms)).unwrap();
+    let mut model = Model::<false, 2>::new(lat, orb, Some(atoms)).unwrap();
     model.orb_projection = vec![OrbProj::s, OrbProj::px, OrbProj::py];
-    model.set_onsite(&array![0.18, -0.29, 0.24], None);
+    model.set_onsite(&array![0.18, -0.29, 0.24], None).unwrap();
     for (row, column, cell, re, im) in [
         (0_usize, 1_usize, [0_isize, 0_isize], 0.44_f64, 0.21_f64),
         (1, 2, [0, 0], -0.23, 0.31),
@@ -71,7 +73,9 @@ fn two_dimensional_model() -> Model<false, 2> {
         (1, 2, [0, 1], 0.47, -0.36),
         (2, 0, [1, 1], 0.29, 0.14),
     ] {
-        model.set_hop(Complex::new(re, im), row, column, &arr1(&cell), None);
+        model
+            .set_hop(Complex::new(re, im), row, column, &arr1(&cell), None)
+            .unwrap();
     }
     model
 }
@@ -87,9 +91,9 @@ fn three_dimensional_model(z_hop: isize) -> Model<false, 3> {
         ),
         Atom::with_orbitals(arr1(&[0.31, 0.22, 0.13]), AtomType::O, [OrbitalId::new(2)]),
     ];
-    let mut model = Model::<false, 3>::tb_model(lat, orb, Some(atoms)).unwrap();
+    let mut model = Model::<false, 3>::new(lat, orb, Some(atoms)).unwrap();
     model.orb_projection = vec![OrbProj::s, OrbProj::px, OrbProj::py];
-    model.set_onsite(&array![0.16, -0.24, 0.31], None);
+    model.set_onsite(&array![0.16, -0.24, 0.31], None).unwrap();
     for (row, column, cell, re, im) in [
         (
             0_usize,
@@ -104,7 +108,9 @@ fn three_dimensional_model(z_hop: isize) -> Model<false, 3> {
         (2, 0, [0, 0, z_hop], 0.31, 0.12),
         (0, 2, [1, -1, 0], 0.18, -0.21),
     ] {
-        model.set_hop(Complex::new(re, im), row, column, &arr1(&cell), None);
+        model
+            .set_hop(Complex::new(re, im), row, column, &arr1(&cell), None)
+            .unwrap();
     }
     model
 }
@@ -128,12 +134,14 @@ fn two_mode_drive<const DIM: usize>() -> FloquetDrive {
 fn long_range_chain() -> Model<false, 1> {
     let lat = array![[1.0]];
     let orb = array![[0.0], [0.21]];
-    let mut model = Model::<false, 1>::tb_model(lat, orb, None).unwrap();
-    model.set_onsite(&array![-0.4, 0.3], None);
+    let mut model = Model::<false, 1>::new(lat, orb, None).unwrap();
+    model.set_onsite(&array![-0.4, 0.3], None).unwrap();
     for cell in 1..=32_isize {
         let re = 0.7 / (cell as f64).powi(2);
         let im = 0.15 / (cell as f64);
-        model.set_hop(Complex::new(re, im), 0, 1, &arr1(&[cell]), None);
+        model
+            .set_hop(Complex::new(re, im), 0, 1, &arr1(&[cell]), None)
+            .unwrap();
     }
     model
 }
@@ -316,14 +324,12 @@ fn effective<const SPIN: bool, const DIM: usize, R: RMatrixData>(
     harmonic_max: isize,
 ) -> Model<SPIN, DIM, R> {
     model
-        .floquet_effective_model(
-            drive,
-            Some(
-                &FloquetEffectiveOptions::new()
-                    .with_order(order)
-                    .with_harmonic_max(harmonic_max),
-            ),
-        )
+        .driven(drive)
+        .effective(Some(
+            &FloquetEffectiveOptions::new()
+                .with_order(order)
+                .with_harmonic_max(harmonic_max),
+        ))
         .unwrap()
 }
 
@@ -384,11 +390,12 @@ fn cubic_circular_dipoles_have_signed_mass_and_nonzero_fourth_neighbor() {
 
     let (delta, g, w, scalar): (f64, f64, f64, f64) = (0.39, 0.56, 6.0, 0.1);
     let mut model =
-        Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None)
-            .unwrap();
-    model.set_onsite(&array![delta, -delta], None);
+        Model::<false, 3, HasRMatrix>::new(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
+    model.set_onsite(&array![delta, -delta], None).unwrap();
     for orbital in 0..2 {
-        model.set_hop(scalar, orbital, orbital, &array![0, 0, 1], None);
+        model
+            .set_hop(scalar, orbital, orbital, &array![0, 0, 1], None)
+            .unwrap();
     }
     for rz in [-1, 1] {
         let ir = row_of(&model.hamR, &[0, 0, rz]).unwrap();
@@ -473,10 +480,11 @@ fn cubic_multiharmonic_matches_sambe_and_retains_three_cutoff_edge() {
     ];
     let hm = harmonic.map(pauli);
     let mut model =
-        Model::<false, 3, HasRMatrix>::tb_model(Array2::eye(3), Array2::zeros((2, 3)), None)
-            .unwrap();
-    model.set_onsite(&array![0.68, -0.68], None);
-    model.set_hop(hm[0][[0, 1]], 0, 1, &array![0, 0, 0], None);
+        Model::<false, 3, HasRMatrix>::new(Array2::eye(3), Array2::zeros((2, 3)), None).unwrap();
+    model.set_onsite(&array![0.68, -0.68], None).unwrap();
+    model
+        .set_hop(hm[0][[0, 1]], 0, 1, &array![0, 0, 0], None)
+        .unwrap();
     for axis in 0..3 {
         let mut coefficient = [C::ZERO; 3];
         coefficient[axis] = C::ONE;
@@ -729,10 +737,13 @@ fn static_or_cancelling_drives_keep_exact_h0_and_zero_minkowski_layers() {
 
 #[test]
 fn sparse_static_delta_has_no_fft_radius_limit() {
-    let mut model =
-        Model::<false, 2>::tb_model(Array2::eye(2), Array2::zeros((1, 2)), None).unwrap();
-    model.set_hop(0.7, 0, 0, &array![1_000_000, 0], None);
-    model.set_hop(-0.4, 0, 0, &array![0, 1_000_000], None);
+    let mut model = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((1, 2)), None).unwrap();
+    model
+        .set_hop(0.7, 0, 0, &array![1_000_000, 0], None)
+        .unwrap();
+    model
+        .set_hop(-0.4, 0, 0, &array![0, 1_000_000], None)
+        .unwrap();
     let drive = FloquetDrive::with_modes(
         1e-200,
         vec![LightMode::new(
@@ -762,8 +773,8 @@ fn sparse_static_delta_has_no_fft_radius_limit() {
 
 #[test]
 fn driven_scalar_commutes_even_at_unrepresentable_inverse_square() {
-    let mut model = Model::<false, 1>::tb_model(array![[1.0]], array![[0.0]], None).unwrap();
-    model.set_hop(0.7, 0, 0, &array![1], None);
+    let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+    model.set_hop(0.7, 0, 0, &array![1], None).unwrap();
     let drive = FloquetDrive::with_modes(
         1e-200,
         vec![LightMode::new(1, array![Complex::new(0.8, 0.0)])],
@@ -802,16 +813,15 @@ fn slab_fft_matches_with_one_and_four_rayon_threads() {
         .with_harmonic_max(1);
     let mut model = two_dimensional_model();
     let hopping = 0.26_f64;
-    model.set_hop(hopping, 0, 0, &array![1, -1], None);
+    model.set_hop(hopping, 0, 0, &array![1, -1], None).unwrap();
     let drive = two_mode_drive::<2>();
     let q = array![0.013, -0.017];
     let [serial, parallel] = pools.each_ref().map(|pool| {
         pool.install(|| {
-            let uniform = model
-                .floquet_effective_model(&drive, Some(&options))
-                .unwrap();
+            let uniform = model.driven(&drive).effective(Some(&options)).unwrap();
             let finite_q = model
-                .floquet_effective_q_model(&drive, Some(&options), &q)
+                .driven(&drive)
+                .effective_q(Some(&options), &q)
                 .unwrap();
             (uniform, finite_q)
         })
@@ -880,11 +890,13 @@ fn streaming_output_is_bitwise_repeatable() {
 #[test]
 fn streaming_spinful_model_matches_literal_sum() {
     use crate::SpinDirection;
-    let mut model = Model::<true, 1>::tb_model(array![[1.0]], array![[0.0], [0.3]], None).unwrap();
-    model.set_hop(0.6, 0, 1, &arr1(&[0]), None);
-    model.set_hop(-0.4, 0, 0, &arr1(&[1]), None);
-    model.set_hop(0.15, 0, 1, &arr1(&[1]), Some(SpinDirection::Z));
-    model.set_onsite(&arr1(&[0.2, -0.2]), None);
+    let mut model = Model::<true, 1>::new(array![[1.0]], array![[0.0], [0.3]], None).unwrap();
+    model.set_hop(0.6, 0, 1, &arr1(&[0]), None).unwrap();
+    model.set_hop(-0.4, 0, 0, &arr1(&[1]), None).unwrap();
+    model
+        .set_hop(0.15, 0, 1, &arr1(&[1]), Some(SpinDirection::Z))
+        .unwrap();
+    model.set_onsite(&arr1(&[0.2, -0.2]), None).unwrap();
     let drive = two_mode_drive::<1>();
     let actual = effective(&model, &drive, 2, 2);
     assert_matches_oracle("spinful", &model, &actual, &drive, 2, 2);

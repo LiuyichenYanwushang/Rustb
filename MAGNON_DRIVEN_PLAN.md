@@ -3,7 +3,7 @@
 旧方案 A 的通用 Floquet–Hubbard 二、三、四阶 hopping 生成器及 TB2J 明暗差分接口已撤换。
 旧推导、任务 DAG 和当时的验收记录见 `git show c06c6c0:MAGNON_DRIVEN_PLAN.md`；它们不是当前 API 或数值验证的依据。
 
-当前入口是 `Magnon::floquet_superexchange(&drive, u_ev, harmonic_max) -> Result<Magnon<DIM>>`。
+导入 `Rustb::prelude::*` 后，调用 `magnon.driven(&drive).superexchange(u_ev, harmonic_max)?` 得到新的 `Magnon<DIM>`。
 它在已有静态 `Magnon` 上并行处理各条实空间非 onsite 键，只对 `trace(J)/3` 乘以二阶
 Aharonov–Bohm 超交换因子。DMI、无迹各向异性、onsite 块和磁参考结构保持不变。
 正负谐波成对求和，不产生旋向奇变手性或多自旋项。

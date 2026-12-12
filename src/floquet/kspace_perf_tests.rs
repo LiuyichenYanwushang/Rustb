@@ -14,7 +14,7 @@ type C = Complex<f64>;
 
 /// Deterministic pseudo-random Hermitian model on a symmetric translation box.
 fn synthetic_model(nsta: usize, box_radii: [isize; 3]) -> Model<false, 3> {
-    let mut model = Model::<false, 3>::tb_model(
+    let mut model = Model::<false, 3>::new(
         Array2::eye(3),
         Array2::from_shape_fn((nsta, 3), |(i, j)| 0.01 * ((i * 7 + j) % 13) as f64),
         None,
@@ -93,9 +93,7 @@ fn kspace_engine_matches_literal_sum_on_a_synthetic_model() {
     let model = synthetic_model(12, [2, 2, 1]);
     let drive = drive();
     let started = Instant::now();
-    let kspace = model
-        .floquet_effective_model(&drive, Some(&options()))
-        .unwrap();
+    let kspace = model.driven(&drive).effective(Some(&options())).unwrap();
     println!(
         "synthetic: blocks={} FFT={:.3} s",
         kspace.hamR.nrows(),
@@ -111,9 +109,7 @@ fn kspace_engine_cost_probe() {
     let drive = drive();
     let options = options();
     let started = Instant::now();
-    let kspace = model
-        .floquet_effective_model(&drive, Some(&options))
-        .unwrap();
+    let kspace = model.driven(&drive).effective(Some(&options)).unwrap();
     let elapsed = started.elapsed().as_secs_f64();
     let blocks = kspace.hamR.nrows();
     let bytes = blocks * 55 * 55 * std::mem::size_of::<C>();

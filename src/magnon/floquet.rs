@@ -1330,7 +1330,7 @@ mod tests {
 
     #[test]
     fn honeycomb_magnon_reproduces_the_paper_dispersion() {
-        use crate::Solve;
+        use crate::{Solve, at};
         use ndarray::array;
         let params = DrivenHubbardParams {
             hopping_ev: 0.05,
@@ -1408,7 +1408,7 @@ mod tests {
                 assert!(d.abs() > 1e-6, "oracle must resolve labelled splitting");
                 assert!((h[[0, 0]].re - h[[1, 1]].re - 2.0 * d).abs() < 1e-12);
             }
-            let bands = magnon.solve_band_onek(&array![k[0], k[1]]).unwrap();
+            let bands = magnon.energies(at(&array![k[0], k[1]])).unwrap();
             let (up, down) = exchange.honeycomb_dispersion(spin, anisotropy, &k).unwrap();
             let expected = if up < down { [up, down] } else { [down, up] };
             for band in 0..2 {
@@ -1419,12 +1419,8 @@ mod tests {
             }
         }
         // The valley splitting changes sign between K and K'.
-        let at_k = magnon
-            .solve_band_onek(&array![1.0 / 3.0, 2.0 / 3.0])
-            .unwrap();
-        let at_prime = magnon
-            .solve_band_onek(&array![2.0 / 3.0, 1.0 / 3.0])
-            .unwrap();
+        let at_k = magnon.energies(at(&array![1.0 / 3.0, 2.0 / 3.0])).unwrap();
+        let at_prime = magnon.energies(at(&array![2.0 / 3.0, 1.0 / 3.0])).unwrap();
         // Odd parity swaps the spin branches between the valleys, so the
         // *sorted* spectrum is identical at K and K' while it is split. A
         // global sign flip of `chirality` is not observable in a sorted
@@ -1745,9 +1741,10 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 use crate::floquet::{
-    Floquet, FloquetDrive, FloquetEffectiveOptions, FloquetTruncation, bessel_peierls_coeffs,
+    Driven, Floquet, FloquetDrive, FloquetEffectiveOptions, FloquetTruncation,
+    bessel_peierls_coeffs,
 };
-use crate::kpath::Kpath;
+use crate::kpath::{KPath, Kpath};
 use crate::magnon::Magnon as MagnonModel;
 use ndarray::{Array1, Array2, Array3, ArrayBase, Axis, Data, Ix1, Ix2};
 use ndarray_linalg::Eig;
@@ -1791,22 +1788,17 @@ pub struct MagnonSambe<const DIM: usize = 3> {
 impl<const DIM: usize> Floquet for MagnonModel<DIM> {
     type FloquetModel = MagnonSambe<DIM>;
 
-    fn floquet_model(
-        &self,
-        drive: &FloquetDrive,
+    fn build_sambe(
+        driven: &Driven<'_, Self>,
         truncation: &FloquetTruncation,
     ) -> Result<Self::FloquetModel> {
-        MagnonSambe::new(self, drive, truncation)
+        MagnonSambe::new(driven.model, driven.drive, truncation)
     }
 }
 
 impl<const DIM: usize> Kpath for MagnonSambe<DIM> {
-    fn k_path(
-        &self,
-        path: &Array2<f64>,
-        nk: usize,
-    ) -> Result<(Array2<f64>, Array1<f64>, Array1<f64>)> {
-        self.magnon.k_path(path, nk)
+    fn kpath(&self, path: &Array2<f64>, nk: usize) -> Result<KPath> {
+        self.magnon.kpath(path, nk)
     }
 }
 
@@ -2540,23 +2532,20 @@ fn bond_displacement<const DIM: usize>(
 /// Spin components of a magnon tensor.
 const SC_SPIN: usize = 3;
 
-impl<const DIM: usize> MagnonModel<DIM> {
+impl<const DIM: usize> Driven<'_, MagnonModel<DIM>> {
     /// Time-averaged (van Vleck `order = 0`) magnon model of a driven system.
     ///
     /// Every exchange bond is multiplied by the drive's time-averaged Peierls
     /// coefficient $C\_0(\mathbf d)$, so the result is an ordinary
-    /// [`MagnonModel`] with renormalized couplings: the same interface
-    /// as the electronic
-    /// [`crate::Model::floquet_effective_model`]. Higher orders mix particle and
-    /// hole components and are not representable as exchange tensors, so they
-    /// are rejected here; the full propagator spectrum is available through
-    /// [`MagnonSambe::quasienergies_at`].
-    pub fn floquet_effective_model(
+    /// [`crate::Magnon`] with renormalized couplings. `None` selects order zero.
+    /// Higher orders mix particle and hole components and are not representable
+    /// as exchange tensors, so they are rejected here; the full propagator
+    /// spectrum is available through [`MagnonSambe::quasienergies_at`].
+    pub fn effective<'o>(
         &self,
-        drive: &FloquetDrive,
-        options: Option<&FloquetEffectiveOptions>,
-    ) -> Result<Self> {
-        let order = options.map(|value| value.order).unwrap_or(0);
+        options: impl Into<Option<&'o FloquetEffectiveOptions>>,
+    ) -> Result<MagnonModel<DIM>> {
+        let order = options.into().map(|value| value.order).unwrap_or(0);
         if order > 0 {
             return Err(TbError::InvalidMagnonInvariant {
                 invariant: "magnon_effective_order",
@@ -2566,13 +2555,14 @@ impl<const DIM: usize> MagnonModel<DIM> {
                 ),
             });
         }
-        let sambe = MagnonSambe::<DIM>::new(self, drive, &FloquetTruncation { n_max: 0 })?;
+        let sambe = self.sambe(&FloquetTruncation { n_max: 0 })?;
         let harmonic = &sambe.harmonics[0];
-        let mut ham = Array3::<f64>::zeros(self.ham.dim());
+        let model = self.model;
+        let mut ham = Array3::<f64>::zeros(model.ham.dim());
         let mut largest_imaginary = 0.0f64;
-        for i_r in 0..self.nR() {
-            for alpha in 0..self.ham.shape()[1] {
-                for beta in 0..self.ham.shape()[2] {
+        for i_r in 0..model.nR() {
+            for alpha in 0..model.ham.shape()[1] {
+                for beta in 0..model.ham.shape()[2] {
                     let value = harmonic[[i_r, alpha, beta]];
                     largest_imaginary = largest_imaginary.max(value.im.abs());
                     ham[[i_r, alpha, beta]] = value.re;
@@ -2591,16 +2581,16 @@ impl<const DIM: usize> MagnonModel<DIM> {
             });
         }
         let mut out = MagnonModel::<DIM>::new(
-            self.lat.clone(),
-            self.orb.clone(),
-            self.spin.clone(),
-            self.axis.clone(),
+            model.lat.clone(),
+            model.orb.clone(),
+            model.spin.clone(),
+            model.axis.clone(),
             ham,
-            self.hamR.clone(),
+            model.hamR.clone(),
         )?
         // The effective model keeps the same sites and crystal identity.
-        .with_atoms(self.atoms.clone(), self.atom_of_site.clone())?;
-        out.spiral = self.spiral.clone();
+        .with_atoms(model.atoms.clone(), model.atom_of_site.clone())?;
+        out.spiral = model.spiral.clone();
         Ok(out)
     }
 }
@@ -2608,8 +2598,8 @@ impl<const DIM: usize> MagnonModel<DIM> {
 #[cfg(test)]
 mod sambe_tests {
     use super::*;
-    use crate::Solve;
     use crate::floquet::{FloquetDrive, FloquetTruncation, LightMode, fold_quasienergy};
+    use crate::{Solve, at, on};
     use ndarray::{Array3, array};
 
     fn chain_magnon() -> MagnonModel<1> {
@@ -2670,7 +2660,8 @@ mod sambe_tests {
         let magnon = chain_magnon();
         let drive = linear_drive(2.0, 0.03);
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 1 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 1 })
             .unwrap();
         let q = array![0.25f64];
         let propagator = sambe.propagator_at(&q).unwrap();
@@ -2695,14 +2686,16 @@ mod sambe_tests {
         let magnon = chain_magnon();
         let drive = linear_drive(0.5, 0.02);
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 2 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 2 })
             .unwrap();
         let q = array![0.25f64];
         let base = sambe.quasienergies_at(&q).unwrap()[0];
         // The midpoint rule with the default grid must already be converged.
         assert!(sambe.n_time() >= 64);
         let coarse = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 0 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 0 })
             .unwrap();
         let coarse_value = coarse.quasienergies_at(&q).unwrap()[0];
         assert!(
@@ -2721,7 +2714,7 @@ mod sambe_tests {
             omega0_ev: 1.0,
             modes: Vec::new(),
         };
-        let error = match spiral.floquet_model(&drive, &FloquetTruncation { n_max: 1 }) {
+        let error = match spiral.driven(&drive).sambe(&FloquetTruncation { n_max: 1 }) {
             Err(error) => error,
             Ok(_) => panic!("a spiral reference must be rejected"),
         };
@@ -2736,12 +2729,14 @@ mod sambe_tests {
         };
         assert!(
             chain_magnon()
-                .floquet_model(&mismatched, &FloquetTruncation { n_max: 1 })
+                .driven(&mismatched)
+                .sambe(&FloquetTruncation { n_max: 1 })
                 .is_err()
         );
         // A q point of the wrong length must be reported, not panic.
         let good = chain_magnon()
-            .floquet_model(&drive, &FloquetTruncation { n_max: 1 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 1 })
             .unwrap();
         assert!(good.quasienergies_at(&array![0.0, 0.0]).is_err());
     }
@@ -2772,7 +2767,8 @@ mod sambe_tests {
             modes: vec![LightMode::new(1, array![Complex::new(0.1, 0.1)])],
         };
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 2 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 2 })
             .unwrap();
         let q = array![0.25f64];
         // H(t) must be Hermitian at every time.
@@ -2836,18 +2832,24 @@ mod sambe_tests {
             modes: Vec::new(),
         };
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 1 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 1 })
             .unwrap();
         let points = array![[0.0], [0.13], [0.31], [0.5]];
-        let bands = magnon.solve_band_all(&points).unwrap();
+        let bands = magnon.energies(on(&points)).unwrap();
         let quasi = sambe.quasienergy_bands(&points).unwrap();
         let quasi_par = sambe.quasienergy_bands_parallel(&points).unwrap();
         assert_eq!(quasi.dim(), quasi_par.dim());
         for (a, b) in quasi.iter().zip(quasi_par.iter()) {
             assert!((a - b).abs() < 1e-12);
         }
-        let (path_pts, _, _) = sambe.k_path(&array![[0.0], [0.5]], 5).unwrap();
-        assert_eq!(path_pts.dim(), (5, 1));
+        let nodes = array![[0.0], [0.5]];
+        let path = sambe.kpath(&nodes, 5).unwrap();
+        assert_eq!(path.points.dim(), (5, 1));
+        let undriven = magnon.kpath(&nodes, 5).unwrap();
+        assert_eq!(path.points, undriven.points);
+        assert_eq!(path.distance, undriven.distance);
+        assert_eq!(path.nodes, undriven.nodes);
         assert_eq!(quasi.dim().1, 2);
         for row in 0..4 {
             for band in 0..2 {
@@ -2869,7 +2871,10 @@ mod sambe_tests {
             omega0_ev: 1.0,
             modes: vec![LightMode::new(1, array![Complex::new(0.0, 0.0)])],
         };
-        let effective = magnon.floquet_effective_model(&drive, None).unwrap();
+        let driven = magnon.driven(&drive);
+        let effective = driven.effective(None).unwrap();
+        let zero = FloquetEffectiveOptions::new().with_order(0);
+        assert_eq!(effective.ham, driven.effective(&zero).unwrap().ham);
         let difference = (&effective.ham - &magnon.ham)
             .mapv(f64::abs)
             .iter()
@@ -2887,7 +2892,7 @@ mod sambe_tests {
             omega0_ev: 1.0,
             modes: vec![LightMode::new(0, array![Complex::new(0.5, 0.0)])],
         };
-        let error = match magnon.floquet_effective_model(&drive, None) {
+        let error = match magnon.driven(&drive).effective(None) {
             Err(error) => error,
             Ok(_) => panic!("a complex time average must be rejected"),
         };
@@ -2902,11 +2907,12 @@ mod sambe_tests {
             modes: Vec::new(),
         };
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 2 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 2 })
             .unwrap();
         assert_eq!(sambe.n_sector(), 5);
         for q in [0.0f64, 0.125, 0.25, 0.5] {
-            let band = magnon.solve_band_onek(&array![q]).unwrap()[0];
+            let band = magnon.energies(at(&array![q])).unwrap()[0];
             let quasi = sambe.quasienergies_at(&array![q]).unwrap();
             assert_eq!(quasi.len(), 1);
             let expected = fold_quasienergy(band, drive.omega0_ev);
@@ -2926,7 +2932,7 @@ mod sambe_tests {
             .with_atoms(vec![Atom::new(array![0.0], AtomType::Fe)], vec![0])
             .unwrap();
         let drive = linear_drive(50.0, 0.05);
-        let effective = magnon.floquet_effective_model(&drive, None).unwrap();
+        let effective = magnon.driven(&drive).effective(None).unwrap();
         assert_eq!(effective.atom_of_site, vec![0]);
         assert_eq!(effective.natom(), 1);
         assert_eq!(effective.atoms[0].atom_type(), AtomType::Fe);
@@ -2936,12 +2942,13 @@ mod sambe_tests {
         let magnon = chain_magnon();
         let drive = linear_drive(50.0, 0.05);
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 2 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 2 })
             .unwrap();
-        let effective = magnon.floquet_effective_model(&drive, None).unwrap();
+        let effective = magnon.driven(&drive).effective(None).unwrap();
         for q in [0.125f64, 0.25, 0.375] {
             let quasi = sambe.quasienergies_at(&array![q]).unwrap()[0];
-            let band = effective.solve_band_onek(&array![q]).unwrap()[0];
+            let band = effective.energies(at(&array![q])).unwrap()[0];
             let expected = fold_quasienergy(band, drive.omega0_ev);
             assert!(
                 (quasi - expected).abs() < 5e-3,
@@ -2955,7 +2962,8 @@ mod sambe_tests {
         let magnon = chain_magnon();
         let drive = linear_drive(0.5, 0.02);
         let sambe = magnon
-            .floquet_model(&drive, &FloquetTruncation { n_max: 2 })
+            .driven(&drive)
+            .sambe(&FloquetTruncation { n_max: 2 })
             .unwrap();
         let quasi = sambe.quasienergies_at(&array![0.25]).unwrap();
         for value in quasi.iter() {
@@ -2963,13 +2971,11 @@ mod sambe_tests {
             assert!(*value < 0.5 * drive.omega0_ev + 1e-9, "{value}");
         }
         let error = magnon
-            .floquet_effective_model(
-                &drive,
-                Some(&FloquetEffectiveOptions {
-                    order: 1,
-                    ..Default::default()
-                }),
-            )
+            .driven(&drive)
+            .effective(Some(&FloquetEffectiveOptions {
+                order: 1,
+                ..Default::default()
+            }))
             .unwrap_err();
         assert!(error.to_string().contains("order 0 only"), "{error}");
     }
