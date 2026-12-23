@@ -228,6 +228,24 @@ pub enum TbError {
         message: String,
     },
 
+    #[error("Invalid band-derivative parameter '{parameter}': {message}")]
+    InvalidBandDerivativeParameter {
+        parameter: &'static str,
+        message: String,
+    },
+
+    #[error("Ambiguous band basis for {context}: {message}")]
+    AmbiguousBandBasis {
+        context: &'static str,
+        message: String,
+    },
+
+    #[error("Third-order effective term required for {context}: {message}")]
+    ThirdOrderEffectiveTermRequired {
+        context: &'static str,
+        message: String,
+    },
+
     #[error("Invalid response parameter '{parameter}': {message}")]
     InvalidResponseParameter {
         parameter: &'static str,

@@ -32,6 +32,7 @@
 //! # Ok(())
 //! # }
 //! ```
+use crate::derivatives::BandDerivatives as BandDerivativeValues;
 use crate::error::{Result, TbError, check_array_size};
 use crate::math::all_finite;
 use crate::solve_ham::{Solve, check_finite_hamiltonian};
@@ -48,8 +49,10 @@ mod sealed {
     impl Sealed for crate::Batch<'_> {}
 }
 
-/// Query-dependent output ranks for [`Model::hamiltonian`], [`Model::velocity`]
-/// and [`Model::velocity_projected`]. Use [`crate::at`] for a single matrix or
+/// Query-dependent output ranks for [`Model::hamiltonian`], [`Model::velocity`],
+/// [`Model::velocity_projected`], [`Model::velocity_diagonal`],
+/// [`Model::band_derivatives_projected`], [`Model::band_hessian`] and
+/// [`Model::expectation_gradient`]. Use [`crate::at`] for a single point or
 /// [`crate::on`] for a batch; concrete calls need no trait import. An energy
 /// selection applies to eigenvalues, not to operators in the model basis.
 /// This trait is sealed: only these two query types select operator ranks.
@@ -65,6 +68,17 @@ pub trait BlochQuery<M>: sealed::Sealed {
     type Hamiltonian;
     /// `(n_proj, nsta, nsta)` for a point, with a leading `nk` axis for a batch.
     type Velocity;
+    /// `(nsta,)` for a point, `(nk, nsta)` for a batch.
+    type Energies;
+    /// `(DIM, nsta)` for a point, with a leading `nk` axis for a batch.
+    type DiagonalVelocity;
+    /// `BandDerivatives<Array1<f64>>` for a point, `BandDerivatives<Array2<f64>>`
+    /// for a batch.
+    type BandDerivatives;
+    /// `(DIM, DIM, nsta)` for a point, `(nk, DIM, DIM, nsta)` for a batch.
+    type BandHessian;
+    /// `(DIM, nsta)` for a point, `(nk, DIM, nsta)` for a batch.
+    type ExpectationGradient;
 
     #[doc(hidden)]
     fn eval_hamiltonian(self, model: &M, gauge: Gauge) -> Result<Self::Hamiltonian>;
@@ -75,6 +89,23 @@ pub trait BlochQuery<M>: sealed::Sealed {
         gauge: Gauge,
         directions: &ArrayRef2<f64>,
     ) -> Result<(Self::Velocity, Self::Hamiltonian)>;
+    #[doc(hidden)]
+    fn eval_velocity_diagonal(self, model: &M) -> Result<(Self::Energies, Self::DiagonalVelocity)>;
+    #[doc(hidden)]
+    fn eval_band_derivatives_projected(
+        self,
+        model: &M,
+        direction: &[f64],
+        operator: &Array2<Complex<f64>>,
+    ) -> Result<Self::BandDerivatives>;
+    #[doc(hidden)]
+    fn eval_band_hessian(self, model: &M) -> Result<Self::BandHessian>;
+    #[doc(hidden)]
+    fn eval_expectation_gradient(
+        self,
+        model: &M,
+        operator: &Array2<Complex<f64>>,
+    ) -> Result<Self::ExpectationGradient>;
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, DIM, R>>
@@ -82,6 +113,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
 {
     type Hamiltonian = Array2<Complex<f64>>;
     type Velocity = Array3<Complex<f64>>;
+    type Energies = Array1<f64>;
+    type DiagonalVelocity = Array2<f64>;
+    type BandDerivatives = BandDerivativeValues<Array1<f64>>;
+    type BandHessian = Array3<f64>;
+    type ExpectationGradient = Array2<f64>;
 
     fn eval_hamiltonian(
         self,
@@ -102,6 +138,60 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
             model.velocity_projected(on(&self.k.insert_axis(Axis(0))), gauge, directions)?;
         Ok((v.index_axis_move(Axis(0), 0), h.index_axis_move(Axis(0), 0)))
     }
+
+    fn eval_velocity_diagonal(
+        self,
+        model: &Model<SPIN, DIM, R>,
+    ) -> Result<(Self::Energies, Self::DiagonalVelocity)> {
+        let (energies, velocities) = model.velocity_diagonal(on(&self.k.insert_axis(Axis(0))))?;
+        Ok((
+            energies.index_axis_move(Axis(0), 0),
+            velocities.index_axis_move(Axis(0), 0),
+        ))
+    }
+
+    fn eval_band_derivatives_projected(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        direction: &[f64],
+        operator: &Array2<Complex<f64>>,
+    ) -> Result<Self::BandDerivatives> {
+        let result = model.band_derivatives_projected_batch(
+            self.k.insert_axis(Axis(0)),
+            direction,
+            operator,
+            false,
+        )?;
+        let BandDerivativeValues {
+            energies,
+            velocity,
+            curvature,
+            expectation,
+            expectation_gradient,
+        } = result;
+        Ok(BandDerivativeValues {
+            energies: energies.index_axis_move(Axis(0), 0),
+            velocity: velocity.index_axis_move(Axis(0), 0),
+            curvature: curvature.index_axis_move(Axis(0), 0),
+            expectation: expectation.index_axis_move(Axis(0), 0),
+            expectation_gradient: expectation_gradient.index_axis_move(Axis(0), 0),
+        })
+    }
+
+    fn eval_band_hessian(self, model: &Model<SPIN, DIM, R>) -> Result<Self::BandHessian> {
+        let hessian = model.band_hessian_batch(self.k.insert_axis(Axis(0)), false)?;
+        Ok(hessian.index_axis_move(Axis(0), 0))
+    }
+
+    fn eval_expectation_gradient(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        operator: &Array2<Complex<f64>>,
+    ) -> Result<Self::ExpectationGradient> {
+        let gradient =
+            model.expectation_gradient_batch(self.k.insert_axis(Axis(0)), operator, false)?;
+        Ok(gradient.index_axis_move(Axis(0), 0))
+    }
 }
 
 // Do not initialize Rayon for serial queries. Parallel queries still share the
@@ -121,6 +211,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
 {
     type Hamiltonian = Array3<Complex<f64>>;
     type Velocity = Array4<Complex<f64>>;
+    type Energies = Array2<f64>;
+    type DiagonalVelocity = Array3<f64>;
+    type BandDerivatives = BandDerivativeValues<Array2<f64>>;
+    type BandHessian = Array4<f64>;
+    type ExpectationGradient = Array3<f64>;
 
     fn eval_hamiltonian(
         self,
@@ -202,6 +297,37 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> BlochQuery<Model<SPIN, 
         }
         Ok((v, h))
     }
+
+    fn eval_velocity_diagonal(
+        self,
+        model: &Model<SPIN, DIM, R>,
+    ) -> Result<(Self::Energies, Self::DiagonalVelocity)> {
+        model.velocity_diagonal_batch(self.points, self.parallel_linalg())
+    }
+
+    fn eval_band_derivatives_projected(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        direction: &[f64],
+        operator: &Array2<Complex<f64>>,
+    ) -> Result<Self::BandDerivatives> {
+        let parallel = self.parallel_linalg();
+        model.band_derivatives_projected_batch(self.points, direction, operator, parallel)
+    }
+
+    fn eval_band_hessian(self, model: &Model<SPIN, DIM, R>) -> Result<Self::BandHessian> {
+        let parallel = self.parallel_linalg();
+        model.band_hessian_batch(self.points, parallel)
+    }
+
+    fn eval_expectation_gradient(
+        self,
+        model: &Model<SPIN, DIM, R>,
+        operator: &Array2<Complex<f64>>,
+    ) -> Result<Self::ExpectationGradient> {
+        let parallel = self.parallel_linalg();
+        model.expectation_gradient_batch(self.points, operator, parallel)
+    }
 }
 
 /// Gauge a freshly assembled Bloch or projected position block in place.
@@ -240,8 +366,42 @@ where
         .try_fold(1usize, |size, &axis| size.checked_mul(axis))
         .expect("Fourier block size overflow");
     let mut result = Array2::zeros((coefficients.nrows(), width));
-    if result.is_empty() || nr == 0 {
-        return result;
+    fourier_sum_into(coefficients, blocks, &mut result);
+    result
+}
+
+/// Sum R blocks for several coefficient rows into a preallocated workspace.
+/// `out` must have shape `(coefficients.nrows(), block_width)`; its previous
+/// contents are overwritten.
+pub(crate) fn fourier_sum_into<S, D>(
+    coefficients: &ArrayView2<'_, Complex<f64>>,
+    blocks: &ArrayBase<S, D>,
+    out: &mut Array2<Complex<f64>>,
+) where
+    S: Data<Elem = Complex<f64>>,
+    D: Dimension + RemoveAxis,
+{
+    let nr = blocks.len_of(Axis(0));
+    assert_eq!(
+        coefficients.ncols(),
+        nr,
+        "Fourier coefficient/support mismatch"
+    );
+    let width = blocks.shape()[1..]
+        .iter()
+        .try_fold(1usize, |size, &axis| size.checked_mul(axis))
+        .expect("Fourier block size overflow");
+    assert_eq!(
+        out.dim(),
+        (coefficients.nrows(), width),
+        "Fourier output workspace shape mismatch"
+    );
+    if out.is_empty() {
+        return;
+    }
+    if nr == 0 {
+        out.fill(Complex::new(0.0, 0.0));
+        return;
     }
     if coefficients.nrows() > 1
         && let Some(data) = blocks.as_slice()
@@ -252,26 +412,26 @@ where
             coefficients,
             &flat_blocks,
             Complex::new(0.0, 0.0),
-            &mut result,
+            out,
         );
     } else {
         // Preserve the cheap single-row AXPY path and support strided blocks
         // without materializing a potentially very large contiguous copy.
-        for (weights, mut out) in coefficients.outer_iter().zip(result.outer_iter_mut()) {
+        out.fill(Complex::new(0.0, 0.0));
+        for (weights, mut row) in coefficients.outer_iter().zip(out.outer_iter_mut()) {
             for (&weight, block) in weights.iter().zip(blocks.axis_iter(Axis(0))) {
                 if let Some(data) = block.as_slice()
                     && i32::try_from(width).is_ok()
                 {
-                    crate::ndarray_lapack::zaxpy(weight, data, out.as_slice_mut().unwrap());
+                    crate::ndarray_lapack::zaxpy(weight, data, row.as_slice_mut().unwrap());
                 } else {
-                    for (value, &element) in out.iter_mut().zip(block.iter()) {
+                    for (value, &element) in row.iter_mut().zip(block.iter()) {
                         *value += weight * element;
                     }
                 }
             }
         }
     }
-    result
 }
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {

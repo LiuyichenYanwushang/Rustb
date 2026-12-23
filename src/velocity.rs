@@ -3,7 +3,9 @@
 //! [`Model::velocity`] and [`Model::velocity_projected`] return Bloch-basis operators,
 //! computing matrix elements $\bra{m\mathbf{k}} \partial\_\alpha H\_{\mathbf{k}} \ket{n\mathbf{k}}$
 //! at a given k-point. Essential for Berry curvature, optical conductivity,
-//! and other transport calculations.
+//! and other transport calculations. [`Model::velocity_diagonal`] instead returns
+//! the band energies and their diagonal Cartesian velocities $\partial E\_n/\partial k\_\alpha$
+//! from one eigensolve, without forming the full operators or position commutator.
 //!
 //! # Physical background
 //!
@@ -237,11 +239,16 @@ use crate::Gauge;
 use crate::Model;
 use crate::RMatrixData;
 use crate::comm;
-use crate::error::Result;
-use crate::model::physics::{BlochQuery, apply_atom_gauge, fourier_sum};
+use crate::error::{Result, TbError, check_array_size};
+use crate::math::all_finite;
+use crate::model::physics::{BlochQuery, apply_atom_gauge, fourier_sum, fourier_sum_into};
+use crate::ndarray_lapack::eigh_packed_rows;
+use crate::solve_ham::check_finite_hamiltonian;
 use ndarray::prelude::*;
 use ndarray::*;
+use ndarray_linalg::UPLO;
 use num_complex::Complex;
+use rayon::prelude::*;
 
 impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// Compute the full Cartesian velocity operator in the Bloch basis, in
@@ -261,6 +268,100 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         gauge: Gauge,
     ) -> Result<(Q::Velocity, Q::Hamiltonian)> {
         self.velocity_projected(query, gauge, &Array2::eye(DIM))
+    }
+
+    /// Compute band energies and their Cartesian diagonal velocities in one
+    /// eigensolve, in units with ℏ = 1.
+    ///
+    /// Returns `(energies, velocities)` at fractional reciprocal coordinates.
+    /// For [`crate::at`] these have shapes `(nsta,)` and `(DIM, nsta)`; for
+    /// [`crate::on`] both gain a leading `nk` axis. Energies ascend independently
+    /// at each point and match the band ordering of
+    /// [`Solve::eigenpairs`](crate::Solve::eigenpairs). The returned array is
+    /// Cartesian $\partial E\_n/\partial k$ in energy × length (eV·Å when `lat` is
+    /// in Å), not divided by `ħ`. There is no `Gauge` argument: the values are
+    /// gauge-invariant, and the implementation works in the Atom gauge used by
+    /// [`Solve::eigenpairs`](crate::Solve::eigenpairs).
+    ///
+    /// For a nondegenerate band, Hellmann–Feynman gives
+    ///
+    /// ```math
+    /// v\_{\alpha,n}(\mathbf{k})
+    /// = \bra{u\_{n\mathbf{k}}}\partial\_{k\_\alpha} H\_{\mathbf{k}}\ket{u\_{n\mathbf{k}}}
+    /// = \frac{\partial E\_n}{\partial k\_\alpha}.
+    /// ```
+    ///
+    /// In the Atom gauge the full velocity operator splits into the derivative
+    /// of the hopping phases plus commutator terms from the embedding centres
+    /// and, for [`crate::HasRMatrix`] models, the projected position operator.
+    /// Both commutators have zero diagonal in any eigenbasis of `H(k)`, so
+    /// neither the centre term nor the position-matrix commutator is formed.
+    /// The derivative is accumulated directly from the real-space hopping blocks
+    /// with Cartesian bond vectors `R · lat`, including oblique lattices. For
+    /// `HasRMatrix` this is exactly the diagonal of [`Self::velocity`] in the
+    /// band basis; the omitted commutator contributes no diagonal.
+    ///
+    /// # Degeneracies
+    ///
+    /// At a degenerate eigenvalue the eigensolver returns an arbitrary
+    /// orthonormal basis of the eigenspace. Individual velocities within that
+    /// multiplet therefore depend on this returned basis; their sum over the
+    /// multiplet (the subspace trace) is basis-independent. No band tracking is
+    /// performed across k-points. Use the full [`Self::velocity`] operator for
+    /// off-diagonal matrix elements or subspace-resolved quantities.
+    ///
+    /// # Batches and memory
+    ///
+    /// Each k-point is diagonalized once. Batches stream one k-point at a time
+    /// in a reusable workspace owned by each contiguous k-point chunk, so
+    /// unlike the operator-returning queries they do not retain an
+    /// `(nk, nsta, nsta)` Hamiltonian, eigenvector or velocity array. Peak
+    /// memory is the output arrays plus workspaces for at most
+    /// `min(threads, nk)` concurrent chunks (exactly one chunk on reference
+    /// Netlib builds, where batch linear algebra stays serial); each workspace
+    /// holds `(DIM+2)*nr + nsta + (DIM+3)*nsta^2` complex entries. Pin BLAS
+    /// threads to one (`OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1`) when
+    /// running parallel chunks to avoid oversubscription.
+    /// [`crate::Batch::parallel`] splits the points into contiguous ranges
+    /// without changing input order.
+    ///
+    /// # Errors
+    ///
+    /// Invalid models, incorrectly sized or nonfinite k-points, nonfinite
+    /// Hamiltonian or derivative elements, and failed eigensolves are errors.
+    /// Electronic Hamiltonians must be Hermitian; the eigensolver reads one
+    /// triangle.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use ndarray::{arr1, arr2, array};
+    /// use Rustb::*;
+    ///
+    /// # fn main() -> Result<()> {
+    /// let lat = arr2(&[[1.0, 0.0], [0.0, 1.0]]);
+    /// let orb = arr2(&[[0.0, 0.0], [0.5, 0.5]]);
+    /// let mut model = Model::<false, 2>::new(lat, orb, None)?;
+    /// model.set_onsite(&arr1(&[0.2, -0.2]), None)?;
+    /// model.add_hop(-1.0, 0, 1, &array![0, 0], None)?;
+    /// let k = arr1(&[0.2, 0.3]);
+    ///
+    /// let (energies, velocities) = model.velocity_diagonal(at(&k))?;
+    /// assert_eq!(energies.len(), model.nsta());
+    /// assert_eq!(velocities.dim(), (model.dim_r(), model.nsta()));
+    ///
+    /// let mesh = KMesh::new([5, 5])?;
+    /// let (bands, band_velocities) = model.velocity_diagonal(on(&mesh).parallel())?;
+    /// assert_eq!(bands.dim(), (25, model.nsta()));
+    /// assert_eq!(band_velocities.dim(), (25, model.dim_r(), model.nsta()));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn velocity_diagonal<Q: BlochQuery<Self>>(
+        &self,
+        query: Q,
+    ) -> Result<(Q::Energies, Q::DiagonalVelocity)> {
+        query.eval_velocity_diagonal(self)
     }
 
     /// Like [`Self::velocity`], but return one linear combination of the
@@ -518,6 +619,214 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     }
 }
 
+/// Per-worker scratch for streaming diagonal velocities. No array here grows
+/// with the number of k-points in the query.
+struct DiagonalVelocityWorkspace {
+    phases: Vec<Complex<f64>>,
+    orbital_phases: Vec<Complex<f64>>,
+    coefficients: Array2<Complex<f64>>,
+    blocks: Array2<Complex<f64>>,
+    state: Array2<Complex<f64>>,
+    scratch: Array2<Complex<f64>>,
+}
+
+impl DiagonalVelocityWorkspace {
+    fn new(nsta: usize, nr: usize, dim: usize) -> Self {
+        Self {
+            phases: vec![Complex::new(0.0, 0.0); nr],
+            orbital_phases: vec![Complex::new(0.0, 0.0); nsta],
+            coefficients: Array2::zeros((dim + 1, nr)),
+            blocks: Array2::zeros((dim + 1, nsta * nsta)),
+            state: Array2::zeros((nsta, nsta)),
+            scratch: Array2::zeros((nsta, nsta)),
+        }
+    }
+}
+
+impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
+    /// Streaming batch kernel for [`Self::velocity_diagonal`]. Only the output
+    /// arrays and one reusable workspace per contiguous k-point range are kept;
+    /// per-point Hamiltonian, derivative and eigenvector matrices are not
+    /// retained across points.
+    pub(crate) fn velocity_diagonal_batch(
+        &self,
+        points: ArrayView2<'_, f64>,
+        parallel: bool,
+    ) -> Result<(Array2<f64>, Array3<f64>)> {
+        let nk = points.nrows();
+        let nsta = self.nsta();
+        let nr = self.hamR.nrows();
+        // Check every output and workspace allocation before traversing a
+        // possibly broadcast input view or allocating anything.
+        check_array_size::<f64>(&[nk, nsta])?;
+        check_array_size::<f64>(&[nk, DIM, nsta])?;
+        check_array_size::<Complex<f64>>(&[DIM + 1, nr])?;
+        check_array_size::<Complex<f64>>(&[DIM + 1, nsta, nsta])?;
+        self.validate_solver_input(points)?;
+        let mut energies = Array2::zeros((nk, nsta));
+        let mut velocities = Array3::zeros((nk, DIM, nsta));
+        if nk == 0 {
+            return Ok((energies, velocities));
+        }
+        // Cartesian components R_cart = R_frac * lat for every hopping block.
+        let r_cart = Array2::from_shape_fn((nr, DIM), |(ir, direction)| {
+            (0..DIM)
+                .map(|axis| self.hamR[[ir, axis]] as f64 * self.lat[[axis, direction]])
+                .sum::<f64>()
+        });
+        let threads = if parallel {
+            rayon::current_num_threads().max(1)
+        } else {
+            1
+        };
+        let job_size = nk.div_ceil(threads);
+        let solve = |(points, mut energy_out, mut velocity_out): (
+            ArrayView2<'_, f64>,
+            ArrayViewMut2<'_, f64>,
+            ArrayViewMut3<'_, f64>,
+        )|
+         -> Result<()> {
+            let mut workspace = DiagonalVelocityWorkspace::new(nsta, nr, DIM);
+            for (ik, k) in points.outer_iter().enumerate() {
+                self.diagonal_velocity_one(
+                    &k,
+                    &r_cart,
+                    &mut workspace,
+                    energy_out.row_mut(ik),
+                    velocity_out.index_axis_mut(Axis(0), ik),
+                )?;
+            }
+            Ok(())
+        };
+        if parallel {
+            if let Some(err) = points
+                .axis_chunks_iter(Axis(0), job_size)
+                .into_par_iter()
+                .zip(
+                    energies
+                        .axis_chunks_iter_mut(Axis(0), job_size)
+                        .into_par_iter(),
+                )
+                .zip(
+                    velocities
+                        .axis_chunks_iter_mut(Axis(0), job_size)
+                        .into_par_iter(),
+                )
+                .find_map_first(|((points, energies), velocities)| {
+                    solve((points, energies, velocities)).err()
+                })
+            {
+                return Err(err);
+            }
+        } else {
+            points
+                .axis_chunks_iter(Axis(0), job_size)
+                .zip(energies.axis_chunks_iter_mut(Axis(0), job_size))
+                .zip(velocities.axis_chunks_iter_mut(Axis(0), job_size))
+                .try_for_each(|((points, energies), velocities)| {
+                    solve((points, energies, velocities))
+                })?;
+        }
+        Ok((energies, velocities))
+    }
+
+    /// One diagonalization and diagonal velocity evaluation. The Atom-gauge
+    /// Hamiltonian and the hopping-phase derivative are formed together from a
+    /// single Fourier sum. The embedding and position commutators have zero
+    /// eigenbasis diagonal and are never constructed.
+    fn diagonal_velocity_one<S: Data<Elem = f64>>(
+        &self,
+        k: &ArrayBase<S, Ix1>,
+        r_cart: &Array2<f64>,
+        workspace: &mut DiagonalVelocityWorkspace,
+        mut energy_out: ArrayViewMut1<'_, f64>,
+        mut velocity_out: ArrayViewMut2<'_, f64>,
+    ) -> Result<()> {
+        let nsta = self.nsta();
+        let nr = self.hamR.nrows();
+        debug_assert_eq!(energy_out.len(), nsta);
+        debug_assert_eq!(velocity_out.dim(), (DIM, nsta));
+        for (ir, phase) in workspace.phases.iter_mut().enumerate() {
+            let dot = (0..DIM)
+                .map(|axis| self.hamR[[ir, axis]] as f64 * k[axis])
+                .sum::<f64>();
+            *phase = Complex::new(0.0, 2.0 * std::f64::consts::PI * dot).exp();
+        }
+        self.fill_orbital_phases(k, &mut workspace.orbital_phases);
+        for ir in 0..nr {
+            let phase = workspace.phases[ir];
+            workspace.coefficients[[0, ir]] = phase;
+            let derivative_phase = Complex::new(0.0, 1.0) * phase;
+            for direction in 0..DIM {
+                workspace.coefficients[[direction + 1, ir]] =
+                    derivative_phase * r_cart[[ir, direction]];
+            }
+        }
+        fourier_sum_into(
+            &workspace.coefficients.view(),
+            &self.ham,
+            &mut workspace.blocks,
+        );
+        for mut row in workspace.blocks.outer_iter_mut() {
+            let matrix = row
+                .view_mut()
+                .into_shape_with_order((nsta, nsta))
+                .expect("Fourier block shape");
+            apply_atom_gauge(matrix, &workspace.orbital_phases);
+        }
+        let h_matrix = workspace
+            .blocks
+            .index_axis(Axis(0), 0)
+            .into_shape_with_order((nsta, nsta))
+            .expect("Hamiltonian block shape");
+        check_finite_hamiltonian(&h_matrix)?;
+        if !all_finite(&workspace.blocks.slice(s![1.., ..])) {
+            return Err(TbError::Other(
+                "velocity contains nonfinite matrix elements".into(),
+            ));
+        }
+        // LAPACK writes rows of kets into the row-major ket workspace; it
+        // expects the logical H transposed in C order (see `eigh_full`).
+        for (i, mut row) in workspace.state.outer_iter_mut().enumerate() {
+            for (j, value) in row.iter_mut().enumerate() {
+                *value = workspace.blocks[[0, j * nsta + i]];
+            }
+        }
+        let energies = eigh_packed_rows(workspace.state.view_mut(), UPLO::Lower)?;
+        energy_out.assign(&energies);
+        let one = Complex::new(1.0, 0.0);
+        let zero = Complex::new(0.0, 0.0);
+        for direction in 0..DIM {
+            let derivative = workspace
+                .blocks
+                .index_axis(Axis(0), direction + 1)
+                .into_shape_with_order((nsta, nsta))
+                .expect("derivative block shape");
+            ndarray::linalg::general_mat_mul(
+                one,
+                &derivative,
+                &workspace.state.t(),
+                zero,
+                &mut workspace.scratch,
+            );
+            for band in 0..nsta {
+                let ket = workspace.state.row(band);
+                let mut value = Complex::new(0.0, 0.0);
+                for (a, &coefficient) in ket.iter().enumerate() {
+                    value += coefficient.conj() * workspace.scratch[[a, band]];
+                }
+                if !value.re.is_finite() || !value.im.is_finite() {
+                    return Err(TbError::Other(
+                        "velocity contains nonfinite matrix elements".into(),
+                    ));
+                }
+                velocity_out[[direction, band]] = value.re;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +1075,373 @@ mod tests {
         check_tau_term(6, 3);
         check_tau_term(8, 2);
         check_tau_term(6, 0); // empty projection is a no-op
+    }
+
+    fn diagonal_spinless_oblique_model() -> Model<false, 2> {
+        let lat = array![[1.35, 0.42], [-0.28, 1.16]];
+        let orb = array![[0.13, 0.27], [0.58, 0.71]];
+        let mut model = Model::<false, 2>::new(lat, orb, None).unwrap();
+        model.set_onsite(&array![0.31, -0.47], None).unwrap();
+        model
+            .add_hop(Complex::new(-0.62, 0.37), 0, 1, &array![0, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.28, -0.54), 0, 1, &array![1, -1], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.41, 0.19), 0, 1, &array![-1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.17, 0.23), 0, 0, &array![1, 0], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(-0.11, 0.31), 1, 1, &array![0, 1], None)
+            .unwrap();
+        model.validate().unwrap();
+        model
+    }
+
+    fn diagonal_spinful_has_rmatrix_model() -> Model<true, 2, crate::HasRMatrix> {
+        let lat = array![[1.28, 0.33], [-0.21, 1.09]];
+        let centres = array![[0.11, 0.23], [0.57, -0.14], [0.08, 0.31], [0.61, 0.76],];
+        let mut model =
+            Model::<true, 2, crate::HasRMatrix>::from_state_centres(lat, centres, None).unwrap();
+        model.set_onsite(&array![0.25, -0.40], None).unwrap();
+        model
+            .add_onsite(&array![0.30, 0.10], crate::SpinDirection::Z)
+            .unwrap();
+        model
+            .add_onsite(&array![0.20, -0.15], crate::SpinDirection::X)
+            .unwrap();
+        model
+            .add_hop(Complex::new(-0.50, 0.30), 0, 1, &array![0, 0], None)
+            .unwrap();
+        model
+            .add_hop(
+                Complex::new(0.22, -0.41),
+                0,
+                1,
+                &array![1, 0],
+                crate::SpinDirection::X,
+            )
+            .unwrap();
+        model
+            .add_hop(
+                Complex::new(0.17, 0.29),
+                0,
+                1,
+                &array![0, 1],
+                crate::SpinDirection::Y,
+            )
+            .unwrap();
+        model
+            .add_hop(
+                Complex::new(0.31, 0.12),
+                0,
+                0,
+                &array![1, -1],
+                crate::SpinDirection::Z,
+            )
+            .unwrap();
+        let nr = model.hamR.nrows();
+        model.rmatrix = crate::HasRMatrix(Array4::from_shape_fn((nr, 2, 4, 4), |(ir, d, i, j)| {
+            Complex::new(
+                0.05 * (1 + ir + d + i + j) as f64,
+                0.02 * (j as f64 - i as f64),
+            )
+        }));
+        model.validate().unwrap();
+        model
+    }
+
+    fn diagonal_spinless_oblique_model_3d() -> Model<false, 3> {
+        let lat = array![[1.30, 0.20, 0.10], [-0.15, 1.10, 0.25], [0.10, -0.20, 1.40]];
+        let orb = array![[0.10, 0.20, 0.30], [0.50, 0.60, 0.70], [0.80, 0.15, 0.45]];
+        let mut model = Model::<false, 3>::new(lat, orb, None).unwrap();
+        model.set_onsite(&array![0.33, -0.27, 0.51], None).unwrap();
+        let hoppings = [
+            (0, 1, [0, 0, 0], Complex::new(-0.61, 0.28)),
+            (0, 1, [1, 0, 0], Complex::new(0.24, -0.52)),
+            (1, 2, [0, 1, 0], Complex::new(0.36, 0.43)),
+            (0, 2, [0, 0, 1], Complex::new(-0.19, 0.37)),
+            (1, 2, [-1, 1, 0], Complex::new(0.31, -0.16)),
+            (2, 2, [1, 0, 0], Complex::new(0.15, 0.22)),
+        ];
+        for (i, j, r, t) in hoppings {
+            model
+                .add_hop(t, i, j, &array![r[0], r[1], r[2]], None)
+                .unwrap();
+        }
+        model.validate().unwrap();
+        model
+    }
+
+    fn check_diagonal_velocity<const SPIN: bool, const DIM: usize, R: RMatrixData>(
+        model: &Model<SPIN, DIM, R>,
+        points: &Array2<f64>,
+    ) {
+        use crate::Solve;
+        use ndarray::s;
+        use std::f64::consts::TAU;
+
+        let nsta = model.nsta();
+        let nk = points.nrows();
+        let (batch_e, batch_v) = model.velocity_diagonal(on(points)).unwrap();
+        assert_eq!(batch_e.dim(), (nk, nsta));
+        assert_eq!(batch_v.dim(), (nk, DIM, nsta));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let (par_e, par_v) = pool
+            .install(|| model.velocity_diagonal(on(points).parallel()))
+            .unwrap();
+        assert_eq!(par_e.dim(), batch_e.dim());
+        assert_eq!(par_v.dim(), batch_v.dim());
+        assert!(
+            par_e
+                .iter()
+                .zip(batch_e.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-13)
+        );
+        assert!(
+            par_v
+                .iter()
+                .zip(batch_v.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-13)
+        );
+        let mut storage = Array2::<f64>::zeros((2 * nk, 2 * DIM));
+        for ik in 0..nk {
+            for axis in 0..DIM {
+                storage[[2 * ik, 2 * axis]] = points[[ik, axis]];
+            }
+        }
+        let strided = storage.slice(s![..;2, ..;2]);
+        let (str_e, str_v) = model.velocity_diagonal(on(&strided)).unwrap();
+        assert!(
+            str_e
+                .iter()
+                .zip(batch_e.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-13)
+        );
+        assert!(
+            str_v
+                .iter()
+                .zip(batch_v.iter())
+                .all(|(a, b)| (a - b).abs() < 1e-13)
+        );
+
+        let step = 1e-6;
+        for (ik, k) in points.outer_iter().enumerate() {
+            let (energies, velocities) = model.velocity_diagonal(at(&k)).unwrap();
+            assert_eq!(energies.dim(), nsta);
+            assert_eq!(velocities.dim(), (DIM, nsta));
+            assert!(
+                energies
+                    .iter()
+                    .zip(batch_e.row(ik).iter())
+                    .all(|(a, b)| (a - b).abs() < 1e-13)
+            );
+            assert!(
+                velocities
+                    .iter()
+                    .zip(batch_v.index_axis(Axis(0), ik).iter())
+                    .all(|(a, b)| (a - b).abs() < 1e-13)
+            );
+
+            let states = model.eigenpairs(at(&k)).unwrap();
+            assert!(
+                states
+                    .energies
+                    .iter()
+                    .zip(energies.iter())
+                    .all(|(a, b)| (a - b).abs() < 1e-11)
+            );
+            let (full_velocity, _) = model.velocity(at(&k), Gauge::Atom).unwrap();
+            for band in 0..nsta {
+                for direction in 0..DIM {
+                    let mut value = Complex::new(0.0, 0.0);
+                    for a in 0..nsta {
+                        let ka = states.vectors[[band, a]].conj();
+                        for b in 0..nsta {
+                            value +=
+                                ka * full_velocity[[direction, a, b]] * states.vectors[[band, b]];
+                        }
+                    }
+                    assert!(
+                        value.im.abs() < 1e-8,
+                        "nonreal full-velocity diagonal at point {ik}, direction {direction}, band {band}: {}",
+                        value.im
+                    );
+                    assert!(
+                        (value.re - velocities[[direction, band]]).abs() < 1e-8,
+                        "full-velocity mismatch at point {ik}, direction {direction}, band {band}: {} vs {}",
+                        value.re,
+                        velocities[[direction, band]]
+                    );
+                }
+            }
+
+            let mut plus = Array2::zeros((DIM, DIM));
+            let mut minus = Array2::zeros((DIM, DIM));
+            for direction in 0..DIM {
+                let shift = model.lat.column(direction).to_owned() * (step / TAU);
+                plus.row_mut(direction).assign(&(&k + &shift));
+                minus.row_mut(direction).assign(&(&k - &shift));
+            }
+            let e_plus = model.energies(on(&plus)).unwrap();
+            let e_minus = model.energies(on(&minus)).unwrap();
+            for direction in 0..DIM {
+                for band in 0..nsta {
+                    let finite_difference =
+                        (e_plus[[direction, band]] - e_minus[[direction, band]]) / (2.0 * step);
+                    assert!(
+                        (finite_difference - velocities[[direction, band]]).abs() < 2e-6,
+                        "finite-difference mismatch at point {ik}, direction {direction}, band {band}: {} vs {}",
+                        finite_difference,
+                        velocities[[direction, band]]
+                    );
+                }
+            }
+        }
+
+        let empty = Array2::<f64>::zeros((0, DIM));
+        let (empty_e, empty_v) = model.velocity_diagonal(on(&empty).parallel()).unwrap();
+        assert_eq!(empty_e.dim(), (0, nsta));
+        assert_eq!(empty_v.dim(), (0, DIM, nsta));
+    }
+
+    #[test]
+    fn velocity_diagonal_matches_full_operator_and_cartesian_finite_difference() {
+        let points = array![[0.12, 0.31], [-0.23, 0.17], [0.41, -0.14]];
+        check_diagonal_velocity(&diagonal_spinless_oblique_model(), &points);
+        check_diagonal_velocity(&diagonal_spinful_has_rmatrix_model(), &points);
+        let points_3d = array![
+            [0.13, -0.21, 0.34],
+            [-0.27, 0.19, 0.08],
+            [0.41, 0.37, -0.29]
+        ];
+        check_diagonal_velocity(&diagonal_spinless_oblique_model_3d(), &points_3d);
+    }
+
+    #[test]
+    fn velocity_diagonal_degenerate_subspace_trace_is_basis_independent() {
+        use crate::Solve;
+        use std::f64::consts::TAU;
+
+        let mut model = Model::<false, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+        // H_aa(k) = -2a sin(2 pi k), degenerate at k = 0 with a = 1, 2.
+        model
+            .add_hop(Complex::new(0.0, 1.0), 0, 0, &array![1], None)
+            .unwrap();
+        model
+            .add_hop(Complex::new(0.0, 2.0), 1, 1, &array![1], None)
+            .unwrap();
+        model.validate().unwrap();
+        let (energies, velocities) = model.velocity_diagonal(at(&array![0.0])).unwrap();
+        assert_eq!(energies.len(), 2);
+        assert!(energies.iter().all(|e| e.abs() < 1e-14));
+        // d/dk_cart = (1/2pi) d/dk_frac, so each diagonal slope is -2a.
+        let sum: f64 = velocities.iter().sum();
+        assert!((sum + 6.0).abs() < 1e-10, "degenerate trace sum = {sum}");
+        let (batch_e, batch_v) = model
+            .velocity_diagonal(on(&array![[0.0]]).parallel())
+            .unwrap();
+        assert!(batch_e.iter().all(|e| e.abs() < 1e-14));
+        assert!(
+            (batch_v.iter().sum::<f64>() + 6.0).abs() < 1e-10,
+            "batch degenerate trace sum"
+        );
+        let step = 1e-6;
+        let shift = step / TAU;
+        let e_plus = model.energies(on(&array![[shift]])).unwrap();
+        let e_minus = model.energies(on(&array![[-shift]])).unwrap();
+        let finite_difference = (e_plus.row(0).sum() - e_minus.row(0).sum()) / (2.0 * step);
+        assert!(
+            (finite_difference + 6.0).abs() < 1e-6,
+            "degenerate trace finite difference = {finite_difference}"
+        );
+    }
+
+    #[test]
+    fn velocity_diagonal_validates_inputs_and_propagates_nonfinite_results() {
+        let model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+        assert!(matches!(
+            model.velocity_diagonal(at(&array![])),
+            Err(TbError::DimensionMismatch {
+                expected: 1,
+                found: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            model.velocity_diagonal(at(&array![0.0, 0.0])),
+            Err(TbError::DimensionMismatch {
+                expected: 1,
+                found: 2,
+                ..
+            })
+        ));
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                model.velocity_diagonal(at(&array![value])),
+                Err(TbError::Other(message)) if message.contains("k-points must be finite")
+            ));
+            assert!(matches!(
+                model.velocity_diagonal(on(&array![[value]])),
+                Err(TbError::Other(message)) if message.contains("k-points must be finite")
+            ));
+        }
+        let wrong = Array2::<f64>::zeros((0, 2));
+        assert!(matches!(
+            model.velocity_diagonal(on(&wrong).parallel()),
+            Err(TbError::DimensionMismatch {
+                expected: 1,
+                found: 2,
+                ..
+            })
+        ));
+        let mut bad_model = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+        bad_model.ham = Array3::zeros((2, 1, 1));
+        assert!(matches!(
+            bad_model.velocity_diagonal(at(&array![0.0])),
+            Err(TbError::InvalidModelInvariant {
+                invariant: "hamiltonian_shape",
+                ..
+            })
+        ));
+
+        let mut overflowing_h = Model::<false, 1>::new(array![[1.0]], array![[0.0]], None).unwrap();
+        overflowing_h
+            .add_hop(f64::MAX, 0, 0, &array![1], None)
+            .unwrap();
+        assert!(matches!(
+            overflowing_h.velocity_diagonal(at(&array![0.0])),
+            Err(TbError::Other(message)) if message.contains("H(k) contains nonfinite")
+        ));
+        assert!(matches!(
+            overflowing_h.velocity_diagonal(on(&array![[0.0], [0.25]]).parallel()),
+            Err(TbError::Other(message)) if message.contains("H(k) contains nonfinite")
+        ));
+
+        let mut overflowing_v =
+            Model::<false, 1>::new(array![[1e308]], array![[0.0]], None).unwrap();
+        overflowing_v
+            .add_hop(1e300, 0, 0, &array![1], None)
+            .unwrap();
+        overflowing_v.validate().unwrap();
+        assert!(matches!(
+            overflowing_v.velocity_diagonal(at(&array![0.0])),
+            Err(TbError::Other(message)) if message.contains("velocity contains nonfinite")
+        ));
+        assert!(matches!(
+            overflowing_v.velocity_diagonal(on(&array![[0.0], [0.125]]).parallel()),
+            Err(TbError::Other(message)) if message.contains("velocity contains nonfinite")
+        ));
+
+        // Reject an unrepresentable output shape before traversing a broadcast.
+        let origin = array![[0.0]];
+        let huge = origin.broadcast((isize::MAX as usize / 4, 1)).unwrap();
+        assert!(overflowing_v.velocity_diagonal(on(&huge)).is_err());
     }
 }

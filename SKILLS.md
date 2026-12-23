@@ -1,4 +1,4 @@
-# Rustb 0.8.0 — Practical API Guide
+# Rustb 0.8.2 — Practical API Guide
 
 Start with a model, choose the points to sample, then ask for energies or
 states. For example, a chain with nearest-neighbour hopping `-1` eV has
@@ -828,6 +828,154 @@ and output grow with the point count. Both gauges retain position-matrix
 commutators. Diagonalization, when requested by a solver, acts on each H(k)
 separately; no block-diagonal matrix mixing different k-points is built.
 
+For band energies together with their diagonal band velocities, call
+`velocity_diagonal`; it takes a point or batch query and no `Gauge` argument:
+
+```rust
+let (energies, velocities) = model.velocity_diagonal(at(&k))?;
+assert_eq!(energies.dim(), model.nsta());
+assert_eq!(velocities.dim(), (model.dim_r(), model.nsta()));
+
+let mesh = KMesh::new([21, 21])?;
+let (band_e, band_v) = model.velocity_diagonal(on(&mesh).parallel())?;
+assert_eq!(band_e.dim(), (21 * 21, model.nsta()));
+assert_eq!(band_v.dim(), (21 * 21, model.dim_r(), model.nsta()));
+```
+
+`velocities[:, n]` (in a batch the last axis indexes bands) is the Cartesian
+`∂E_n/∂k` of ascending-energy band `n`, equal to the diagonal of the full
+band-basis `velocity` operator in the same eigenbasis (the diagonal
+Hellmann–Feynman relation for an isolated band). The values are
+gauge-invariant; the implementation works in the Atom gauge and accumulates
+hopping-phase derivatives directly, without forming the centre or `HasRMatrix`
+position commutators because they have zero diagonal in any eigenbasis of
+`H(k)`. It uses the same convention as `velocity`: energy × length, **not
+divided by `ħ`**. With energies in eV and `lat` in Å the array is in eV·Å; the
+physical velocity is `v / ħ` after unit conversion
+(1 eV·Å / ħ ≈ 1.519×10^5 m/s). For an oblique lattice with rows `A = lat`, the
+fractional-to-Cartesian derivative is
+`v_cart,α = (1/2π) Σ_β (∂E/∂k_frac,β) A_{βα}`; the returned array is already
+Cartesian, with no axis-dependent `2π/a` shortcut. Outputs preserve input point
+order; `.parallel()` splits points into contiguous ranges across Rayon
+workers. Only the output arrays grow with `nk`: each contiguous range reuses
+one fixed single-k scratch workspace instead of retaining per-point
+Hamiltonian, eigenvector or velocity matrices. Peak memory is the output plus
+workspaces for at most `min(threads, nk)` concurrent ranges, each holding
+`(DIM+2)*nr + nsta + (DIM+3)*nsta^2` complex entries. On reference Netlib
+builds (`netlib-static`/`netlib-system`) batch linear algebra stays serial
+within a query. Pin BLAS threads to one (`OPENBLAS_NUM_THREADS=1` or
+`MKL_NUM_THREADS=1`) when parallelizing across k-points to avoid
+oversubscription. Chunk large queries when you want to bound output memory.
+
+At a degeneracy the eigensolver returns an arbitrary orthonormal basis of the
+multiplet, so individual velocities depend on that returned basis; their sum
+over the multiplet (the subspace trace) is basis-independent. Do not rely on
+band ordering inside the multiplet, and use the full `velocity` operator with
+subspace projectors for off-diagonal elements or subspace-resolved quantities.
+No band tracking is performed across k-points, so the same band index at
+neighboring points need not follow one continuously across a crossing.
+
+### Band derivatives and operator expectations
+
+`Model::band_derivatives_projected(query, direction, &operator)` accepts a
+point or batch query and returns `BandDerivatives` with `energies`,
+`velocity`, `curvature`, `expectation` and `expectation_gradient`.
+Every field is `(nsta,)` for `at` or `(nk, nsta)` for `on`, preserving
+input point order with `.parallel()`. `direction` is an unnormalized
+Cartesian weight vector; all derivatives are ordinary fixed-Lattice-gauge
+Bloch derivatives (not the position-commutator `velocity`) in energy ×
+length with `ℏ = 1`. `operator` is a constant Hermitian matrix in the model
+basis.
+
+```rust
+let operator = ndarray::Array2::<num_complex::Complex64>::eye(model.nsta());
+let direction = [1.0, 0.0];
+let point = model.band_derivatives_projected(at(&k), direction, &operator)?;
+assert_eq!(point.expectation_gradient.len(), model.nsta());
+let points = array![[0.13, 0.27], [-0.21, 0.19]]; // away from degeneracies
+let batch = model
+    .band_derivatives_projected(on(&points).parallel(), direction, &operator)?;
+assert_eq!(batch.velocity.dim(), (2, model.nsta()));
+
+// Full isolated-band Cartesian tensors:
+let hessian = model.band_hessian(at(&k))?; // (DIM, DIM, nsta)
+let gradient = model.expectation_gradient(at(&k), &operator)?; // (DIM, nsta)
+let batch_hessian = model.band_hessian(on(&points))?; // (nk, DIM, DIM, nsta)
+let batch_gradient = model.expectation_gradient(on(&points), &operator)?; // (nk, DIM, nsta)
+```
+
+At a numerically degenerate Hamiltonian multiplet the directional kernel
+diagonalizes the first-order slope block `A = P V P`, then the curvature
+block `B = P W P + 2 P V R V P` inside equal-slope subblocks. A
+same-slope/same-curvature multiplet has no unique per-band labels and returns
+`TbError::AmbiguousBandBasis`. If equal-slope states split in curvature and
+the operator couples those curvature blocks, the first-order expectation
+gradient needs a third-order effective term; the call returns
+`TbError::ThirdOrderEffectiveTermRequired` instead of an incomplete value.
+`band_hessian` and `expectation_gradient` reject any numerically
+degenerate multiplet. Degeneracy is decided by floating-point precision and
+eigenpair residuals, not by a thermal width; near-degeneracies above that
+tolerance are left untouched and denominators are never clamped.
+
+### Cubic Edelstein response
+
+For a spinful model, `edelstein_cubic(&params, direction, spin, refinement)`
+computes the DC cubic response
+`C = (1/|det(lat)|) ∫ d^d k Σ_g [(s' v²)_g f''(E_g; μ, T) - (s' b)_g (-∂f/∂E_g)]`,
+where `s'` is the derivative of `⟨S_a/ħ⟩ = ⟨σ_a/2⟩`, `v` and `b` are
+the first and second directional band derivatives and `f''` is
+`Occupation::second_derivative`. `direction` is an unnormalized Cartesian
+weight vector, so scaling it by `w` scales the response by `w³`; the
+calculation is in the fixed Lattice gauge. All bands are summed, without a
+window or truncation, and the result omits charge, `e`, `ħ` and
+relaxation-time prefactors. The response is normalized by `1/|det(lat)|`.
+
+```rust
+let mut spin_model = Model::<true, 1>::new(array![[1.0]], array![[0.0]], None)?;
+spin_model.set_onsite(&array![1.0], Some(SpinDirection::Z))?;
+spin_model.add_hop(0.5, 0, 0, &array![1], Some(SpinDirection::X))?;
+let params = Parameters {
+    conditions: Conditions::fixed(300.0, 0.0, 0.0),
+    kmesh: [8],
+    integration: Integration::Direct,
+};
+let uniform = spin_model.edelstein_cubic(&params, [1.0], SpinDirection::Z, None)?;
+let refined = spin_model.edelstein_cubic(
+    &params,
+    [1.0],
+    SpinDirection::Z,
+    Some(CubicRefinement::new(2, 1e-6, 0.0)),
+)?;
+assert!(uniform.single().is_some());
+assert!(refined.diagnostics.is_some());
+```
+
+Only `Integration::Direct` and fixed DC `omega_ev = 0` are accepted, and at
+most one `Parameters` axis may be sampled; all samples share one k-point
+spectrum. Every sample must have finite positive temperature with a finite
+Fermi-window peak. The exact zero-temperature second derivative is a Dirac
+delta and is rejected before k-mesh work. With `refinement = None` the
+response is the uniform `gen_kmesh` average. `Some(CubicRefinement)`
+subdivides base cells hierarchically until neither the volume-weighted
+parent-child response difference exceeds `tolerance` nor the nearest
+distinct-energy gap is below `near_gap_ev`, or until `max_depth` (at most
+52) is reached. The requested depth must also keep the deepest child-centre
+offset `1/(kmesh[axis] * 2^(max_depth+1))` above `f64::EPSILON / 4` on every
+axis; deeper refinement is rejected before integration (and any runtime child
+centre folding into its parent or a periodic equivalent is an error) so deep
+offsets cannot collapse onto the parent centre. These are heuristic
+indicators, not a rigorous error bound:
+`diagnostics` reports the deepest level, leaf and refined counts,
+depth-limited and near-gap leaves, the largest observed parent-child
+difference and `unconverged`. Uniform integration streams fixed contiguous k
+tiles with only per-sample accumulators (no per-k band rows); adaptive
+refinement retains its frontier and final leaf cells. Tiles and adaptive
+cells are evaluated in parallel except on reference Netlib builds, where
+linear algebra stays serial; pin BLAS threads to one when using parallel
+workers. Equal-slope curvature blocks coupled by the
+spin operator return `TbError::ThirdOrderEffectiveTermRequired`. There is no
+band truncation or large-band specialisation.
+
 ### Temperature and occupation
 
 The temperature axis selects the electronic occupation: `0.0` is the exact
@@ -846,6 +994,22 @@ widths or overflowing peaks reject the whole `Direct` call, including when
 they occur inside a `Values` series. Subnormal widths with finite peaks remain
 valid.
 Energy-cut algorithms represent the exact zero-temperature delta function.
+
+`Occupation::second_derivative(energy, mu)?` returns the second energy
+derivative `d²f/dE²` used by the cubic Edelstein kernel. It is negative
+below `mu`, positive above, zero at `energy == mu`, and evaluates the
+exponentially small thermal tails with `t = exp(-|x|)` to avoid a
+`1 - f` cancellation. Like `minus_derivative`, it rejects the exact
+zero-temperature step function because the derivative is a Dirac delta; use
+an energy-cut method or a finite smearing/temperature.
+
+```rust
+let occupation = Occupation::FermiSmearing { width: 0.1 };
+assert!(occupation.second_derivative(0.1, 0.0)? > 0.0);
+assert!(occupation.second_derivative(-0.1, 0.0)? < 0.0);
+assert_eq!(occupation.second_derivative(0.0, 0.0)?, 0.0);
+assert!(Occupation::ZeroTemperature.second_derivative(0.0, 0.0).is_err());
+```
 
 ### Berry curvature
 
@@ -1044,6 +1208,57 @@ columns follow that axis. The full-tensor entry point returns every ordered
 Cartesian component `(0,0), (0,1), ..., (DIM-1,DIM-1)` as the rows of
 `conductivity`, sharing one diagonalization and band-tracking pass; no empty
 or sentinel direction matrix is involved.
+
+### Intraband (Drude) terms
+
+Both optical entry points are **interband** only: Drude terms and exactly
+degenerate pairs are excluded. Build the intraband term from
+`velocity_diagonal` and the positive Fermi window `-∂f/∂E` from
+`Occupation::minus_derivative`. The diagonal-product formula below is valid
+for nondegenerate bands, or for a degenerate multiplet whose projected
+velocity operator is proportional to the identity inside the multiplet (for
+example spin-degenerate bands with spin-independent velocity). For a generic
+degenerate multiplet, `Σ_n v_nn^α v_nn^β` is not basis-invariant: use the full
+`velocity` operator and form `Tr(P v^α P v^β)` with the subspace projector
+`P`. In the valid cases, with a uniform mesh of `nk` points, the same
+`1/|det(lat)|` fractional-k normalization as optical, and `e²/ħ` omitted:
+
+```text
+D^{αβ}   = (1/|det(lat)|) * (1/nk) * Σ_{k,n} (-∂f_k/∂E_nk) v_nk^α v_nk^β
+σ̃_intra^{αβ}(ω) = i D^{αβ} / (ω + i η)
+```
+
+Use a finite temperature or smearing width: the exact zero-temperature
+derivative is a Dirac delta and `minus_derivative` returns an error instead of
+a scalar. `ω` and `η` use the same energy unit as the bands. Because
+`velocity_diagonal` returns `∂E/∂k` in eV·Å (ℏ absorbed), convert velocities
+to physical units before quoting a Drude weight in SI. A 2D example for the
+nondegenerate / scalar-multiplet case above:
+
+```rust
+// Generic degenerate multiplets need Tr(P v^α P v^β) from the full `velocity`.
+let mesh = KMesh::new([31, 31])?;
+let (energies, velocities) = model.velocity_diagonal(on(&mesh).parallel())?;
+let occupation = Occupation::FermiDirac { temperature_kelvin: 300.0 };
+let mu = 0.0;
+let det = model.lat[[0, 0]] * model.lat[[1, 1]]
+    - model.lat[[0, 1]] * model.lat[[1, 0]];
+let nk = mesh.points().nrows();
+let mut drude = Array2::<f64>::zeros((2, 2));
+for ik in 0..nk {
+    for n in 0..model.nsta() {
+        let weight = occupation.minus_derivative(energies[[ik, n]], mu)?;
+        for a in 0..2 {
+            for b in 0..2 {
+                drude[[a, b]] +=
+                    weight * velocities[[ik, a, n]] * velocities[[ik, b, n]];
+            }
+        }
+    }
+}
+drude /= det.abs() * nk as f64;
+// Add i * drude / (omega + i * eta) to the interband optical result.
+```
 
 ## 5. Wilson loops and topology
 
