@@ -558,7 +558,17 @@ real-space support; a missing basis action is unresolved, not broken.
 model. For spinless models, `symmetrize_centres` changes centres alone;
 `symmetrize_model_and_centres` also projects the operators. On collinear pairs,
 `symmetrize` uses the full certified spin group and `symmetrize_unitary` uses
-its unitary subset. A channel swap need not be antiunitary. `calculate_irrep`
+its unitary subset. A channel swap need not be antiunitary. For coplanar
+non-collinear moments on a spinful model, obtain the target with
+`model.coplanar_spin_group_from_atoms(SpinTolerances::default())` (or the free
+`detect_coplanar_spin_group`) and pass it to the same
+`symmetrize_hamiltonian(&group, &AtomicOrbitalBasis, &params)` entry. The
+independent `O(2)` spin action reaches the ordinary
+`BasisSymmetryRepresentation` provider through `BasisActionContext::spin_action`;
+`AtomicOrbitalBasis`, `ScalarSiteBasis` and `CenterResolvedBasis` honor it
+automatically. Closed unitary or mixed subgroups, including zero-translation spin point groups,
+use the same entry and are revalidated with the tolerance stored in the target
+certificate. `calculate_irrep`
 reports complex unitary characters and marks unresolved band labels `???`.
 
 ## Documentation and development

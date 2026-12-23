@@ -72,6 +72,7 @@ use cryspglib::irrep::magnetic_summary::{
 };
 use cryspglib::irrep::query::{format_character_table, irreps_of, kpoints_of};
 use cryspglib::irrep::types::generated_data::SG_DATA_HALL;
+use cryspglib::spin_group::{CoplanarSpinGroup, SpinTolerances, detect_coplanar_spin_group};
 use ndarray::{Array1, Array2};
 use ndarray_linalg::Determinant;
 use std::collections::BTreeMap;
@@ -496,6 +497,42 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
         convert_dataset(dataset, effective_operations, parameters.external_fields)
     }
 
+    /// Detect a coplanar spin group from the Cartesian moments stored on [`crate::Atom`].
+    ///
+    /// The moments must span a common plane. Use
+    /// [`detect_coplanar_spin_group`] directly when a different moment array or
+    /// a prebuilt `cryspglib::Crystal` is desired. This is the spin-group
+    /// counterpart of [`Self::magnetic_crystal_symmetry_from_atoms`].
+    pub fn coplanar_spin_group_from_atoms(
+        &self,
+        tolerances: SpinTolerances,
+    ) -> Result<CoplanarSpinGroup> {
+        let moments = atom_magnetic_moments(self)?;
+        self.coplanar_spin_group(&moments, tolerances)
+    }
+
+    /// Detect a coplanar spin group from a temporary per-call moment override.
+    pub fn coplanar_spin_group(
+        &self,
+        moments: &[[f64; 3]],
+        tolerances: SpinTolerances,
+    ) -> Result<CoplanarSpinGroup> {
+        if moments.len() != self.natom() {
+            return Err(TbError::InvalidCrystalSymmetryInput {
+                parameter: "moments",
+                message: format!("expected {}, found {}", self.natom(), moments.len()),
+            });
+        }
+        if !moments.iter().flatten().all(|value| value.is_finite()) {
+            return Err(TbError::InvalidCrystalSymmetryInput {
+                parameter: "moments",
+                message: "all moment components must be finite".to_string(),
+            });
+        }
+        let crystal = model_crystal(self, Some(moments))?;
+        Ok(detect_coplanar_spin_group(&crystal, moments, tolerances)?)
+    }
+
     /// Detect magnetic symmetry from the optional moments stored on [`crate::Atom`].
     ///
     /// An Atom with `magnetic_moment() == None` contributes an explicit zero
@@ -682,7 +719,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     }
 }
 
-fn atom_magnetic_moments<const SPIN: bool, R: RMatrixData>(
+pub(crate) fn atom_magnetic_moments<const SPIN: bool, R: RMatrixData>(
     model: &Model<SPIN, 3, R>,
 ) -> Result<Vec<[f64; 3]>> {
     model.validate()?;
@@ -696,7 +733,7 @@ fn atom_magnetic_moments<const SPIN: bool, R: RMatrixData>(
         .collect())
 }
 
-fn model_crystal<const SPIN: bool, R: RMatrixData>(
+pub(crate) fn model_crystal<const SPIN: bool, R: RMatrixData>(
     model: &Model<SPIN, 3, R>,
     moments: Option<&[[f64; 3]]>,
 ) -> Result<cryspglib::Crystal> {

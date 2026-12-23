@@ -652,6 +652,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
                     .resolve(BasisActionContext {
                         model: self,
                         operation: &operation,
+                        spin_action: None,
                         position_tolerance,
                         representation_tolerance: options.symmetry.tolerances.representation,
                     })

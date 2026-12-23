@@ -2573,6 +2573,47 @@ unitary/antiunitary flag: a unitary Swap exchanges the channels without
 conjugating the orbital Hamiltonian. The full-group average uses `2|G|`
 operations; the unitary-subgroup average uses `|G|`.
 
+For coplanar non-collinear magnetism, use a spinful 3D model and attach the
+Cartesian magnetic moments to its `Atom`s. The group is obtained from the model
+exactly like a magnetic group, then passed to the same
+`symmetrize_hamiltonian(&target, &basis, &params)` entry with the same
+`AtomicOrbitalBasis` / `BasisSymmetryRepresentation` provider and
+`HamiltonianSymmetrizationParameters`. The detected `CoplanarSpinGroup` contains
+the full unitary group and its spin-only antiunitary partners, whose `O(2)` spin
+actions are independent of the spatial rotations; a target may also be a closed
+unitary subgroup or another closed subgroup such as a zero-translation spin
+point group. The target is revalidated using its stored `SpinTolerances` and
+canonical plane basis, so re-detect it on the current atom order after
+reordering:
+
+~~~rust
+use Rustb::{
+    AtomicOrbitalBasis, HamiltonianSymmetrizationParameters, SpinTolerances,
+};
+
+let group = model.coplanar_spin_group_from_atoms(SpinTolerances::default())?;
+let params = HamiltonianSymmetrizationParameters::default();
+let symmetric = model.symmetrize_hamiltonian(
+    &group,
+    &AtomicOrbitalBasis,
+    &params,
+)?;
+~~~
+
+`model.coplanar_spin_group_from_atoms` is the counterpart of
+`magnetic_crystal_symmetry_from_atoms`; `detect_coplanar_spin_group` remains
+available when a prebuilt `cryspglib::Crystal` or an explicit moment array is
+desired. For coplanar operations, the same `BasisSymmetryRepresentation`
+provider receives `BasisActionContext::spin_action = Some(matrix)`; this 2×2
+spin-1/2 matrix is independent of the spatial rotation and includes `i sigma_y`
+for antiunitary operations. `AtomicOrbitalBasis`, `ScalarSiteBasis` and
+`CenterResolvedBasis` honor that override automatically; a custom Wannier gauge implements
+`BasisSymmetryRepresentation` and uses the supplied `spin_action` when present.
+Zero-translation operations in the same group act as a coplanar spin point
+group. A target is rejected with `TbError::TargetMagneticGroupIncompatible`
+when its operations, moments, or spin actions are incompatible with the current
+model; the input is never changed.
+
 Band labels use the model's atom-centred orbital metadata directly:
 
 ```rust
