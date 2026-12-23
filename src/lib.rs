@@ -33,8 +33,11 @@
 //!     [`output_xyz`](Model::output_xyz), [`output_poscar`](Model::output_poscar).
 //!   - **Sampling and bands:** [`KMesh`], [`KPlane`], [`Kpath::kpath`] → [`KPath`],
 //!     [`at`] and [`on`] → [`Solve::energies`] or [`Solve::eigenpairs`].
-//!     [`Model::hamiltonian`], [`Model::velocity`] and [`Model::velocity_projected`]
-//!     take the same point or batch queries. Use [`EnergyGrid`] for [`Model::dos`],
+//!     [`Model::hamiltonian`], [`Model::velocity`], [`Model::velocity_diagonal`] and [`Model::velocity_projected`]
+//!     take the same point or batch queries. [`Model::band_derivatives_projected`],
+//!     [`Model::band_hessian`] and [`Model::expectation_gradient`] provide
+//!     Lattice-gauge band derivatives and constant-operator expectation gradients.
+//!     Use [`EnergyGrid`] for [`Model::dos`],
 //!     [`SurfGreen::spectrum`] and unfolding; plot computed bands with [`plot::bands`].
 //!   - **Geometry and topology:** [`berry_curvature_at`](Model::berry_curvature_at),
 //!     [`quantum_geometry_at`](Model::quantum_geometry_at),
@@ -226,6 +229,8 @@ pub mod atom_struct;
 #[cfg(feature = "cryspglib")]
 pub mod crystal_symmetry;
 pub mod cut;
+pub mod derivatives;
+pub mod edelstein;
 mod eigenpairs;
 pub mod error;
 pub mod fermi_surface;
@@ -274,6 +279,8 @@ pub use crate::crystal_symmetry::{
     SymmetryParameters,
 };
 pub use crate::cut::*;
+pub use crate::derivatives::*;
+pub use crate::edelstein::*;
 pub use crate::eigenpairs::Eigenpairs;
 pub use crate::error::{Result, TbError};
 pub use crate::fermi_surface::*;
@@ -315,13 +322,14 @@ pub use crate::solve_ham::Solve;
 /// as [`Solve`] and [`Kpath`] into scope with `use Rustb::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        Atom, AtomId, AtomType, Batch, BondExchange, Channels, CollinearModel, Conditions,
-        CutModel, Driven, Eigenpairs, EnergyGrid, EnergyWindow, ExchangeBond, ExchangeParams,
-        FieldSymmetry, Floquet, FloquetDrive, FloquetEffectiveOptions, FloquetTruncation, Gauge,
-        HasRMatrix, HubbardModel, Integration, KMesh, KPath, KPlane, Keldysh, KeldyshBath,
-        KeldyshGreen, Kpath, LightMode, Magnon, MagnonSambe, Model, NoRMatrix, Occupation, OrbProj,
-        OrbitalId, Parameters, Point, RMatrixData, Response, Result, Sampling, Solve,
-        SpinDirection, SpinVertex, SurfGreen, SurfaceSpectrum, TbError, ToMagnon, at, on, plot,
+        Atom, AtomId, AtomType, BandDerivatives, Batch, BondExchange, Channels, CollinearModel,
+        Conditions, CubicEdelsteinResult, CubicRefinement, CutModel, Driven, Eigenpairs,
+        EnergyGrid, EnergyWindow, ExchangeBond, ExchangeParams, FieldSymmetry, Floquet,
+        FloquetDrive, FloquetEffectiveOptions, FloquetTruncation, Gauge, HasRMatrix, HubbardModel,
+        Integration, KMesh, KPath, KPlane, Keldysh, KeldyshBath, KeldyshGreen, Kpath, LightMode,
+        Magnon, MagnonSambe, Model, NoRMatrix, Occupation, OrbProj, OrbitalId, Parameters, Point,
+        RMatrixData, Response, Result, Sampling, Solve, SpinDirection, SpinVertex, SurfGreen,
+        SurfaceSpectrum, TbError, ToMagnon, at, on, plot,
     };
     #[cfg(feature = "cryspglib")]
     pub use crate::{AtomicOrbitalBasis, BasisSymmetryRepresentation, SymmetryParameters};

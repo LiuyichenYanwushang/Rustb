@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.2 — Unreleased
+
+### Cubic Edelstein response
+
+- Added the `derivatives` and `edelstein` modules.
+  `Model::band_derivatives_projected` evaluates a Cartesian direction
+  against a fixed Hermitian operator in the Lattice gauge, returning
+  energies, velocities, curvatures, expectations and expectation gradients
+  without normalizing the direction.
+- `Model<true, ..>::edelstein_cubic` computes the cubic Edelstein response
+  for `Parameters<DIM>`, a direction, an explicit `SpinDirection` and an
+  optional `CubicRefinement`: `None` keeps the uniform mesh (`Direct`), while
+  `Some` refines adaptively. `Occupation::second_derivative` supplies the
+  Fermi-window second derivative.
+
 ## 0.8.0 — Unreleased
 
 ### Native scientific plots
