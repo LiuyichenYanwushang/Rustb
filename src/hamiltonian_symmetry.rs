@@ -1248,6 +1248,7 @@ fn coplanar_spin_action_matrix(
     ];
     let [e1, e2] = order.plane_basis();
     let normal = order.plane_normal();
+    let basis = [e1, e2, normal];
     let determinant = planar[0][0] * planar[1][1] - planar[0][1] * planar[1][0];
     let image_first = [
         planar[0][0] * e1[0] + planar[1][0] * e2[0],
@@ -1264,11 +1265,16 @@ fn coplanar_spin_action_matrix(
         determinant * normal[1],
         determinant * normal[2],
     ];
-    let rotation = [
-        [image_first[0], image_second[0], image_normal[0]],
-        [image_first[1], image_second[1], image_normal[1]],
-        [image_first[2], image_second[2], image_normal[2]],
-    ];
+    // Columns currently form E*B; conjugate by the right E^T so the
+    // Cartesian rotation is E*B*E^T and the identity lift is +I for any
+    // orthonormal moment-plane basis.
+    let rotation = std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            image_first[row] * basis[0][column]
+                + image_second[row] * basis[1][column]
+                + image_normal[row] * basis[2][column]
+        })
+    });
     let [q0, qx, qy, qz] = cryspglib::axial_spin_half_lift(&rotation, tolerance)
         .map_err(|error| BasisRepresentationError::Invalid(error.to_string()))?;
     // pauli convention: U = q0 I - i(qx sx + qy sy + qz sz)
@@ -3816,6 +3822,7 @@ mod tests {
     use crate::{
         Atom, AtomType, HasRMatrix, Model, NoRMatrix, OrbitalId, RMatrixData, SpinDirection,
     };
+    use cryspglib::spin_group::SpinAction;
     use ndarray::{Array2, Array4, Axis, array};
 
     struct MustNotResolve;
@@ -5548,5 +5555,48 @@ mod tests {
                 .zip(expected.iter())
                 .all(|(left, right)| (*left - *right).norm() < 1e-12)
         );
+    }
+
+    #[test]
+    fn coplanar_identity_spin_lift_is_plus_identity_for_negative_plane_basis() {
+        let crystal = cryspglib::Crystal::new(
+            [[1.0, 0.0, 0.0], [0.17, 1.37, 0.0], [0.23, 0.31, 1.91]],
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0 / 3.0, 0.0, 0.0],
+                [2.0 / 3.0, 0.0, 0.0],
+            ],
+            vec![26, 26, 26],
+        )
+        .unwrap();
+        let moments = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]];
+        let group = cryspglib::spin_group::detect_coplanar_spin_group(
+            &crystal,
+            &moments,
+            cryspglib::spin_group::SpinTolerances::default(),
+        )
+        .unwrap();
+        let [e1, e2] = group.order().plane_basis();
+        assert!(e1[0] < -0.999 && e2[1] < -0.999);
+        let identity = group
+            .operations()
+            .iter()
+            .find(|operation| {
+                operation.kind.is_unitary()
+                    && operation.rotation == [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+                    && operation.translation == [0.0; 3]
+                    && operation.action.residual(CoplanarAction::IDENTITY) < 1e-12
+            })
+            .expect("coplanar group must contain the unitary identity");
+        let matrix = coplanar_spin_action_matrix(group.order(), identity, 1e-8).unwrap();
+        let expected = [
+            [Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)],
+            [Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)],
+        ];
+        let residual = (0..2)
+            .flat_map(|row| (0..2).map(move |column| (row, column)))
+            .map(|(row, column)| (matrix[row][column] - expected[row][column]).norm())
+            .fold(0.0_f64, f64::max);
+        assert!(residual < 1e-10, "identity spin lift residual {residual:e}");
     }
 }

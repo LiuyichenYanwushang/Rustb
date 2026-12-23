@@ -319,3 +319,22 @@ fn closed_unitary_coplanar_subgroup_projects_through_same_entry() {
         .unwrap();
     assert_eq!(projected.nsta(), 6);
 }
+
+#[test]
+fn coplanar_projection_accepts_negative_canonical_plane_basis() {
+    let moments = vec![[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]];
+    let model = spinful_model(Some(moments));
+    let group = model
+        .coplanar_spin_group_from_atoms(SpinTolerances::default())
+        .unwrap();
+    let basis = group.order().plane_basis();
+    assert!(basis[0][0] < -0.999 && basis[1][1] < -0.999);
+    let projected = model
+        .symmetrize_hamiltonian(
+            &group,
+            &AtomicOrbitalBasis,
+            &HamiltonianSymmetrizationParameters::default(),
+        )
+        .unwrap();
+    assert_eq!(projected.nsta(), 6);
+}
