@@ -111,6 +111,10 @@
     [`symmetrize_unitary`](CollinearModel::symmetrize_unitary) accepts the same
     group, basis and parameter references but uses only unitary operations.
     Channel preservation/exchange is independent of antiunitarity.
+- **Coplanar spin groups:** the same [`symmetrize_hamiltonian`](Model::symmetrize_hamiltonian)
+  entry accepts a validated `CoplanarSpinGroup` on a spinful Model, including the
+  detected full group with its spin-only anti-unitary partners or a closed
+  unitary/mixed subgroup such as a zero-translation spin point group.
 - **Band representations:** [`calculate_irrep`](Model::calculate_irrep),
   [`calculate_irrep_for_group`](Model::calculate_irrep_for_group).
 
@@ -290,9 +294,10 @@ pub use crate::hamiltonian_symmetry::{
     AtomicOrbitalBasis, BasisActionContext, BasisRepresentationError, BasisSymmetryRepresentation,
     CellShiftAction, CenterResolvedBasis, FinalMagneticGroup, HamiltonianCompatibility,
     HamiltonianResidual, HamiltonianResidualWitness, HamiltonianSymmetrizationParameters,
-    HamiltonianSymmetryCandidates, HamiltonianSymmetryCompleteness, HamiltonianSymmetryReport,
-    HamiltonianSymmetryRequest, HamiltonianSymmetryTolerances, IdentifiedMagneticSubgroup,
-    LocalizedBasisAction, OperationHamiltonianCheck, OperationHamiltonianStatus, ScalarSiteBasis,
+    HamiltonianSymmetrizationTarget, HamiltonianSymmetryCandidates,
+    HamiltonianSymmetryCompleteness, HamiltonianSymmetryReport, HamiltonianSymmetryRequest,
+    HamiltonianSymmetryTolerances, IdentifiedMagneticSubgroup, LocalizedBasisAction,
+    OperationHamiltonianCheck, OperationHamiltonianStatus, ScalarSiteBasis,
 };
 pub use crate::hubbard::*;
 pub use crate::io::*;
@@ -338,8 +343,9 @@ pub use crate::surfgreen::*;
 pub use crate::thermodynamics::*;
 #[cfg(feature = "cryspglib")]
 pub use cryspglib::spin_group::{
-    CollinearAction, CollinearMoments, CollinearSpinGroup, SpinTolerances,
-    detect_collinear_spin_group, validate_collinear_spin_group,
+    CollinearAction, CollinearMoments, CollinearSpinGroup, CoplanarAction, CoplanarOrder,
+    CoplanarSpinGroup, SpinTolerances, detect_collinear_spin_group, detect_coplanar_spin_group,
+    validate_collinear_spin_group, validate_coplanar_spin_group,
 };
 
 // --- BLAS/LAPACK 后端（互斥，只能开一个） ---

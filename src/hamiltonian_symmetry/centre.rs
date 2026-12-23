@@ -108,6 +108,7 @@ fn atom_shift<const SPIN: bool, R: RMatrixData>(
         &BasisActionContext {
             model,
             operation,
+            spin_action: None,
             position_tolerance,
             representation_tolerance: position_tolerance,
         },
@@ -229,8 +230,10 @@ impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R>
             cartesian_rotation(model, context.operation)?,
             context.representation_tolerance.max(1e-6),
         )?;
-        let spin_action =
-            scalar_spin_action(model, context.operation, context.representation_tolerance)?;
+        let spin_action = match context.spin_action {
+            Some(spin_action) => spin_action,
+            None => scalar_spin_action(model, context.operation, context.representation_tolerance)?,
+        };
         let site_projections = model
             .atoms
             .iter()
@@ -403,6 +406,7 @@ fn map_atoms<const SPIN: bool, R: RMatrixData>(
                 &BasisActionContext {
                     model,
                     operation,
+                    spin_action: None,
                     position_tolerance: tolerance,
                     representation_tolerance: tolerance,
                 },
@@ -520,6 +524,7 @@ fn resolve_centre_action<R: RMatrixData>(
         .resolve(BasisActionContext {
             model: target,
             operation,
+            spin_action: None,
             position_tolerance: 1e-5,
             representation_tolerance: 1e-6,
         })
@@ -724,6 +729,7 @@ fn validate_joint_projection<R: RMatrixData>(
                 .resolve(BasisActionContext {
                     model,
                     operation,
+                    spin_action: None,
                     position_tolerance,
                     representation_tolerance: parameters.tolerances.representation,
                 })
@@ -824,6 +830,7 @@ fn resolve_pair_actions<R: RMatrixData>(
                 .resolve(BasisActionContext {
                     model: a,
                     operation: &operation.spatial,
+                    spin_action: None,
                     position_tolerance,
                     representation_tolerance: parameters.tolerances.representation,
                 })
@@ -834,6 +841,7 @@ fn resolve_pair_actions<R: RMatrixData>(
                 .resolve(BasisActionContext {
                     model: b,
                     operation: &operation.spatial,
+                    spin_action: None,
                     position_tolerance,
                     representation_tolerance: parameters.tolerances.representation,
                 })
@@ -1444,6 +1452,7 @@ mod tests {
             let context = BasisActionContext {
                 model: &snapped,
                 operation,
+                spin_action: None,
                 position_tolerance: 1e-5,
                 representation_tolerance: 1e-6,
             };
@@ -1454,6 +1463,7 @@ mod tests {
             let context = BasisActionContext {
                 model: &snapped,
                 operation,
+                spin_action: None,
                 position_tolerance: 1e-5,
                 representation_tolerance: 1e-6,
             };
@@ -1501,6 +1511,7 @@ mod tests {
                     .resolve(BasisActionContext {
                         model,
                         operation,
+                        spin_action: None,
                         position_tolerance: 1e-5,
                         representation_tolerance: 1e-6,
                     })
@@ -1940,6 +1951,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation,
+                spin_action: None,
                 position_tolerance: 1e-6,
                 representation_tolerance: 1e-6,
             })
@@ -2488,6 +2500,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation,
+                spin_action: None,
                 position_tolerance: 1e-6,
                 representation_tolerance: 1e-8,
             })

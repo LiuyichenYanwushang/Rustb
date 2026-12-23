@@ -41,8 +41,8 @@ blas = "0.23.0"
 thiserror = "2.0.12"
 toml = "0.8"
 puruspe = "0.4"
-cryspglib = { version = "0.3.0", optional = true, default-features = false }
-# cryspglib = { path = "../cryspglib", version = "0.3.0", optional = true, default-features = false }
+cryspglib = { path = "../cryspglib", version = "0.3.0", optional = true, default-features = false }
+# cryspglib = { version = "0.3.0", optional = true, default-features = false }
 
 [dependencies.intel-mkl-src]
 version = "0.8.1"

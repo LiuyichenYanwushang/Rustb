@@ -97,10 +97,12 @@ use crate::atom_struct::OrbProj;
 
 use crate::crystal_symmetry::{
     CrystalSymmetryDataset, CrystalSymmetryOperation, MagneticCrystalSymmetry, MagneticGroupType,
-    SymmetryParameters, convert_magnetic_type, cry_lattice, matrix3,
+    SymmetryParameters, atom_magnetic_moments, convert_magnetic_type, cry_lattice, matrix3,
+    model_crystal,
 };
 use crate::error::{Result, TbError};
 use crate::model::{Model, RMatrixData};
+use cryspglib::spin_group::{CoplanarAction, CoplanarOrder, CoplanarSpinGroup};
 use ndarray::{Array2, Array3, Array4, ArrayView3, Axis};
 use ndarray_linalg::{Inverse, UPLO};
 use num_complex::Complex64;
@@ -195,9 +197,18 @@ impl LocalizedBasisAction {
 }
 
 /// Context supplied to a localized-basis representation provider.
+///
+/// `spin_action` is `None` for ordinary crystallographic (magnetic-space-group)
+/// operations, where the spin-1/2 action is the axial lift of
+/// `operation.rotation`.  Coplanar spin-group projections supply the explicit
+/// 2x2 spin-1/2 matrix here; it already includes the time-reversal matrix
+/// `i sigma_y` for anti-unitary operations.  Custom providers must honor this
+/// override when `SPIN=true`; the built-in [`AtomicOrbitalBasis`],
+/// [`ScalarSiteBasis`] and [`CenterResolvedBasis`] do so automatically.
 pub struct BasisActionContext<'a, const SPIN: bool, R: RMatrixData> {
     pub model: &'a Model<SPIN, 3, R>,
     pub operation: &'a CrystalSymmetryOperation,
+    pub spin_action: Option<[[Complex64; 2]; 2]>,
     pub position_tolerance: f64,
     pub representation_tolerance: f64,
 }
@@ -375,6 +386,23 @@ pub struct HamiltonianSymmetrizationParameters {
     pub tolerances: HamiltonianSymmetryTolerances,
 }
 
+/// Target group accepted by [`Model::symmetrize_hamiltonian`].
+///
+/// Implemented for [`MagneticCrystalSymmetry`] and, on spinful three-dimensional
+/// models, for [`CoplanarSpinGroup`]. Both use the same localized basis
+/// representation trait and the same symmetrization parameters.
+pub trait HamiltonianSymmetrizationTarget<const SPIN: bool, R: RMatrixData> {
+    /// Project `model` onto this target and return a new model.
+    fn symmetrize<P>(
+        &self,
+        model: &Model<SPIN, 3, R>,
+        representation: &P,
+        parameters: &HamiltonianSymmetrizationParameters,
+    ) -> Result<Model<SPIN, 3, R>>
+    where
+        P: BasisSymmetryRepresentation<SPIN, R> + Sync;
+}
+
 impl Default for HamiltonianSymmetryRequest {
     fn default() -> Self {
         Self {
@@ -523,56 +551,199 @@ impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R> for 
         &self,
         context: BasisActionContext<'_, SPIN, R>,
     ) -> std::result::Result<LocalizedBasisAction, BasisRepresentationError> {
-        let model = context.model;
         validate_automatic_basis_context(&context, "ScalarSiteBasis")?;
-        let spin_count = if SPIN { 2 } else { 1 };
-        for (atom_index, atom) in model.atoms.iter().enumerate() {
-            if atom.norb() != 1 {
+        let spin_action = match context.spin_action {
+            Some(spin_action) => spin_action,
+            None => scalar_spin_action(
+                context.model,
+                context.operation,
+                context.representation_tolerance,
+            )?,
+        };
+        resolve_scalar_site_with_spin(&context, spin_action)
+    }
+}
+
+fn resolve_scalar_site_with_spin<const SPIN: bool, R: RMatrixData>(
+    context: &BasisActionContext<'_, SPIN, R>,
+    spin_action: [[Complex64; 2]; 2],
+) -> std::result::Result<LocalizedBasisAction, BasisRepresentationError> {
+    let model = context.model;
+    let spin_count = if SPIN { 2 } else { 1 };
+    for (atom_index, atom) in model.atoms.iter().enumerate() {
+        if atom.norb() != 1 {
+            return Err(BasisRepresentationError::Unsupported(format!(
+                "atom {atom_index} owns {} orbitals; ScalarSiteBasis requires exactly one",
+                atom.norb()
+            )));
+        }
+        let orbital = atom.orbitals()[0].index();
+        if model.orb_projection[orbital] != OrbProj::s {
+            return Err(BasisRepresentationError::Unsupported(format!(
+                "orbital {orbital} is {}, not an s orbital",
+                model.orb_projection[orbital]
+            )));
+        }
+        for spin in 0..spin_count {
+            let state = orbital + spin * model.norb();
+            let displacement =
+                std::array::from_fn(|axis| model.orb[[state, axis]] - atom.position_ref()[axis]);
+            if integer_shift_if_close(displacement, &model.lat, context.position_tolerance)
+                .is_none()
+            {
                 return Err(BasisRepresentationError::Unsupported(format!(
-                    "atom {atom_index} owns {} orbitals; ScalarSiteBasis requires exactly one",
-                    atom.norb()
+                    "basis state {state} is not centered on atom {atom_index} modulo a lattice vector"
                 )));
-            }
-            let orbital = atom.orbitals()[0].index();
-            if model.orb_projection[orbital] != OrbProj::s {
-                return Err(BasisRepresentationError::Unsupported(format!(
-                    "orbital {orbital} is {}, not an s orbital",
-                    model.orb_projection[orbital]
-                )));
-            }
-            for spin in 0..spin_count {
-                let state = orbital + spin * model.norb();
-                let displacement = std::array::from_fn(|axis| {
-                    model.orb[[state, axis]] - atom.position_ref()[axis]
-                });
-                if integer_shift_if_close(displacement, &model.lat, context.position_tolerance)
-                    .is_none()
-                {
-                    return Err(BasisRepresentationError::Unsupported(format!(
-                        "basis state {state} is not centered on atom {atom_index} modulo a lattice vector"
-                    )));
-                }
             }
         }
+    }
 
-        reject_spin_cell_offsets(model, context.position_tolerance)?;
-        let spin_action =
-            scalar_spin_action(model, context.operation, context.representation_tolerance)?;
-        let mut sectors: BTreeMap<[isize; 3], Array2<Complex64>> = BTreeMap::new();
-        let mut used_target_atoms = BTreeSet::new();
-        for (source_atom, atom) in model.atoms.iter().enumerate() {
-            let target_atom =
-                uniquely_mapped_atom(model, context.operation, source_atom, &context)?;
-            if !used_target_atoms.insert(target_atom) {
-                return Err(BasisRepresentationError::Ambiguous(format!(
-                    "operation maps more than one source atom onto target atom {target_atom}"
-                )));
+    reject_spin_cell_offsets(model, context.position_tolerance)?;
+    let mut sectors: BTreeMap<[isize; 3], Array2<Complex64>> = BTreeMap::new();
+    let mut used_target_atoms = BTreeSet::new();
+    for (source_atom, atom) in model.atoms.iter().enumerate() {
+        let target_atom = uniquely_mapped_atom(model, context.operation, source_atom, &context)?;
+        if !used_target_atoms.insert(target_atom) {
+            return Err(BasisRepresentationError::Ambiguous(format!(
+                "operation maps more than one source atom onto target atom {target_atom}"
+            )));
+        }
+        let source_orbital = atom.orbitals()[0].index();
+        let target_orbital = model.atoms[target_atom].orbitals()[0].index();
+        // Integer centre offsets are a k-space gauge, so the cell sector
+        // comes from the paired representative and serves both spin blocks.
+        let transformed: [f64; 3] = std::array::from_fn(|axis| {
+            context.operation.translation[axis]
+                + (0..3)
+                    .map(|input| {
+                        f64::from(context.operation.rotation[axis][input])
+                            * model.orb[[source_orbital, input]]
+                    })
+                    .sum::<f64>()
+        });
+        let displacement =
+            std::array::from_fn(|axis| transformed[axis] - model.orb[[target_orbital, axis]]);
+        let Some(shift) =
+            integer_shift_if_close(displacement, &model.lat, context.position_tolerance)
+        else {
+            return Err(BasisRepresentationError::Invalid(format!(
+                "operation maps orbital {source_orbital} to {target_orbital}, but their scalar representatives are inconsistent"
+            )));
+        };
+        for source_spin in 0..spin_count {
+            for target_spin in 0..spin_count {
+                let coefficient = if SPIN {
+                    spin_action[target_spin][source_spin]
+                } else {
+                    Complex64::new(1.0, 0.0)
+                };
+                if coefficient.norm() <= context.representation_tolerance {
+                    continue;
+                }
+                sectors
+                    .entry(shift)
+                    .or_insert_with(|| Array2::zeros((model.nsta(), model.nsta())))[[
+                    target_orbital + target_spin * model.norb(),
+                    source_orbital + source_spin * model.norb(),
+                ]] = coefficient;
             }
-            let source_orbital = atom.orbitals()[0].index();
-            let target_orbital = model.atoms[target_atom].orbitals()[0].index();
-            // Integer centre offsets are a k-space gauge, so the cell sector
-            // comes from the paired representative and serves both spin blocks.
-            let transformed: [f64; 3] = std::array::from_fn(|axis| {
+        }
+    }
+    Ok(LocalizedBasisAction {
+        sectors: sectors
+            .into_iter()
+            .map(|(shift, matrix)| CellShiftAction { shift, matrix })
+            .collect(),
+    })
+}
+
+impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R> for AtomicOrbitalBasis {
+    fn resolve(
+        &self,
+        context: BasisActionContext<'_, SPIN, R>,
+    ) -> std::result::Result<LocalizedBasisAction, BasisRepresentationError> {
+        validate_automatic_basis_context(&context, "AtomicOrbitalBasis")?;
+        let spin_action = match context.spin_action {
+            Some(spin_action) => spin_action,
+            None => scalar_spin_action(
+                context.model,
+                context.operation,
+                context.representation_tolerance,
+            )?,
+        };
+        resolve_atomic_orbital_with_spin(&context, spin_action)
+    }
+}
+
+fn resolve_atomic_orbital_with_spin<const SPIN: bool, R: RMatrixData>(
+    context: &BasisActionContext<'_, SPIN, R>,
+    spin_action: [[Complex64; 2]; 2],
+) -> std::result::Result<LocalizedBasisAction, BasisRepresentationError> {
+    let model = context.model;
+
+    let angular_rotation = real_orbital_rotation(
+        cartesian_rotation(model, context.operation)?,
+        context.representation_tolerance,
+    )?;
+    reject_spin_cell_offsets(model, context.position_tolerance)?;
+    let site_projections = model
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(atom_index, atom)| {
+            atom_projection_matrix(model, atom_index, atom.orbitals(), &context)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut used_target_atoms = BTreeSet::new();
+    let mut mapped_entries: BTreeMap<[isize; 3], Vec<(usize, usize, Complex64)>> = BTreeMap::new();
+    for (source_atom, atom) in model.atoms.iter().enumerate() {
+        let target_atom = uniquely_mapped_atom(model, context.operation, source_atom, &context)?;
+        if !used_target_atoms.insert(target_atom) {
+            return Err(BasisRepresentationError::Ambiguous(format!(
+                "operation maps more than one source atom onto target atom {target_atom}"
+            )));
+        }
+
+        let source_coefficients = &site_projections[source_atom];
+        let target_coefficients = &site_projections[target_atom];
+        if source_coefficients.ncols() != target_coefficients.ncols() {
+            return Err(BasisRepresentationError::Unsupported(format!(
+                "operation maps atom {source_atom} with {} orbitals to atom {target_atom} with {} orbitals",
+                source_coefficients.ncols(),
+                target_coefficients.ncols()
+            )));
+        }
+        if source_coefficients.ncols() == 0 {
+            continue;
+        }
+
+        let rotated_source = angular_rotation.dot(source_coefficients);
+        let target_dagger = target_coefficients.t().mapv(|value| value.conj());
+        let local_action = target_dagger.dot(&rotated_source);
+        let reconstructed = target_coefficients.dot(&local_action);
+        let closure_residual = matrix_max_difference(&rotated_source, &reconstructed);
+        if closure_residual > context.representation_tolerance {
+            return Err(BasisRepresentationError::Unsupported(format!(
+                "atom {source_atom} projections are not closed on target atom {target_atom} under the operation (maximum residual {closure_residual:e}); include the complete shell or provide a custom representation"
+            )));
+        }
+        let local_gram = local_action
+            .t()
+            .mapv(|value| value.conj())
+            .dot(&local_action);
+        let local_unitarity = identity_residual(&local_gram);
+        if local_unitarity > context.representation_tolerance {
+            return Err(BasisRepresentationError::Invalid(format!(
+                "atom-local orbital action from atom {source_atom} to {target_atom} is not unitary (maximum residual {local_unitarity:e})"
+            )));
+        }
+
+        for (source_local, source_id) in atom.orbitals().iter().enumerate() {
+            let source_orbital = source_id.index();
+            // As in `ScalarSiteBasis`, the sector shift comes from the
+            // paired representative; integer centre offsets are gauge.
+            let transformed_source: [f64; 3] = std::array::from_fn(|axis| {
                 context.operation.translation[axis]
                     + (0..3)
                         .map(|input| {
@@ -581,183 +752,59 @@ impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R> for 
                         })
                         .sum::<f64>()
             });
-            let displacement =
-                std::array::from_fn(|axis| transformed[axis] - model.orb[[target_orbital, axis]]);
-            let Some(shift) =
-                integer_shift_if_close(displacement, &model.lat, context.position_tolerance)
-            else {
-                return Err(BasisRepresentationError::Invalid(format!(
-                    "operation maps orbital {source_orbital} to {target_orbital}, but their scalar representatives are inconsistent"
-                )));
-            };
-            for source_spin in 0..spin_count {
-                for target_spin in 0..spin_count {
-                    let coefficient = if SPIN {
-                        spin_action[target_spin][source_spin]
-                    } else {
-                        Complex64::new(1.0, 0.0)
-                    };
-                    if coefficient.norm() <= context.representation_tolerance {
-                        continue;
-                    }
-                    sectors
-                        .entry(shift)
-                        .or_insert_with(|| Array2::zeros((model.nsta(), model.nsta())))[[
-                        target_orbital + target_spin * model.norb(),
-                        source_orbital + source_spin * model.norb(),
-                    ]] = coefficient;
+            for (target_local, target_id) in model.atoms[target_atom].orbitals().iter().enumerate()
+            {
+                let orbital_coefficient = local_action[[target_local, source_local]];
+                if orbital_coefficient.norm() <= context.representation_tolerance {
+                    continue;
                 }
-            }
-        }
-        Ok(LocalizedBasisAction {
-            sectors: sectors
-                .into_iter()
-                .map(|(shift, matrix)| CellShiftAction { shift, matrix })
-                .collect(),
-        })
-    }
-}
-
-impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R> for AtomicOrbitalBasis {
-    fn resolve(
-        &self,
-        context: BasisActionContext<'_, SPIN, R>,
-    ) -> std::result::Result<LocalizedBasisAction, BasisRepresentationError> {
-        let model = context.model;
-        validate_automatic_basis_context(&context, "AtomicOrbitalBasis")?;
-
-        let angular_rotation = real_orbital_rotation(
-            cartesian_rotation(model, context.operation)?,
-            context.representation_tolerance,
-        )?;
-        reject_spin_cell_offsets(model, context.position_tolerance)?;
-        let spin_action =
-            scalar_spin_action(model, context.operation, context.representation_tolerance)?;
-        let site_projections = model
-            .atoms
-            .iter()
-            .enumerate()
-            .map(|(atom_index, atom)| {
-                atom_projection_matrix(model, atom_index, atom.orbitals(), &context)
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        let mut used_target_atoms = BTreeSet::new();
-        let mut mapped_entries: BTreeMap<[isize; 3], Vec<(usize, usize, Complex64)>> =
-            BTreeMap::new();
-        for (source_atom, atom) in model.atoms.iter().enumerate() {
-            let target_atom =
-                uniquely_mapped_atom(model, context.operation, source_atom, &context)?;
-            if !used_target_atoms.insert(target_atom) {
-                return Err(BasisRepresentationError::Ambiguous(format!(
-                    "operation maps more than one source atom onto target atom {target_atom}"
-                )));
-            }
-
-            let source_coefficients = &site_projections[source_atom];
-            let target_coefficients = &site_projections[target_atom];
-            if source_coefficients.ncols() != target_coefficients.ncols() {
-                return Err(BasisRepresentationError::Unsupported(format!(
-                    "operation maps atom {source_atom} with {} orbitals to atom {target_atom} with {} orbitals",
-                    source_coefficients.ncols(),
-                    target_coefficients.ncols()
-                )));
-            }
-            if source_coefficients.ncols() == 0 {
-                continue;
-            }
-
-            let rotated_source = angular_rotation.dot(source_coefficients);
-            let target_dagger = target_coefficients.t().mapv(|value| value.conj());
-            let local_action = target_dagger.dot(&rotated_source);
-            let reconstructed = target_coefficients.dot(&local_action);
-            let closure_residual = matrix_max_difference(&rotated_source, &reconstructed);
-            if closure_residual > context.representation_tolerance {
-                return Err(BasisRepresentationError::Unsupported(format!(
-                    "atom {source_atom} projections are not closed on target atom {target_atom} under the operation (maximum residual {closure_residual:e}); include the complete shell or provide a custom representation"
-                )));
-            }
-            let local_gram = local_action
-                .t()
-                .mapv(|value| value.conj())
-                .dot(&local_action);
-            let local_unitarity = identity_residual(&local_gram);
-            if local_unitarity > context.representation_tolerance {
-                return Err(BasisRepresentationError::Invalid(format!(
-                    "atom-local orbital action from atom {source_atom} to {target_atom} is not unitary (maximum residual {local_unitarity:e})"
-                )));
-            }
-
-            for (source_local, source_id) in atom.orbitals().iter().enumerate() {
-                let source_orbital = source_id.index();
-                // As in `ScalarSiteBasis`, the sector shift comes from the
-                // paired representative; integer centre offsets are gauge.
-                let transformed_source: [f64; 3] = std::array::from_fn(|axis| {
-                    context.operation.translation[axis]
-                        + (0..3)
-                            .map(|input| {
-                                f64::from(context.operation.rotation[axis][input])
-                                    * model.orb[[source_orbital, input]]
-                            })
-                            .sum::<f64>()
+                let target_orbital = target_id.index();
+                let displacement = std::array::from_fn(|axis| {
+                    transformed_source[axis] - model.orb[[target_orbital, axis]]
                 });
-                for (target_local, target_id) in
-                    model.atoms[target_atom].orbitals().iter().enumerate()
-                {
-                    let orbital_coefficient = local_action[[target_local, source_local]];
-                    if orbital_coefficient.norm() <= context.representation_tolerance {
-                        continue;
-                    }
-                    let target_orbital = target_id.index();
-                    let displacement = std::array::from_fn(|axis| {
-                        transformed_source[axis] - model.orb[[target_orbital, axis]]
-                    });
-                    let Some(shift) = integer_shift_if_close(
-                        displacement,
-                        &model.lat,
-                        context.position_tolerance,
-                    ) else {
-                        return Err(BasisRepresentationError::Invalid(format!(
-                            "operation mixes source orbital {source_orbital} into target orbital {target_orbital}, but their centres differ by a non-lattice vector"
-                        )));
-                    };
-                    for source_spin in 0..if SPIN { 2 } else { 1 } {
-                        for target_spin in 0..if SPIN { 2 } else { 1 } {
-                            let coefficient = orbital_coefficient
-                                * if SPIN {
-                                    spin_action[target_spin][source_spin]
-                                } else {
-                                    Complex64::new(1.0, 0.0)
-                                };
-                            if coefficient.norm() <= context.representation_tolerance {
-                                continue;
-                            }
-                            mapped_entries.entry(shift).or_default().push((
-                                target_orbital + target_spin * model.norb(),
-                                source_orbital + source_spin * model.norb(),
-                                coefficient,
-                            ));
+                let Some(shift) =
+                    integer_shift_if_close(displacement, &model.lat, context.position_tolerance)
+                else {
+                    return Err(BasisRepresentationError::Invalid(format!(
+                        "operation mixes source orbital {source_orbital} into target orbital {target_orbital}, but their centres differ by a non-lattice vector"
+                    )));
+                };
+                for source_spin in 0..if SPIN { 2 } else { 1 } {
+                    for target_spin in 0..if SPIN { 2 } else { 1 } {
+                        let coefficient = orbital_coefficient
+                            * if SPIN {
+                                spin_action[target_spin][source_spin]
+                            } else {
+                                Complex64::new(1.0, 0.0)
+                            };
+                        if coefficient.norm() <= context.representation_tolerance {
+                            continue;
                         }
+                        mapped_entries.entry(shift).or_default().push((
+                            target_orbital + target_spin * model.norb(),
+                            source_orbital + source_spin * model.norb(),
+                            coefficient,
+                        ));
                     }
                 }
             }
         }
-
-        if mapped_entries.is_empty() {
-            return Err(BasisRepresentationError::Invalid(
-                "automatic orbital action contains no nonzero matrix elements".to_string(),
-            ));
-        }
-        let mut sectors = Vec::with_capacity(mapped_entries.len());
-        for (shift, entries) in mapped_entries {
-            let mut matrix = Array2::zeros((model.nsta(), model.nsta()));
-            for (target_state, source_state, coefficient) in entries {
-                matrix[[target_state, source_state]] += coefficient;
-            }
-            sectors.push(CellShiftAction { shift, matrix });
-        }
-        Ok(LocalizedBasisAction { sectors })
     }
+
+    if mapped_entries.is_empty() {
+        return Err(BasisRepresentationError::Invalid(
+            "automatic orbital action contains no nonzero matrix elements".to_string(),
+        ));
+    }
+    let mut sectors = Vec::with_capacity(mapped_entries.len());
+    for (shift, entries) in mapped_entries {
+        let mut matrix = Array2::zeros((model.nsta(), model.nsta()));
+        for (target_state, source_state, coefficient) in entries {
+            matrix[[target_state, source_state]] += coefficient;
+        }
+        sectors.push(CellShiftAction { shift, matrix });
+    }
+    Ok(LocalizedBasisAction { sectors })
 }
 
 /// Reject paired slots whose spin blocks sit in different integer cells.
@@ -1177,6 +1224,66 @@ fn multiply_2x2(left: [[Complex64; 2]; 2], right: [[Complex64; 2]; 2]) -> [[Comp
                 .sum()
         })
     })
+}
+
+fn coplanar_spin_action_matrix(
+    order: &CoplanarOrder,
+    operation: &cryspglib::spin_group::SpinOperation<CoplanarAction>,
+    tolerance: f64,
+) -> std::result::Result<[[Complex64; 2]; 2], BasisRepresentationError> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(BasisRepresentationError::Invalid(
+            "spin-lift tolerance must be finite and positive".to_string(),
+        ));
+    }
+    let matrix = operation.action.matrix();
+    let sign = if operation.kind.is_antiunitary() {
+        -1.0
+    } else {
+        1.0
+    };
+    let planar = [
+        [sign * matrix[0][0], sign * matrix[0][1]],
+        [sign * matrix[1][0], sign * matrix[1][1]],
+    ];
+    let [e1, e2] = order.plane_basis();
+    let normal = order.plane_normal();
+    let determinant = planar[0][0] * planar[1][1] - planar[0][1] * planar[1][0];
+    let image_first = [
+        planar[0][0] * e1[0] + planar[1][0] * e2[0],
+        planar[0][0] * e1[1] + planar[1][0] * e2[1],
+        planar[0][0] * e1[2] + planar[1][0] * e2[2],
+    ];
+    let image_second = [
+        planar[0][1] * e1[0] + planar[1][1] * e2[0],
+        planar[0][1] * e1[1] + planar[1][1] * e2[1],
+        planar[0][1] * e1[2] + planar[1][1] * e2[2],
+    ];
+    let image_normal = [
+        determinant * normal[0],
+        determinant * normal[1],
+        determinant * normal[2],
+    ];
+    let rotation = [
+        [image_first[0], image_second[0], image_normal[0]],
+        [image_first[1], image_second[1], image_normal[1]],
+        [image_first[2], image_second[2], image_normal[2]],
+    ];
+    let [q0, qx, qy, qz] = cryspglib::axial_spin_half_lift(&rotation, tolerance)
+        .map_err(|error| BasisRepresentationError::Invalid(error.to_string()))?;
+    // pauli convention: U = q0 I - i(qx sx + qy sy + qz sz)
+    let spatial = [
+        [Complex64::new(q0, -qz), Complex64::new(-qy, -qx)],
+        [Complex64::new(qy, -qx), Complex64::new(q0, qz)],
+    ];
+    if !operation.kind.is_antiunitary() {
+        return Ok(spatial);
+    }
+    let time_reversal = [
+        [Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0)],
+        [Complex64::new(-1.0, 0.0), Complex64::new(0.0, 0.0)],
+    ];
+    Ok(multiply_2x2(spatial, time_reversal))
 }
 
 fn cartesian_rotation<const SPIN: bool, R: RMatrixData>(
@@ -1959,12 +2066,29 @@ fn spin_composition_phase<const SPIN: bool, R: RMatrixData>(
     tolerance: f64,
 ) -> std::result::Result<Complex64, BasisRepresentationError> {
     let left_spin = scalar_spin_action(model, left, tolerance)?;
-    let mut right_spin = scalar_spin_action(model, right, tolerance)?;
-    if left.time_reversal {
+    let right_spin = scalar_spin_action(model, right, tolerance)?;
+    let expected = scalar_spin_action(model, product, tolerance)?;
+    spin_composition_phase_from_matrices(
+        left_spin,
+        left.time_reversal,
+        right_spin,
+        expected,
+        tolerance,
+    )
+}
+
+fn spin_composition_phase_from_matrices(
+    left_spin: [[Complex64; 2]; 2],
+    left_time_reversal: bool,
+    right_spin: [[Complex64; 2]; 2],
+    expected: [[Complex64; 2]; 2],
+    tolerance: f64,
+) -> std::result::Result<Complex64, BasisRepresentationError> {
+    let mut right_spin = right_spin;
+    if left_time_reversal {
         right_spin = right_spin.map(|row| row.map(|value| value.conj()));
     }
     let actual = multiply_2x2(left_spin, right_spin);
-    let expected = scalar_spin_action(model, product, tolerance)?;
     let reference = (0..2)
         .flat_map(|row| (0..2).map(move |column| (row, column)))
         .max_by(|&(left_row, left_column), &(right_row, right_column)| {
@@ -2005,6 +2129,7 @@ fn validate_corepresentation_pair<const SPIN: bool, R: RMatrixData>(
     right_index: usize,
     operation_tolerance: f64,
     representation_tolerance: f64,
+    spin_actions: Option<&[[[Complex64; 2]; 2]]>,
 ) -> std::result::Result<(), BasisRepresentationError> {
     let (left_operation, left_action) = &operations_and_actions[left_index];
     let (_, right_action) = &operations_and_actions[right_index];
@@ -2056,13 +2181,22 @@ fn validate_corepresentation_pair<const SPIN: bool, R: RMatrixData>(
     }
     let phase_ratio = actual_reference / reference.3;
     let phase = phase_ratio / phase_ratio.norm();
-    let expected_phase = spin_composition_phase(
-        model,
-        left_operation,
-        &operations_and_actions[right_index].0,
-        &operations_and_actions[product_index].0,
-        representation_tolerance,
-    )?;
+    let expected_phase = match spin_actions {
+        Some(spin_actions) => spin_composition_phase_from_matrices(
+            spin_actions[left_index],
+            left_operation.time_reversal,
+            spin_actions[right_index],
+            spin_actions[product_index],
+            representation_tolerance,
+        )?,
+        None => spin_composition_phase(
+            model,
+            left_operation,
+            &operations_and_actions[right_index].0,
+            &operations_and_actions[product_index].0,
+            representation_tolerance,
+        )?,
+    };
     if (phase - expected_phase).norm() > representation_tolerance {
         return Err(BasisRepresentationError::Invalid(format!(
             "basis actions {left_index} and {right_index} have factor-system phase {phase}, expected {expected_phase} for SPIN={SPIN}"
@@ -2103,6 +2237,45 @@ pub(crate) fn validate_projective_corepresentation<const SPIN: bool, R: RMatrixD
     operations_and_actions: &[(CrystalSymmetryOperation, LocalizedBasisAction)],
     operation_tolerance: f64,
     representation_tolerance: f64,
+) -> std::result::Result<(), BasisRepresentationError> {
+    validate_projective_corepresentation_impl(
+        model,
+        operations_and_actions,
+        operation_tolerance,
+        representation_tolerance,
+        None,
+    )
+}
+
+pub(crate) fn validate_projective_corepresentation_with_spin<const SPIN: bool, R: RMatrixData>(
+    model: &Model<SPIN, 3, R>,
+    operations_and_actions: &[(CrystalSymmetryOperation, LocalizedBasisAction)],
+    spin_actions: &[[[Complex64; 2]; 2]],
+    operation_tolerance: f64,
+    representation_tolerance: f64,
+) -> std::result::Result<(), BasisRepresentationError> {
+    if spin_actions.len() != operations_and_actions.len() {
+        return Err(BasisRepresentationError::Invalid(format!(
+            "expected {} explicit spin actions, found {}",
+            operations_and_actions.len(),
+            spin_actions.len()
+        )));
+    }
+    validate_projective_corepresentation_impl(
+        model,
+        operations_and_actions,
+        operation_tolerance,
+        representation_tolerance,
+        Some(spin_actions),
+    )
+}
+
+fn validate_projective_corepresentation_impl<const SPIN: bool, R: RMatrixData>(
+    model: &Model<SPIN, 3, R>,
+    operations_and_actions: &[(CrystalSymmetryOperation, LocalizedBasisAction)],
+    operation_tolerance: f64,
+    representation_tolerance: f64,
+    spin_actions: Option<&[[[Complex64; 2]; 2]]>,
 ) -> std::result::Result<(), BasisRepresentationError> {
     let identity_operation = CrystalSymmetryOperation {
         rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
@@ -2190,6 +2363,7 @@ pub(crate) fn validate_projective_corepresentation<const SPIN: bool, R: RMatrixD
                 right_index,
                 operation_tolerance,
                 representation_tolerance,
+                spin_actions,
             )
         })
         .collect::<Vec<_>>()
@@ -2871,6 +3045,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
                     .resolve(BasisActionContext {
                         model: self,
                         operation,
+                        spin_action: None,
                         position_tolerance,
                         representation_tolerance: request.tolerances.representation,
                     })
@@ -2983,6 +3158,32 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
             completeness,
             final_group,
         })
+    }
+
+    /// Return a new Model whose Hamiltonian is forced to preserve `target`.
+    ///
+    /// `target` is either a [`MagneticCrystalSymmetry`] (obtained from the
+    /// current model or a compatible source) or a [`CoplanarSpinGroup`] on a
+    /// spinful model. Both use the same [`BasisSymmetryRepresentation`] provider
+    /// (for example [`AtomicOrbitalBasis`]) and the same
+    /// [`HamiltonianSymmetrizationParameters`]. The input model is unchanged.
+    ///
+    /// For a coplanar spin group, operations use an explicit 2x2 spin-1/2
+    /// action supplied through [`BasisActionContext::spin_action`]. The target
+    /// is revalidated against the current lattice, atoms, and moments using
+    /// the `SpinTolerances` stored in its certificate and its canonical plane
+    /// basis; re-detect the target on the current atom order after reordering.
+    pub fn symmetrize_hamiltonian<T, P>(
+        &self,
+        target: &T,
+        representation: &P,
+        parameters: &HamiltonianSymmetrizationParameters,
+    ) -> Result<Self>
+    where
+        T: HamiltonianSymmetrizationTarget<SPIN, R>,
+        P: BasisSymmetryRepresentation<SPIN, R> + Sync,
+    {
+        target.symmetrize(self, representation, parameters)
     }
 
     /// Return a new Model whose Hamiltonian is forced to preserve `target_group`.
@@ -3121,7 +3322,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     /// support blocks, and final residuals are evaluated with Rayon. Matrix
     /// accumulation within each block retains group order, making the result
     /// bitwise independent of the Rayon thread count.
-    pub fn symmetrize_hamiltonian<P>(
+    fn symmetrize_magnetic_hamiltonian<P>(
         &self,
         target_group: &MagneticCrystalSymmetry,
         representation: &P,
@@ -3240,6 +3441,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
                         .resolve(BasisActionContext {
                             model,
                             operation,
+                            spin_action: None,
                             position_tolerance,
                             representation_tolerance: parameters.tolerances.representation,
                         })
@@ -3285,88 +3487,269 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
             Ok(operations_and_actions)
         };
         let operations_and_actions = resolve_actions(self)?;
+        project_with_operations_and_actions(
+            self,
+            &support,
+            operations_and_actions,
+            parameters,
+            position_tolerance,
+            &resolve_actions,
+        )
+    }
+}
 
-        let averaged = symmetrized_support(&support, &operations_and_actions).map_err(|error| {
+impl<R: RMatrixData> Model<true, 3, R> {
+    /// Return a new spinful Model whose Hamiltonian is projected onto a complete
+    /// closed coplanar spin group.
+    ///
+    /// The target may be the full detected `CoplanarSpinGroup` with its spin-only
+    /// anti-unitary partners, a closed unitary subgroup, or another closed
+    /// coplanar subgroup (including zero-translation spin point groups).  It is
+    /// revalidated against the current Model lattice, Atom positions/types and
+    /// optional Cartesian atom moments using the `SpinTolerances` stored in the
+    /// target certificate and the target's canonical plane basis, so a target
+    /// detected after atom reordering must be re-detected from the current atom
+    /// order.  Operations are resolved with the independent O(2) spin action
+    /// supplied by the group; the spatial rotation is used only for the orbital
+    /// basis.  The result is the magnetic Reynolds projection over the target
+    /// operations.  The input Model is never modified.
+    fn symmetrize_coplanar_spin_hamiltonian<P>(
+        &self,
+        target: &CoplanarSpinGroup,
+        representation: &P,
+        parameters: &HamiltonianSymmetrizationParameters,
+    ) -> Result<Self>
+    where
+        P: BasisSymmetryRepresentation<true, R> + Sync,
+    {
+        validate_tolerances(parameters.tolerances)?;
+        let support = validate_hamiltonian(self, parameters.tolerances.hermiticity)?;
+        let moments = atom_magnetic_moments(self).map_err(|error| {
             TbError::TargetMagneticGroupIncompatible {
-                reason: format!("failed to apply the target representation: {error}"),
+                reason: format!("the current Atom moments cannot be analyzed: {error}"),
             }
         })?;
-        if R::HAS_RMATRIX {
-            position_origin(self)?;
-        }
-        let position_support = model_position_support(self);
-        let projected_position = if let Some(position_support) = &position_support {
-            let mut domain = averaged.keys().copied().collect::<BTreeSet<_>>();
-            domain.insert([0; 3]);
-            let projected =
-                project_position_support(self, position_support, &domain, &operations_and_actions)?;
-            Some(projected)
-        } else {
-            None
-        };
-        let mut symmetrized =
-            model_with_hamiltonian_support(self, averaged, projected_position.as_ref())?;
-        synchronize_position_centres(&mut symmetrized, position_tolerance)?;
-        let projected_support =
-            validate_hamiltonian(&symmetrized, parameters.tolerances.hermiticity)?;
-        let operations_and_actions = if R::HAS_RMATRIX {
-            resolve_actions(&symmetrized)?
-        } else {
-            operations_and_actions
-        };
-        let position = model_position_support(&symmetrized);
-        let post_projection_residuals = operations_and_actions
-            .par_iter()
-            .enumerate()
-            .map(|(index, (operation, action))| {
-                hamiltonian_residual(&projected_support, operation, action, parameters.tolerances)
-                    .map_err(|error| TbError::TargetMagneticGroupIncompatible {
-                        reason: format!(
-                            "post-projection check failed for operation {index}: {error}"
-                        ),
-                    })
-            })
-            .collect::<Vec<_>>();
-        for (index, residual) in post_projection_residuals.into_iter().enumerate() {
-            let residual = residual?;
-            if residual.max_absolute > residual.acceptance_threshold {
-                return Err(TbError::TargetMagneticGroupIncompatible {
-                    reason: format!(
-                        "the supplied basis actions are not mutually consistent: post-projection operation {index} has residual {:e} above {:e}",
-                        residual.max_absolute, residual.acceptance_threshold
-                    ),
-                });
+        let crystal = model_crystal(self, Some(&moments)).map_err(|error| {
+            TbError::TargetMagneticGroupIncompatible {
+                reason: format!("the current Atom structure cannot be analyzed: {error}"),
             }
+        })?;
+        let group = cryspglib::spin_group::validate_coplanar_spin_group(
+            &crystal,
+            &moments,
+            target.operations(),
+            target.tolerances(),
+        )
+        .map_err(|error| TbError::TargetMagneticGroupIncompatible {
+            reason: format!(
+                "the supplied coplanar spin-group operations are not compatible with the current Model: {error}"
+            ),
+        })?;
+        let order = group.order();
+        let mut operation_specs = Vec::with_capacity(group.len());
+        for (index, operation) in group.operations().iter().enumerate() {
+            let spatial = CrystalSymmetryOperation {
+                rotation: operation.rotation,
+                translation: operation.translation,
+                time_reversal: operation.kind.is_antiunitary(),
+            };
+            let spin_action =
+                coplanar_spin_action_matrix(order, operation, parameters.tolerances.representation)
+                    .map_err(|error| TbError::TargetMagneticGroupIncompatible {
+                        reason: format!("coplanar spin action {index} cannot be lifted: {error}"),
+                    })?;
+            operation_specs.push((spatial, spin_action));
         }
-        if let Some(position) = &position {
-            let checks = operations_and_actions
+        let position_tolerance = parameters
+            .tolerances
+            .position
+            .unwrap_or(parameters.structural_parameters.symprec);
+        let resolve_actions = |model: &Self| -> Result<Vec<_>> {
+            let resolved = operation_specs
                 .par_iter()
-                .map(|(operation, action)| {
-                    let domain = transformed_support_domain(&projected_support, operation, action)
+                .enumerate()
+                .map(|(index, (operation, spin_action))| {
+                    let basis_action = representation
+                        .resolve(BasisActionContext {
+                            model,
+                            operation,
+                            spin_action: Some(*spin_action),
+                            position_tolerance,
+                            representation_tolerance: parameters.tolerances.representation,
+                        })
+                        .and_then(|basis_action| {
+                            let basis_action = validate_action(
+                                basis_action,
+                                model.nsta(),
+                                parameters.tolerances.representation,
+                            )?;
+                            if representation.validates_orbital_centres() {
+                                validate_action_geometry(
+                                    model,
+                                    operation,
+                                    &basis_action,
+                                    position_tolerance,
+                                    parameters.tolerances.representation,
+                                )?;
+                            }
+                            Ok(basis_action)
+                        })
                         .map_err(|error| TbError::TargetMagneticGroupIncompatible {
                             reason: format!(
-                                "post-projection position support check failed: {error}"
+                                "coplanar spin operation {index} has no compatible localized-basis action: {error}"
                             ),
                         })?;
-                    validate_position_covariance(
-                        &symmetrized,
-                        position,
-                        PositionSource {
-                            operation,
-                            action,
-                            support: position,
-                        },
-                        domain,
-                        position_tolerance,
-                    )
+                    Ok((*operation, basis_action))
                 })
+                .collect::<Vec<Result<_>>>()
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let spin_actions = operation_specs
+                .iter()
+                .map(|(_, spin_action)| *spin_action)
                 .collect::<Vec<_>>();
-            for check in checks {
-                check?;
-            }
-        }
-        Ok(symmetrized)
+            validate_projective_corepresentation_with_spin(
+                model,
+                &resolved,
+                &spin_actions,
+                parameters.tolerances.operation,
+                parameters.tolerances.representation,
+            )
+            .map_err(|error| TbError::TargetMagneticGroupIncompatible {
+                reason: format!(
+                    "coplanar localized basis actions do not form the target corepresentation: {error}"
+                ),
+            })?;
+            Ok(resolved)
+        };
+        let operations_and_actions = resolve_actions(self)?;
+        project_with_operations_and_actions(
+            self,
+            &support,
+            operations_and_actions,
+            parameters,
+            position_tolerance,
+            &resolve_actions,
+        )
     }
+}
+
+impl<const SPIN: bool, R: RMatrixData> HamiltonianSymmetrizationTarget<SPIN, R>
+    for MagneticCrystalSymmetry
+{
+    fn symmetrize<P>(
+        &self,
+        model: &Model<SPIN, 3, R>,
+        representation: &P,
+        parameters: &HamiltonianSymmetrizationParameters,
+    ) -> Result<Model<SPIN, 3, R>>
+    where
+        P: BasisSymmetryRepresentation<SPIN, R> + Sync,
+    {
+        model.symmetrize_magnetic_hamiltonian(self, representation, parameters)
+    }
+}
+
+impl<R: RMatrixData> HamiltonianSymmetrizationTarget<true, R> for CoplanarSpinGroup {
+    fn symmetrize<P>(
+        &self,
+        model: &Model<true, 3, R>,
+        representation: &P,
+        parameters: &HamiltonianSymmetrizationParameters,
+    ) -> Result<Model<true, 3, R>>
+    where
+        P: BasisSymmetryRepresentation<true, R> + Sync,
+    {
+        model.symmetrize_coplanar_spin_hamiltonian(self, representation, parameters)
+    }
+}
+
+fn project_with_operations_and_actions<const SPIN: bool, R: RMatrixData, F>(
+    model: &Model<SPIN, 3, R>,
+    support: &HamiltonianSupport,
+    operations_and_actions: Vec<(CrystalSymmetryOperation, LocalizedBasisAction)>,
+    parameters: &HamiltonianSymmetrizationParameters,
+    position_tolerance: f64,
+    resolve_actions: &F,
+) -> Result<Model<SPIN, 3, R>>
+where
+    F: Fn(&Model<SPIN, 3, R>) -> Result<Vec<(CrystalSymmetryOperation, LocalizedBasisAction)>>,
+{
+    let averaged = symmetrized_support(support, &operations_and_actions).map_err(|error| {
+        TbError::TargetMagneticGroupIncompatible {
+            reason: format!("failed to apply the target representation: {error}"),
+        }
+    })?;
+    if R::HAS_RMATRIX {
+        position_origin(model)?;
+    }
+    let position_support = model_position_support(model);
+    let projected_position = if let Some(position_support) = &position_support {
+        let mut domain = averaged.keys().copied().collect::<BTreeSet<_>>();
+        domain.insert([0; 3]);
+        let projected =
+            project_position_support(model, position_support, &domain, &operations_and_actions)?;
+        Some(projected)
+    } else {
+        None
+    };
+    let mut symmetrized =
+        model_with_hamiltonian_support(model, averaged, projected_position.as_ref())?;
+    synchronize_position_centres(&mut symmetrized, position_tolerance)?;
+    let projected_support = validate_hamiltonian(&symmetrized, parameters.tolerances.hermiticity)?;
+    let operations_and_actions = if R::HAS_RMATRIX {
+        resolve_actions(&symmetrized)?
+    } else {
+        operations_and_actions
+    };
+    let position = model_position_support(&symmetrized);
+    let post_projection_residuals = operations_and_actions
+        .par_iter()
+        .enumerate()
+        .map(|(index, (operation, action))| {
+            hamiltonian_residual(&projected_support, operation, action, parameters.tolerances)
+                .map_err(|error| TbError::TargetMagneticGroupIncompatible {
+                    reason: format!("post-projection check failed for operation {index}: {error}"),
+                })
+        })
+        .collect::<Vec<_>>();
+    for (index, residual) in post_projection_residuals.into_iter().enumerate() {
+        let residual = residual?;
+        if residual.max_absolute > residual.acceptance_threshold {
+            return Err(TbError::TargetMagneticGroupIncompatible {
+                reason: format!(
+                    "the supplied basis actions are not mutually consistent: post-projection operation {index} has residual {:e} above {:e}",
+                    residual.max_absolute, residual.acceptance_threshold
+                ),
+            });
+        }
+    }
+    if let Some(position) = &position {
+        let checks = operations_and_actions
+            .par_iter()
+            .map(|(operation, action)| {
+                let domain = transformed_support_domain(&projected_support, operation, action)
+                    .map_err(|error| TbError::TargetMagneticGroupIncompatible {
+                        reason: format!("post-projection position support check failed: {error}"),
+                    })?;
+                validate_position_covariance(
+                    &symmetrized,
+                    position,
+                    PositionSource {
+                        operation,
+                        action,
+                        support: position,
+                    },
+                    domain,
+                    position_tolerance,
+                )
+            })
+            .collect::<Vec<_>>();
+        for check in checks {
+            check?;
+        }
+    }
+    Ok(symmetrized)
 }
 
 fn identify_surviving_group(
@@ -3552,6 +3935,7 @@ mod tests {
         AtomicOrbitalBasis.resolve(BasisActionContext {
             model,
             operation,
+            spin_action: None,
             position_tolerance: 1e-8,
             representation_tolerance: 1e-8,
         })
@@ -3592,6 +3976,7 @@ mod tests {
                 ScalarSiteBasis.resolve(BasisActionContext {
                     model,
                     operation: &operation,
+                    spin_action: None,
                     position_tolerance,
                     representation_tolerance,
                 })
@@ -3672,6 +4057,7 @@ mod tests {
                 .resolve(BasisActionContext {
                     model: &model,
                     operation: &operation,
+                    spin_action: None,
                     position_tolerance: 1e-8,
                     representation_tolerance: 1e-8,
                 })
@@ -3874,6 +4260,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -3900,6 +4287,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -3965,6 +4353,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -4692,6 +5081,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -4702,6 +5092,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -4731,6 +5122,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -4771,6 +5163,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
@@ -4865,6 +5258,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-5,
                 representation_tolerance: 1e-8,
             })
@@ -5138,6 +5532,7 @@ mod tests {
             .resolve(BasisActionContext {
                 model: &model,
                 operation: &operation,
+                spin_action: None,
                 position_tolerance: 1e-8,
                 representation_tolerance: 1e-8,
             })
