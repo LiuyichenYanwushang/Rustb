@@ -129,6 +129,71 @@ fn atom_shift<const SPIN: bool, R: RMatrixData>(
     })
 }
 
+fn nearest_integer_lattice_shift(
+    displacement: [f64; 3],
+    lattice: &Array2<f64>,
+) -> Option<[isize; 3]> {
+    let rounded = displacement.map(f64::round);
+    if rounded
+        .iter()
+        .any(|value| !value.is_finite() || *value < isize::MIN as f64 || *value > isize::MAX as f64)
+    {
+        return None;
+    }
+    let base = rounded.map(|value| value as isize);
+    let mut best = base;
+    let mut best_norm = {
+        let residual = std::array::from_fn(|axis| displacement[axis] - best[axis] as f64);
+        cartesian_norm(&residual, lattice)
+    };
+    for offset_x in -1..=1_isize {
+        for offset_y in -1..=1_isize {
+            for offset_z in -1..=1_isize {
+                let candidate = [
+                    base[0].checked_add(offset_x)?,
+                    base[1].checked_add(offset_y)?,
+                    base[2].checked_add(offset_z)?,
+                ];
+                let residual =
+                    std::array::from_fn(|axis| displacement[axis] - candidate[axis] as f64);
+                let norm = cartesian_norm(&residual, lattice);
+                if norm < best_norm {
+                    best_norm = norm;
+                    best = candidate;
+                }
+            }
+        }
+    }
+    Some(best)
+}
+
+fn orbital_atom_cell_offset<const SPIN: bool, R: RMatrixData>(
+    model: &Model<SPIN, 3, R>,
+    atom_index: usize,
+    orbital: usize,
+) -> std::result::Result<[isize; 3], BasisRepresentationError> {
+    let atom = &model.atoms[atom_index];
+    let displacement =
+        std::array::from_fn(|axis| model.orb[[orbital, axis]] - atom.position_ref()[axis]);
+    nearest_integer_lattice_shift(displacement, &model.lat).ok_or_else(|| {
+        BasisRepresentationError::Invalid(format!(
+            "orbital {orbital} cell representative overflows isize"
+        ))
+    })
+}
+
+fn rotate_cell_offset(rotation: &[[i32; 3]; 3], offset: [isize; 3]) -> Option<[isize; 3]> {
+    let mut result = [0_isize; 3];
+    for row in 0..3 {
+        let mut value = 0_i128;
+        for column in 0..3 {
+            value += rotation[row][column] as i128 * offset[column] as i128;
+        }
+        result[row] = isize::try_from(value).ok()?;
+    }
+    Some(result)
+}
+
 fn refine_local_action(
     standard: &Array2<Complex64>,
     source_onsite: &Array2<Complex64>,
@@ -240,6 +305,17 @@ impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R>
             .enumerate()
             .map(|(atom_index, _)| projection_matrix_unchecked(model, atom_index))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let site_cell_offsets = model
+            .atoms
+            .iter()
+            .enumerate()
+            .map(|(atom_index, atom)| {
+                atom.orbitals()
+                    .iter()
+                    .map(|orbital| orbital_atom_cell_offset(model, atom_index, orbital.index()))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let origin = find_origin_index(model);
         let mut sectors: BTreeMap<[isize; 3], Array2<Complex64>> = BTreeMap::new();
         let spin_count = if SPIN { 2 } else { 1 };
@@ -275,17 +351,23 @@ impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R>
                     context.representation_tolerance,
                 );
             }
-            let shift = atom_shift(
+            let base_shift = atom_shift(
                 model,
                 context.operation,
                 source_atom,
                 context.position_tolerance,
             )?;
-            let matrix = sectors
-                .entry(shift)
-                .or_insert_with(|| Array2::zeros((model.nsta(), model.nsta())));
+            let source_offsets = &site_cell_offsets[source_atom];
+            let target_offsets = &site_cell_offsets[target_atom];
             for (source_local, source_id) in atom.orbitals().iter().enumerate() {
                 let source_orbital = source_id.index();
+                let rotated_source_offset =
+                    rotate_cell_offset(&context.operation.rotation, source_offsets[source_local])
+                        .ok_or_else(|| {
+                        BasisRepresentationError::Invalid(
+                            "orbital cell shift overflows isize".to_string(),
+                        )
+                    })?;
                 for (target_local, target_id) in
                     model.atoms[target_atom].orbitals().iter().enumerate()
                 {
@@ -294,6 +376,19 @@ impl<const SPIN: bool, R: RMatrixData> BasisSymmetryRepresentation<SPIN, R>
                         continue;
                     }
                     let target_orbital = target_id.index();
+                    let mut shift = [0_isize; 3];
+                    for axis in 0..3 {
+                        let value = base_shift[axis] as i128 + rotated_source_offset[axis] as i128
+                            - target_offsets[target_local][axis] as i128;
+                        shift[axis] = isize::try_from(value).map_err(|_| {
+                            BasisRepresentationError::Invalid(
+                                "orbital cell shift overflows isize".to_string(),
+                            )
+                        })?;
+                    }
+                    let matrix = sectors
+                        .entry(shift)
+                        .or_insert_with(|| Array2::zeros((model.nsta(), model.nsta())));
                     for target_spin in 0..spin_count {
                         for source_spin in 0..spin_count {
                             let spin_coefficient = if SPIN {
@@ -1964,6 +2059,39 @@ mod tests {
                 .iter()
                 .all(|sector| sector.matrix.iter().all(|value| value.norm().is_finite()))
         );
+    }
+
+    #[test]
+    fn center_resolved_basis_tracks_orbital_cell_representatives() {
+        let mut model = displaced_p_model();
+        model.orb[[0, 0]] += 1.0;
+        let group = model
+            .magnetic_crystal_symmetry_from_atoms(&crate::SymmetryParameters::default())
+            .unwrap();
+        let operation = group
+            .operations
+            .iter()
+            .find(|operation| {
+                !operation.time_reversal && operation.rotation == [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+            })
+            .expect("cubic p model has a C4z operation");
+        let action = CenterResolvedBasis::new()
+            .resolve(BasisActionContext {
+                model: &model,
+                operation,
+                spin_action: None,
+                position_tolerance: 1e-6,
+                representation_tolerance: 1e-6,
+            })
+            .unwrap();
+        let action = validate_action(action, model.nsta(), 1e-6).unwrap();
+        let shifts = action
+            .sectors
+            .iter()
+            .map(|sector| sector.shift)
+            .collect::<Vec<_>>();
+        assert!(shifts.contains(&[0, 1, 0]), "shifts: {shifts:?}");
+        assert!(shifts.contains(&[-1, 0, 0]), "shifts: {shifts:?}");
     }
 
     #[test]

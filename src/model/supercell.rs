@@ -13,6 +13,10 @@ use ndarray::*;
 use num_complex::Complex;
 use std::collections::{HashMap, VecDeque};
 
+/// Coordinates within this distance of an integer are snapped to zero when
+/// canonicalizing a supercell, matching the folding used for every image.
+const SUPERCELL_POSITION_SNAP_TOLERANCE: f64 = 1e-10;
+
 // The same integer matrix must define both the real-space lattice and
 // the reciprocal-space folding map. A nearly integer determinant alone is
 // not sufficient to make translations equivalent in the primitive cell.
@@ -98,6 +102,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
                 det: determinant as f64,
             });
         }
+        if (0..DIM)
+            .all(|row| (0..DIM).all(|column| integer_u[row][column] == isize::from(row == column)))
+        {
+            return Ok(self.clone());
+        }
         let cell_count =
             usize::try_from(determinant).map_err(|_| TbError::InvalidSupercellMatrix)?;
         let expected_norb = self
@@ -148,7 +157,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let mut normalized_atom_positions = self.atom_position();
         for mut position in normalized_atom_positions.outer_iter_mut() {
             for component in &mut position {
-                *component -= component.floor();
+                let mut value = *component - component.floor();
+                let nearest = value.round();
+                if (value - nearest).abs() < SUPERCELL_POSITION_SNAP_TOLERANCE {
+                    value = 0.0;
+                }
+                *component = value;
             }
         }
         let mut normalized_orb = self.orb.clone();
@@ -593,7 +607,7 @@ fn fold_supercell_copy(
     u_inverse: &Array2<f64>,
     u_integer: &[Vec<isize>],
 ) -> Result<(Array1<f64>, Vec<isize>)> {
-    const SNAP_TOLERANCE: f64 = 1e-10;
+    const SNAP_TOLERANCE: f64 = SUPERCELL_POSITION_SNAP_TOLERANCE;
     let dim = tau.len();
     if representative.len() != dim
         || u_inverse.dim() != (dim, dim)
@@ -993,6 +1007,26 @@ mod fold_tests {
             }
         }
         sc.validate().unwrap();
+    }
+
+    #[test]
+    fn identity_supercell_snaps_near_integer_atom_and_orbital_centres_together() {
+        let atom = Atom::with_orbitals(
+            array![-1e-16, -1e-16, 0.25],
+            AtomType::Si,
+            [OrbitalId::new(0), OrbitalId::new(1)],
+        );
+        let centres = array![[-5e-5, -4e-6, 0.25], [2e-5, 3e-5, 0.25]];
+        let mut model = Model::<false, 3>::new(Array2::eye(3), centres, Some(vec![atom])).unwrap();
+        model.set_hop(1.0, 0, 1, &array![0, 0, 0], None).unwrap();
+        let identity = model.make_supercell(&Array2::eye(3)).unwrap();
+        assert!(identity.atoms[0].position()[0].abs() < 1e-15);
+        assert!(identity.atoms[0].position()[1].abs() < 1e-15);
+        for (actual, expected) in identity.orb.iter().zip(model.orb.iter()) {
+            assert!((actual - expected).abs() < 1e-15);
+        }
+        assert_eq!(identity.hamR, model.hamR);
+        assert_eq!(identity.ham, model.ham);
     }
 
     #[test]
