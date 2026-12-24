@@ -34,9 +34,29 @@
 //! \frac{O_{ij}B_{ji}}{v_i-v_j}.
 //! ```
 //!
-//! Degeneracy is decided by floating-point precision and the eigenpair residual,
-//! not by a thermal width. Near-degenerate splittings above that numerical
-//! tolerance are left untouched and denominators are never clamped. If an
+//! Degeneracy is decided by floating-point precision, the eigenpair residual,
+//! projection-rounding scale and Hamiltonian subspace mixing, not by a thermal
+//! width. Projection rounding uses the row-ket orbital support of the `P`
+//! eigenvectors contracted with the original `V`/`W` magnitudes (`|C_P| |O|
+//! |C_P|^T`), so exact zero support on `Q` excludes `P`-`Q` and `Q`-`Q` blocks
+//! from the rounding estimate. Residual/gap subspace leakage separately uses a
+//! `P`-`Q`-inclusive coupling scale. For curvature blocks the pre-cancellation
+//! magnitude of `PWP` and the virtual-transition sum is retained so a cancelled
+//! small curvature is not split by projection noise. These tolerances are
+//! heuristic floating-point error estimates, not rigorous perturbation bounds:
+//! strong multi-term cancellation or leakage from an unrelated block can still
+//! exceed them.
+//!
+//! Slope splittings are classified in three ways. A splitting within the
+//! typical rounding scale (support contraction plus projected-block residual)
+//! is trusted equal and diagonalised together. A splitting beyond that scale
+//! but still inside the conservative error estimate (which also includes the
+//! residual/gap leakage term) is numerically undecidable: the per-band APIs and
+//! `cubic_terms_at` return a structured
+//! [`crate::TbError::AmbiguousBandBasis`] error instead of merging the slopes or
+//! resolving them through curvature or tiny denominators. Splittings beyond the
+//! conservative estimate are distinguishable and are left untouched, and
+//! denominators are never clamped. If an
 //! equal-slope subblock still has equal curvature in more than one state, the
 //! individual band labels are ambiguous: the per-band APIs return a structured
 //! [`crate::TbError::AmbiguousBandBasis`] error, while `cubic_terms_at` takes the
@@ -109,6 +129,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// residuals, without a thermal width or denominator clamping. A
     /// same-slope/same-curvature residual multiplet has no unique per-band
     /// labels and returns [`TbError::AmbiguousBandBasis`]. Equal-slope states
+    /// whose splitting lies between the typical rounding scale and the
+    /// conservative error estimate are numerically undecidable and also return
+    /// [`TbError::AmbiguousBandBasis`]; the cubic kernel shares this
+    /// classification. Equal-slope states
     /// split by different curvatures need a third-order effective term for the
     /// first-order expectation gradient when the operator couples those
     /// curvature blocks; in that case they return
@@ -325,7 +349,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// checks finite and Hermitian matrices, and propagates eigensolver and
     /// numerical errors. A same-slope/different-curvature group whose curvature
     /// blocks are coupled by the operator returns
-    /// [`TbError::ThirdOrderEffectiveTermRequired`].
+    /// [`TbError::ThirdOrderEffectiveTermRequired`]. A slope splitting between
+    /// the typical rounding scale and the conservative error estimate is
+    /// numerically undecidable and returns [`TbError::AmbiguousBandBasis`],
+    /// matching the per-band kernel.
     pub(crate) fn cubic_terms_at(
         &self,
         k: ndarray::ArrayView1<'_, f64>,
@@ -351,6 +378,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let (h, v, w) = self.directional_matrices_at(k, &r_cart, &direction);
         validate_directional_matrices(&h, &v, &w, operator, self.nsta())?;
         let analysis = analyze_blocks(&h, &v, &w, operator)?;
+        if let Some(message) = analysis.undecidable_slopes {
+            return Err(TbError::AmbiguousBandBasis {
+                context: "cubic_terms_at",
+                message,
+            });
+        }
         if let Some(message) = analysis.same_v_different_b {
             return Err(TbError::ThirdOrderEffectiveTermRequired {
                 context: "cubic_terms_at",
@@ -457,6 +490,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         let (h, v, w) = self.directional_matrices_at(k, r_cart, direction);
         validate_directional_matrices(&h, &v, &w, operator, self.nsta())?;
         let analysis = analyze_blocks(&h, &v, &w, operator)?;
+        if let Some(message) = analysis.undecidable_slopes {
+            return Err(TbError::AmbiguousBandBasis {
+                context: "band_derivatives_projected",
+                message,
+            });
+        }
         if let Some(message) = analysis.residual_ambiguities.into_iter().next() {
             return Err(TbError::AmbiguousBandBasis {
                 context: "band_derivatives_projected",
@@ -591,6 +630,7 @@ struct PointDerivatives {
 struct BlockAnalysis {
     per_band: PointDerivatives,
     residual_ambiguities: Vec<String>,
+    undecidable_slopes: Option<String>,
     same_v_different_b: Option<String>,
     cubic_rows: Vec<[f64; 4]>,
 }
@@ -794,6 +834,95 @@ fn numerical_tolerance(scale: f64, size: usize, residual: f64) -> f64 {
     EPS_FACTOR * f64::EPSILON * (size.max(1) as f64) * scale.abs() + RESIDUAL_FACTOR * residual
 }
 
+/// Local band-basis magnitude including `P`-`Q` couplings.
+///
+/// Used only for the dimensionless residual/gap subspace-leakage term, where
+/// `P`-`Q` coupling can mix into `P`; it is never used as the projection-rounding
+/// scale, so exact zero `Q`-support cannot inflate the rounding tolerance.
+fn local_projection_scale(matrix: &Array2<Complex64>, start: usize, end: usize) -> f64 {
+    let nsta = matrix.nrows();
+    let mut scale = 0.0_f64;
+    for band in start..end {
+        for other in 0..nsta {
+            scale = scale.max(matrix[[band, other]].norm());
+            scale = scale.max(matrix[[other, band]].norm());
+        }
+    }
+    scale
+}
+
+/// Magnitude of the original-operator terms actually entering a `P`-`P`
+/// contraction via row-ket orbital support.
+///
+/// `support[i, j]` is `|C[start + i, j]|` for the row kets `C`. The result is
+/// the maximum entry of `support * |O| * support^T` (two ordinary matrix
+/// products, never a fourth-order loop). When the `P` eigenvectors have exact
+/// zero support on `Q`, `P`-`Q` and `Q`-`Q` operator blocks contribute exactly
+/// zero. This is a conservative absolute-contraction bound and is used only
+/// for projection rounding, not for residual/gap leakage.
+fn supported_projection_scale(support: &Array2<f64>, operator_magnitude: &Array2<f64>) -> f64 {
+    let weighted = support.dot(operator_magnitude);
+    let contracted = weighted.dot(&support.t());
+    let mut scale = 0.0_f64;
+    for &value in contracted.iter() {
+        if !value.is_finite() {
+            return f64::NAN;
+        }
+        if value > scale {
+            scale = value;
+        }
+    }
+    scale
+}
+
+/// Heuristic same-dimension error tolerance for a projected multiplet block.
+///
+/// `rounding_scale` and `leakage_scale` have the physical units of the projected
+/// entries (velocity for `A`, curvature for `B`). `rounding_scale` comes from
+/// the original-operator support contraction; `leakage_scale` includes `P`-`Q`
+/// coupling and is multiplied only by the dimensionless `subspace_mixing`
+/// (Hamiltonian eigenpair residual divided by the outside energy gap).
+/// `residual` is the Hermitian eigensolver residual of the projected block in
+/// the same units. The result combines rounding, block residual and leakage.
+///
+/// This is an error *estimate*, not a rigorous perturbation bound. It uses the
+/// supplied absolute-value support contraction rather than a global operator
+/// norm, so multi-term cancellation or eigenvector leakage from an unrelated
+/// block can still exceed the estimate. The rounding factor is tighter than the
+/// energy-group tolerance because the support contraction already sums absolute
+/// contraction terms; this avoids blindly merging splittings under strong
+/// cancellation. This conservative estimate is the upper end of the
+/// undecidable-slope interval; [`projected_trusted_tolerance`] is its tighter
+/// typical-rounding lower end.
+fn projected_error_tolerance(
+    rounding_scale: f64,
+    leakage_scale: f64,
+    size: usize,
+    residual: f64,
+    subspace_mixing: f64,
+) -> f64 {
+    const ROUNDING_EPS_FACTOR: f64 = 2.0;
+    const RESIDUAL_FACTOR: f64 = 8.0;
+    ROUNDING_EPS_FACTOR * f64::EPSILON * (size.max(1) as f64) * rounding_scale.abs()
+        + RESIDUAL_FACTOR * residual.abs()
+        + RESIDUAL_FACTOR * subspace_mixing.abs() * leakage_scale.abs()
+}
+
+/// Typical (non-conservative) rounding tolerance for projected multiplet values.
+///
+/// This combines one rounding accumulation over the support-contracted operator
+/// scale with the projected-block eigensolver residual. It omits the
+/// residual/gap leakage term and the extra conservative rounding factor used by
+/// [`projected_error_tolerance`]. Values within this scale are trusted equal;
+/// splittings above it but within the conservative estimate are numerically
+/// undecidable.
+fn projected_trusted_tolerance(rounding_scale: f64, size: usize, residual: f64) -> f64 {
+    const TYPICAL_ROUNDING_EPS_FACTOR: f64 = 1.0;
+    const RESIDUAL_FACTOR: f64 = 8.0;
+    TYPICAL_ROUNDING_EPS_FACTOR * f64::EPSILON * (size.max(1) as f64) * rounding_scale.abs()
+        + RESIDUAL_FACTOR * residual.abs()
+}
+
 fn group_sorted_values(values: &Array1<f64>, tolerance: f64) -> Vec<(usize, usize)> {
     let mut groups = Vec::new();
     if values.is_empty() {
@@ -868,6 +997,9 @@ fn analyze_blocks(
     } = hermitian_eigensystem(h)?;
     let energy_tol = numerical_tolerance(scale, nsta, residual);
     let energy_groups = group_sorted_values(&energies, energy_tol);
+    let has_multiplet = energy_groups.iter().any(|&(start, end)| end - start > 1);
+    let v_magnitude = has_multiplet.then(|| v.mapv(|value| value.norm()));
+    let w_magnitude = has_multiplet.then(|| w.mapv(|value| value.norm()));
     let v_band = transform_basis(&vectors, v);
     let w_band = transform_basis(&vectors, w);
     let o_band = transform_basis(&vectors, operator);
@@ -883,6 +1015,7 @@ fn analyze_blocks(
     let mut out_expectation = Array1::<f64>::zeros(nsta);
     let mut out_expectation_gradient = Array1::<f64>::zeros(nsta);
     let mut residual_ambiguities = Vec::new();
+    let mut undecidable_slopes: Option<String> = None;
     let mut same_v_different_b: Option<String> = None;
     let mut cubic_rows = Vec::new();
     for (start, end) in energy_groups {
@@ -894,16 +1027,51 @@ fn analyze_blocks(
                 gap = gap.min((e0 - energies[q]).abs());
             }
         }
+        let subspace_mixing = if gap.is_finite() { residual / gap } else { 0.0 };
+        if !subspace_mixing.is_finite() {
+            return Err(TbError::InvalidBandDerivativeParameter {
+                parameter: "derivative",
+                message: "nonfinite subspace error estimate for projected band derivatives".into(),
+            });
+        }
+        // Single-state groups have no slope or curvature partition to make, so
+        // skip the support contraction and error-scale scans entirely.
+        let (v_rounding_scale, w_rounding_scale, v_leakage_scale, w_leakage_scale) = if m > 1 {
+            let support =
+                Array2::from_shape_fn((m, nsta), |(i, basis)| vectors[[start + i, basis]].norm());
+            let v_mag = v_magnitude.as_ref().expect("multiplet velocity magnitude");
+            let w_mag = w_magnitude.as_ref().expect("multiplet curvature magnitude");
+            (
+                supported_projection_scale(&support, v_mag),
+                supported_projection_scale(&support, w_mag),
+                local_projection_scale(&v_band, start, end),
+                local_projection_scale(&w_band, start, end),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        if !v_rounding_scale.is_finite()
+            || !w_rounding_scale.is_finite()
+            || !v_leakage_scale.is_finite()
+            || !w_leakage_scale.is_finite()
+        {
+            return Err(TbError::InvalidBandDerivativeParameter {
+                parameter: "derivative",
+                message: "nonfinite projected error scale for band derivatives".into(),
+            });
+        }
         let a = v_band.slice(s![start..end, start..end]).to_owned();
         let w_p = w_band.slice(s![start..end, start..end]).to_owned();
         let o_p = o_band.slice(s![start..end, start..end]).to_owned();
         let mut b_p = w_p;
         let mut d_p = Array2::<Complex64>::zeros((m, m));
+        let mut curvature_pre_scale = 0.0_f64;
         for i in 0..m {
             let gi = start + i;
             for j in 0..m {
                 let gj = start + j;
                 let mut b_value = b_p[[i, j]];
+                let mut b_cancellation = if m > 1 { b_value.norm() } else { 0.0 };
                 let mut d_value = Complex64::new(0.0, 0.0);
                 for q in 0..nsta {
                     if q >= start && q < end {
@@ -921,15 +1089,38 @@ fn analyze_blocks(
                     let r = Complex64::new(inv, 0.0);
                     let v_iq = v_band[[gi, q]];
                     let v_qj = v_band[[q, gj]];
-                    b_value += Complex64::new(2.0, 0.0) * v_iq * v_qj * r;
+                    let virtual_term = Complex64::new(2.0, 0.0) * v_iq * v_qj * r;
+                    b_value += virtual_term;
+                    if m > 1 {
+                        b_cancellation += virtual_term.norm();
+                    }
                     let o_iq = o_band[[gi, q]];
                     let o_qj = o_band[[q, gj]];
                     d_value += (o_iq * v_qj + v_iq * o_qj) * r;
                 }
                 b_p[[i, j]] = b_value;
+                if m > 1 {
+                    if !b_cancellation.is_finite() {
+                        return Err(TbError::InvalidBandDerivativeParameter {
+                            parameter: "derivative",
+                            message: "nonfinite curvature pre-cancellation error scale".into(),
+                        });
+                    }
+                    curvature_pre_scale = curvature_pre_scale.max(b_cancellation);
+                }
                 d_p[[i, j]] = d_value;
             }
         }
+        let curvature_rounding_scale = if m > 1 {
+            curvature_pre_scale.max(w_rounding_scale)
+        } else {
+            0.0
+        };
+        let curvature_leakage_scale = if m > 1 {
+            curvature_rounding_scale.max(w_leakage_scale)
+        } else {
+            0.0
+        };
         if !matrix_is_finite(&a)
             || !matrix_is_finite(&b_p)
             || !matrix_is_finite(&d_p)
@@ -946,8 +1137,44 @@ fn analyze_blocks(
             scale: a_scale,
             residual: a_residual,
         } = hermitian_eigensystem(&a)?;
-        let a_tol = numerical_tolerance(a_scale, m, a_residual);
-        let slope_groups = group_sorted_values(&slopes, a_tol);
+        let (trusted_slope_tol, a_tol) = if m > 1 {
+            let slope_rounding_scale = v_rounding_scale.max(a_scale);
+            let slope_leakage_scale = slope_rounding_scale.max(v_leakage_scale);
+            let trusted = projected_trusted_tolerance(slope_rounding_scale, nsta, a_residual);
+            let conservative = projected_error_tolerance(
+                slope_rounding_scale,
+                slope_leakage_scale,
+                nsta,
+                a_residual,
+                subspace_mixing,
+            );
+            if !trusted.is_finite() || !conservative.is_finite() {
+                return Err(TbError::InvalidBandDerivativeParameter {
+                    parameter: "derivative",
+                    message: "nonfinite slope error tolerance for projected band derivatives"
+                        .into(),
+                });
+            }
+            (trusted, conservative)
+        } else {
+            (0.0, 0.0)
+        };
+        let mut slope_groups = Vec::new();
+        for (gs, ge) in group_sorted_values(&slopes, a_tol) {
+            let span = slopes[ge - 1] - slopes[gs];
+            if span > trusted_slope_tol {
+                undecidable_slopes = Some(format!(
+                    "multiplet at E={e0:e} has a slope split of {span:.6e} between {:.6e} and {:.6e}, beyond the trusted rounding tolerance {trusted_slope_tol:.3e} but within the conservative error estimate {a_tol:.3e}; the slope partition is numerically undecidable",
+                    slopes[gs],
+                    slopes[ge - 1]
+                ));
+                break;
+            }
+            slope_groups.push((gs, ge));
+        }
+        if undecidable_slopes.is_some() {
+            break;
+        }
         let b_a = transform_basis(&u_a, &b_p);
         let o_a = transform_basis(&u_a, &o_p);
         let d_a = transform_basis(&u_a, &d_p);
@@ -975,7 +1202,28 @@ fn analyze_blocks(
                 scale: b_scale,
                 residual: b_residual,
             } = hermitian_eigensystem(&b_sub)?;
-            let b_tol = numerical_tolerance(b_scale, s, b_residual);
+            let b_tol = if s > 1 {
+                let curvature_scale = curvature_rounding_scale.max(b_scale);
+                let leakage_scale = curvature_leakage_scale.max(b_scale);
+                let tolerance = projected_error_tolerance(
+                    curvature_scale,
+                    leakage_scale,
+                    nsta,
+                    b_residual,
+                    subspace_mixing,
+                );
+                if !tolerance.is_finite() {
+                    return Err(TbError::InvalidBandDerivativeParameter {
+                        parameter: "derivative",
+                        message:
+                            "nonfinite curvature error tolerance for projected band derivatives"
+                                .into(),
+                    });
+                }
+                tolerance
+            } else {
+                0.0
+            };
             let b_groups = group_sorted_values(&b_values, b_tol);
             for (bs, be) in &b_groups {
                 if *be - *bs > 1 {
@@ -1123,6 +1371,7 @@ fn analyze_blocks(
             expectation_gradient: out_expectation_gradient,
         },
         residual_ambiguities,
+        undecidable_slopes,
         same_v_different_b,
         cubic_rows,
     })

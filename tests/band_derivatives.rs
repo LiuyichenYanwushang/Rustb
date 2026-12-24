@@ -50,14 +50,59 @@ fn sigma_z_operator() -> Array2<Complex64> {
     ]
 }
 
-/// `H(q) = sin(q) σx`.
-fn q_sigma_x_model() -> Model<false, 2> {
+/// `H(q) = amplitude * sin(q) σx`.
+fn q_sigma_x_model_with_amplitude(amplitude: f64) -> Model<false, 2> {
     let mut model = Model::<false, 2>::new(oblique_lattice(), zero_centres(), None).unwrap();
     model
-        .add_hop(Complex64::new(0.0, -0.5), 0, 1, &array![1, 0], None)
+        .add_hop(
+            Complex64::new(0.0, -0.5 * amplitude),
+            0,
+            1,
+            &array![1, 0],
+            None,
+        )
         .unwrap();
     model
-        .add_hop(Complex64::new(0.0, 0.5), 0, 1, &array![-1, 0], None)
+        .add_hop(
+            Complex64::new(0.0, 0.5 * amplitude),
+            0,
+            1,
+            &array![-1, 0],
+            None,
+        )
+        .unwrap();
+    model.validate().unwrap();
+    model
+}
+
+/// `H(q) = sin(q) σx`.
+fn q_sigma_x_model() -> Model<false, 2> {
+    q_sigma_x_model_with_amplitude(1.0)
+}
+
+/// `H(q) = amplitude * (1 - cos(q)) σz`.
+fn q_squared_sigma_z_model_with_amplitude(amplitude: f64) -> Model<false, 2> {
+    let mut model = Model::<false, 2>::new(oblique_lattice(), zero_centres(), None).unwrap();
+    model
+        .set_onsite(&array![amplitude, -amplitude], None)
+        .unwrap();
+    model
+        .add_hop(
+            Complex64::new(-0.5 * amplitude, 0.0),
+            0,
+            0,
+            &array![1, 0],
+            None,
+        )
+        .unwrap();
+    model
+        .add_hop(
+            Complex64::new(0.5 * amplitude, 0.0),
+            1,
+            1,
+            &array![1, 0],
+            None,
+        )
         .unwrap();
     model.validate().unwrap();
     model
@@ -65,16 +110,7 @@ fn q_sigma_x_model() -> Model<false, 2> {
 
 /// `H(q) = (1 - cos(q)) σz`.
 fn q_squared_sigma_z_model() -> Model<false, 2> {
-    let mut model = Model::<false, 2>::new(oblique_lattice(), zero_centres(), None).unwrap();
-    model.set_onsite(&array![1.0, -1.0], None).unwrap();
-    model
-        .add_hop(Complex64::new(-0.5, 0.0), 0, 0, &array![1, 0], None)
-        .unwrap();
-    model
-        .add_hop(Complex64::new(0.5, 0.0), 1, 1, &array![1, 0], None)
-        .unwrap();
-    model.validate().unwrap();
-    model
+    q_squared_sigma_z_model_with_amplitude(1.0)
 }
 
 /// `H(q) = sin(q) σz + λ (1 - cos(q)) σx`.
@@ -184,6 +220,124 @@ fn oblique_complex_has_rmatrix_model() -> Model<false, 2, HasRMatrix> {
     ));
     model.validate().unwrap();
     model
+}
+
+type FourByFour = [[f64; 4]; 4];
+
+const FOUR_STATE_H0_PHYS: FourByFour = [
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 2.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 4.0],
+];
+
+const FOUR_STATE_H0_ROT: FourByFour = [
+    [1.0, -1.0, 0.0, 0.0],
+    [-1.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 2.0, -2.0],
+    [0.0, 0.0, -2.0, 2.0],
+];
+
+const FOUR_STATE_V_PHYS: FourByFour = [
+    [0.0, 0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0, 0.0],
+];
+
+const FOUR_STATE_V_ROT: FourByFour = [
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, -1.0],
+    [1.0, 0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0, -1.0],
+];
+
+/// Build the four-state probe `H(k) = H0 + V sin(2πk) + W (1 - cos(2πk))`.
+fn four_state_model(h0: &FourByFour, v: &FourByFour, w: &FourByFour) -> Model<true, 1> {
+    let mut model = Model::<true, 1>::new(array![[1.0]], array![[0.0], [0.0]], None).unwrap();
+    for i in 0..4 {
+        for j in i..4 {
+            model
+                .add_element(
+                    Complex64::new(h0[i][j] + w[i][j], 0.0),
+                    i,
+                    j,
+                    &array![0isize],
+                )
+                .unwrap();
+        }
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            model
+                .add_element(
+                    Complex64::new(-0.5 * w[i][j], -0.5 * v[i][j]),
+                    i,
+                    j,
+                    &array![1isize],
+                )
+                .unwrap();
+        }
+    }
+    model.validate().unwrap();
+    model
+}
+
+fn four_state_models(v_scale: f64, w_phys: &FourByFour, w_rot: &FourByFour) -> [Model<true, 1>; 2] {
+    let v_phys = FOUR_STATE_V_PHYS.map(|row| row.map(|value| value * v_scale));
+    let v_rot = FOUR_STATE_V_ROT.map(|row| row.map(|value| value * v_scale));
+    [
+        four_state_model(&FOUR_STATE_H0_PHYS, &v_phys, w_phys),
+        four_state_model(&FOUR_STATE_H0_ROT, &v_rot, w_rot),
+    ]
+}
+
+/// Same block rotation on states (0, 1) and (2, 3), so it commutes with S_z.
+fn four_state_block_rotation(theta: f64) -> FourByFour {
+    let mut u = [[0.0_f64; 4]; 4];
+    let (s, c) = theta.sin_cos();
+    u[0][0] = c;
+    u[0][1] = s;
+    u[1][0] = -s;
+    u[1][1] = c;
+    u[2][2] = c;
+    u[2][3] = s;
+    u[3][2] = -s;
+    u[3][3] = c;
+    u
+}
+
+fn four_state_transform(u: &FourByFour, matrix: &FourByFour) -> FourByFour {
+    let mut out = [[0.0_f64; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            for k in 0..4 {
+                for l in 0..4 {
+                    out[i][j] += u[i][k] * matrix[k][l] * u[j][l];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `S_z/ħ = σ_z/2` in the spin-major state order.
+fn four_state_spin_z_operator() -> Array2<Complex64> {
+    Array2::from_shape_fn((4, 4), |(i, j)| {
+        if i == j {
+            Complex64::new(if i < 2 { 0.5 } else { -0.5 }, 0.0)
+        } else {
+            Complex64::new(0.0, 0.0)
+        }
+    })
+}
+
+fn gamma_cubic_parameters() -> Parameters<1> {
+    Parameters {
+        conditions: Conditions::fixed(300.0, 0.0, 0.0),
+        kmesh: [1],
+        integration: Integration::Direct,
+    }
 }
 
 fn f64_values<'a>(values: impl Iterator<Item = &'a f64>) -> Vec<f64> {
@@ -1081,6 +1235,327 @@ fn has_rmatrix_does_not_perturb_lattice_gauge_derivatives() {
             ),
             1e-12,
             "HasRMatrix expectation_gradient",
+        );
+    }
+}
+
+#[test]
+fn four_state_basis_change_preserves_derivatives_and_cubic_gamma() {
+    let w_phys: FourByFour = [
+        [3.5, 0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.5, 0.0, 6.5, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+    let w_rot: FourByFour = [
+        [1.75, 1.75, 0.25, 0.25],
+        [1.75, 1.75, 0.25, 0.25],
+        [0.25, 0.25, 3.25, 3.25],
+        [0.25, 0.25, 3.25, 3.25],
+    ];
+    let models = four_state_models(1.0, &w_phys, &w_rot);
+    let spin_z = four_state_spin_z_operator();
+    let params = gamma_cubic_parameters();
+    let gamma = array![0.0];
+    for (label, model) in ["physical", "Hadamard-rotated"].into_iter().zip(models) {
+        let result = model
+            .band_derivatives_projected(at(&gamma.view()), [1.0], &spin_z)
+            .unwrap();
+        assert_close(
+            &f64_values(result.energies.iter()),
+            &[0.0, 0.0, 2.0, 4.0],
+            ANALYTIC_TOL,
+            &format!("{label} energies"),
+        );
+        assert_close(
+            &f64_values(result.velocity.iter()),
+            &[0.0; 4],
+            ANALYTIC_TOL,
+            &format!("{label} velocity"),
+        );
+        assert_close(
+            &f64_values(result.curvature.iter()),
+            &[3.0, 5.0, 1.0, 1.0],
+            ANALYTIC_TOL,
+            &format!("{label} curvature"),
+        );
+        assert_close(
+            &f64_values(result.expectation.iter()),
+            &[0.5, -0.5, 0.5, -0.5],
+            ANALYTIC_TOL,
+            &format!("{label} spin expectation"),
+        );
+        assert_close(
+            &f64_values(result.expectation_gradient.iter()),
+            &[0.0; 4],
+            ANALYTIC_TOL,
+            &format!("{label} spin expectation gradient"),
+        );
+        let cubic = model
+            .edelstein_cubic(&params, [1.0], SpinDirection::Z, None)
+            .unwrap();
+        assert_close(
+            &f64_values(cubic.response.iter()),
+            &[0.0],
+            ANALYTIC_TOL,
+            &format!("{label} cubic Edelstein at Gamma"),
+        );
+    }
+}
+
+#[test]
+fn resolvable_tiny_slope_and_curvature_splittings_are_not_erased() {
+    const TINY: f64 = 1e-8;
+    let k0 = array![0.0, 0.0];
+    let sigma_x = sigma_x_operator();
+    let sigma_z = sigma_z_operator();
+
+    let tiny_slope = q_sigma_x_model_with_amplitude(TINY);
+    let slope = tiny_slope
+        .band_derivatives_projected(at(&k0.view()), [1.0, 0.0], &sigma_x)
+        .unwrap();
+    let velocity = f64_values(slope.velocity.iter());
+    assert!(
+        (velocity[0] + TINY).abs() <= 1e-4 * TINY && (velocity[1] - TINY).abs() <= 1e-4 * TINY,
+        "tiny slope splitting must be resolved, got {velocity:?}"
+    );
+    assert!(
+        slope
+            .curvature
+            .iter()
+            .all(|value| value.abs() <= 1e-4 * TINY),
+        "slope-split model curvature should vanish, got {:?}",
+        slope.curvature
+    );
+
+    let tiny_curvature = q_squared_sigma_z_model_with_amplitude(TINY);
+    let curvature_result = tiny_curvature
+        .band_derivatives_projected(at(&k0.view()), [1.0, 0.0], &sigma_z)
+        .unwrap();
+    let curvature = f64_values(curvature_result.curvature.iter());
+    assert!(
+        (curvature[0] + TINY).abs() <= 1e-4 * TINY && (curvature[1] - TINY).abs() <= 1e-4 * TINY,
+        "tiny curvature splitting must be resolved, got {curvature:?}"
+    );
+    assert!(
+        curvature_result
+            .velocity
+            .iter()
+            .all(|value| value.abs() <= 1e-4 * TINY),
+        "equal-slope model velocity should vanish, got {:?}",
+        curvature_result.velocity
+    );
+
+    // A huge, decoupled remote block must not inflate the error scale used
+    // inside the degenerate P doublet and merge these smaller splittings.
+    const REMOTE_SCALE: f64 = 1e6;
+    const TINY_SPLIT: f64 = 1e-9;
+    let gamma = array![0.0];
+    let identity = Array2::<Complex64>::eye(4);
+    let zero: FourByFour = [[0.0; 4]; 4];
+
+    let mut v_slope = [[0.0; 4]; 4];
+    v_slope[0][2] = TINY_SPLIT;
+    v_slope[2][0] = TINY_SPLIT;
+    v_slope[1][1] = REMOTE_SCALE;
+    v_slope[3][3] = REMOTE_SCALE;
+    let remote_slope = four_state_model(&FOUR_STATE_H0_PHYS, &v_slope, &zero);
+    let slope_result = remote_slope
+        .band_derivatives_projected(at(&gamma.view()), [1.0], &identity)
+        .unwrap();
+    let remote_velocity = f64_values(slope_result.velocity.iter());
+    assert!(
+        (remote_velocity[0] + TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT
+            && (remote_velocity[1] - TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT,
+        "remote block must not erase tiny P slope splitting, got {remote_velocity:?}"
+    );
+
+    let mut w_curvature = [[0.0; 4]; 4];
+    w_curvature[0][2] = TINY_SPLIT;
+    w_curvature[2][0] = TINY_SPLIT;
+    w_curvature[1][1] = REMOTE_SCALE;
+    w_curvature[3][3] = REMOTE_SCALE;
+    let remote_curvature = four_state_model(&FOUR_STATE_H0_PHYS, &zero, &w_curvature);
+    let curvature_result = remote_curvature
+        .band_derivatives_projected(at(&gamma.view()), [1.0], &identity)
+        .unwrap();
+    let remote_curvature_values = f64_values(curvature_result.curvature.iter());
+    assert!(
+        (remote_curvature_values[0] + TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT
+            && (remote_curvature_values[1] - TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT,
+        "remote block must not erase tiny P curvature splitting, got {remote_curvature_values:?}"
+    );
+
+    // Strong P-Q coupling must not inflate the P rounding scale and merge the
+    // tiny P-P splitting. With V_PQ = 1e6 and V_PP = 1e-9 σx, PVP has slopes
+    // ±1e-9; W_PQ = 1e6 with V = 0 leaves the real P curvature PWP = ±1e-9.
+    let mut v_coupled = [[0.0; 4]; 4];
+    v_coupled[0][1] = REMOTE_SCALE;
+    v_coupled[1][0] = REMOTE_SCALE;
+    v_coupled[2][3] = REMOTE_SCALE;
+    v_coupled[3][2] = REMOTE_SCALE;
+    v_coupled[0][2] = TINY_SPLIT;
+    v_coupled[2][0] = TINY_SPLIT;
+    let coupled_slope_model = four_state_model(&FOUR_STATE_H0_PHYS, &v_coupled, &zero);
+    let coupled_slope = coupled_slope_model
+        .band_derivatives_projected(at(&gamma.view()), [1.0], &identity)
+        .unwrap();
+    let coupled_velocity = f64_values(coupled_slope.velocity.iter());
+    assert!(
+        (coupled_velocity[0] + TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT
+            && (coupled_velocity[1] - TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT,
+        "strong P-Q coupling must not erase tiny P slope splitting, got {coupled_velocity:?}"
+    );
+
+    let mut w_coupled = [[0.0; 4]; 4];
+    w_coupled[0][1] = REMOTE_SCALE;
+    w_coupled[1][0] = REMOTE_SCALE;
+    w_coupled[2][3] = REMOTE_SCALE;
+    w_coupled[3][2] = REMOTE_SCALE;
+    w_coupled[0][2] = TINY_SPLIT;
+    w_coupled[2][0] = TINY_SPLIT;
+    let coupled_curvature_model = four_state_model(&FOUR_STATE_H0_PHYS, &zero, &w_coupled);
+    let coupled_curvature = coupled_curvature_model
+        .band_derivatives_projected(at(&gamma.view()), [1.0], &identity)
+        .unwrap();
+    let coupled_curvature_values = f64_values(coupled_curvature.curvature.iter());
+    assert!(
+        (coupled_curvature_values[0] + TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT
+            && (coupled_curvature_values[1] - TINY_SPLIT).abs() <= 1e-4 * TINY_SPLIT,
+        "strong P-Q coupling must not erase tiny P curvature splitting, got {coupled_curvature_values:?}"
+    );
+    assert!(
+        coupled_curvature
+            .velocity
+            .iter()
+            .all(|value| value.abs() <= 1e-4 * TINY_SPLIT),
+        "V = 0 strong P-Q curvature model velocity should vanish, got {:?}",
+        coupled_curvature.velocity
+    );
+}
+
+#[test]
+fn rotated_strong_pq_slope_split_is_not_silently_merged() {
+    const TINY_SPLIT: f64 = 1e-9;
+    const STRONG: f64 = 1e6;
+    let zero = [[0.0_f64; 4]; 4];
+    let mut v = zero;
+    v[0][1] = STRONG;
+    v[1][0] = STRONG;
+    v[2][3] = STRONG;
+    v[3][2] = STRONG;
+    v[0][2] = TINY_SPLIT;
+    v[2][0] = TINY_SPLIT;
+    let gamma = array![0.0];
+    let spin_z = four_state_spin_z_operator();
+    let params = gamma_cubic_parameters();
+    for theta in [0.01_f64, 0.9272952180016122] {
+        let u = four_state_block_rotation(theta);
+        let model = four_state_model(
+            &four_state_transform(&u, &FOUR_STATE_H0_PHYS),
+            &four_state_transform(&u, &v),
+            &zero,
+        );
+        let derivative_error = model
+            .band_derivatives_projected(at(&gamma.view()), [1.0], &spin_z)
+            .unwrap_err();
+        assert!(
+            matches!(
+                derivative_error,
+                TbError::AmbiguousBandBasis {
+                    context: "band_derivatives_projected",
+                    ..
+                }
+            ),
+            "theta={theta}: rotated strong-PQ slope split must be reported as numerically undecidable, got {derivative_error:?}"
+        );
+        let cubic_error = model
+            .edelstein_cubic(&params, [1.0], SpinDirection::Z, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                cubic_error,
+                TbError::AmbiguousBandBasis {
+                    context: "cubic_terms_at",
+                    ..
+                }
+            ),
+            "theta={theta}: cubic kernel must share the slope-ambiguity error, got {cubic_error:?}"
+        );
+    }
+}
+
+#[test]
+fn cancelled_curvature_reports_per_band_ambiguity_and_zero_cubic_gamma() {
+    const COUPLING: f64 = 1024.0;
+    let squared = COUPLING * COUPLING;
+    // V = COUPLING * V_phys and W_PP = -2 P V R V P, so B_PP cancels to
+    // zero against a pre-cancellation magnitude of order COUPLING^2.
+    let w_phys: FourByFour = [
+        [0.5 * squared, 0.0, 0.5 * squared, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.5 * squared, 0.0, 1.5 * squared, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+    let w_rot: FourByFour = [
+        [
+            0.25 * squared,
+            0.25 * squared,
+            0.25 * squared,
+            0.25 * squared,
+        ],
+        [
+            0.25 * squared,
+            0.25 * squared,
+            0.25 * squared,
+            0.25 * squared,
+        ],
+        [
+            0.25 * squared,
+            0.25 * squared,
+            0.75 * squared,
+            0.75 * squared,
+        ],
+        [
+            0.25 * squared,
+            0.25 * squared,
+            0.75 * squared,
+            0.75 * squared,
+        ],
+    ];
+    let models = four_state_models(COUPLING, &w_phys, &w_rot);
+    let spin_z = four_state_spin_z_operator();
+    let params = gamma_cubic_parameters();
+    let gamma = array![0.0];
+    for (label, model) in ["physical", "Hadamard-rotated"].into_iter().zip(models) {
+        let energies = model.energies(at(&gamma.view())).unwrap();
+        assert_close(
+            &f64_values(energies.iter()),
+            &[0.0, 0.0, 2.0, 4.0],
+            ANALYTIC_TOL,
+            &format!("{label} cancellation energies"),
+        );
+        let error = model
+            .band_derivatives_projected(at(&gamma.view()), [1.0], &spin_z)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TbError::AmbiguousBandBasis {
+                    context: "band_derivatives_projected",
+                    ..
+                }
+            ),
+            "{label}: cancelled curvature must leave per-band labels ambiguous, got {error:?}"
+        );
+        let cubic = model
+            .edelstein_cubic(&params, [1.0], SpinDirection::Z, None)
+            .unwrap();
+        assert_close(
+            &f64_values(cubic.response.iter()),
+            &[0.0],
+            ANALYTIC_TOL,
+            &format!("{label} cancelled-curvature cubic response"),
         );
     }
 }

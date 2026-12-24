@@ -72,7 +72,10 @@ use cryspglib::irrep::magnetic_summary::{
 };
 use cryspglib::irrep::query::{format_character_table, irreps_of, kpoints_of};
 use cryspglib::irrep::types::generated_data::SG_DATA_HALL;
-use cryspglib::spin_group::{CoplanarSpinGroup, SpinTolerances, detect_coplanar_spin_group};
+use cryspglib::spin_group::{
+    CoplanarSpinGroup, CoplanarSpinSpaceGroup, SpinTolerances, detect_coplanar_spin_group,
+    detect_coplanar_spin_space_group,
+};
 use ndarray::{Array1, Array2};
 use ndarray_linalg::Determinant;
 use std::collections::BTreeMap;
@@ -531,6 +534,47 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
         }
         let crystal = model_crystal(self, Some(moments))?;
         Ok(detect_coplanar_spin_group(&crystal, moments, tolerances)?)
+    }
+
+    /// Detect a coplanar spin-space group from the Cartesian moments stored on
+    /// [`crate::Atom`].
+    ///
+    /// The result carries the full finite group as well as its spatial
+    /// space-group projection, finite spin point group, and pairing maps. Its
+    /// [`finite_group`](cryspglib::spin_group::CoplanarSpinSpaceGroup::finite_group)
+    /// (or the whole value) can be passed to
+    /// [`Self::symmetrize_hamiltonian`] for forced projection.
+    pub fn coplanar_spin_space_group_from_atoms(
+        &self,
+        tolerances: SpinTolerances,
+    ) -> Result<CoplanarSpinSpaceGroup> {
+        let moments = atom_magnetic_moments(self)?;
+        self.coplanar_spin_space_group(&moments, tolerances)
+    }
+
+    /// Detect a coplanar spin-space group from a temporary per-call moment
+    /// override.
+    pub fn coplanar_spin_space_group(
+        &self,
+        moments: &[[f64; 3]],
+        tolerances: SpinTolerances,
+    ) -> Result<CoplanarSpinSpaceGroup> {
+        if moments.len() != self.natom() {
+            return Err(TbError::InvalidCrystalSymmetryInput {
+                parameter: "moments",
+                message: format!("expected {}, found {}", self.natom(), moments.len()),
+            });
+        }
+        if !moments.iter().flatten().all(|value| value.is_finite()) {
+            return Err(TbError::InvalidCrystalSymmetryInput {
+                parameter: "moments",
+                message: "all moment components must be finite".to_string(),
+            });
+        }
+        let crystal = model_crystal(self, Some(moments))?;
+        Ok(detect_coplanar_spin_space_group(
+            &crystal, moments, tolerances,
+        )?)
     }
 
     /// Detect magnetic symmetry from the optional moments stored on [`crate::Atom`].

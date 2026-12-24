@@ -321,6 +321,31 @@ fn closed_unitary_coplanar_subgroup_projects_through_same_entry() {
 }
 
 #[test]
+fn coplanar_spin_space_group_target_projects_and_exposes_decomposition() {
+    let model = spinful_model(None);
+    let ssg = model
+        .coplanar_spin_space_group_from_atoms(SpinTolerances::default())
+        .unwrap();
+    assert!(!ssg.spatial_space_group().is_empty());
+    assert!(!ssg.spin_point_group().is_empty());
+    assert_eq!(ssg.len(), ssg.finite_group().len());
+    assert_eq!(ssg.spatial_projection().len(), ssg.len());
+    assert_eq!(ssg.spin_projection().len(), ssg.len());
+    let parameters = HamiltonianSymmetrizationParameters::default();
+    let projected_ssg = model
+        .symmetrize_hamiltonian(&ssg, &AtomicOrbitalBasis, &parameters)
+        .unwrap();
+    let projected_group = model
+        .symmetrize_hamiltonian(ssg.finite_group(), &AtomicOrbitalBasis, &parameters)
+        .unwrap();
+    assert_same_hamiltonian(&projected_ssg, &projected_group, 1e-9);
+    let from_moments = model
+        .coplanar_spin_space_group(&moments(), SpinTolerances::default())
+        .unwrap();
+    assert_eq!(from_moments.len(), ssg.len());
+}
+
+#[test]
 fn coplanar_projection_accepts_negative_canonical_plane_basis() {
     let moments = vec![[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]];
     let model = spinful_model(Some(moments));

@@ -112,9 +112,11 @@
     group, basis and parameter references but uses only unitary operations.
     Channel preservation/exchange is independent of antiunitarity.
 - **Coplanar spin groups:** the same [`symmetrize_hamiltonian`](Model::symmetrize_hamiltonian)
-  entry accepts a validated `CoplanarSpinGroup` on a spinful Model, including the
-  detected full group with its spin-only anti-unitary partners or a closed
-  unitary/mixed subgroup such as a zero-translation spin point group.
+  entry accepts a validated `CoplanarSpinGroup` or `CoplanarSpinSpaceGroup` on a
+  spinful Model, including the detected full group with its spin-only
+  anti-unitary partners or a closed unitary/mixed subgroup such as a
+  zero-translation spin point group. `CoplanarSpinSpaceGroup` also exposes the
+  spatial space-group projection and finite spin point group.
 - **Band representations:** [`calculate_irrep`](Model::calculate_irrep),
   [`calculate_irrep_for_group`](Model::calculate_irrep_for_group).
 
@@ -344,8 +346,11 @@ pub use crate::thermodynamics::*;
 #[cfg(feature = "cryspglib")]
 pub use cryspglib::spin_group::{
     CollinearAction, CollinearMoments, CollinearSpinGroup, CoplanarAction, CoplanarOrder,
-    CoplanarSpinGroup, SpinTolerances, detect_collinear_spin_group, detect_coplanar_spin_group,
-    validate_collinear_spin_group, validate_coplanar_spin_group,
+    CoplanarSpatialOperation, CoplanarSpatialSpaceGroup, CoplanarSpinGroup, CoplanarSpinPointGroup,
+    CoplanarSpinPointOperation, CoplanarSpinSpaceGroup, CoplanarSpinSpaceGroupError,
+    SpinTolerances, coplanar_spin_space_group, detect_collinear_spin_group,
+    detect_coplanar_spin_group, detect_coplanar_spin_space_group, validate_collinear_spin_group,
+    validate_coplanar_spin_group, validate_coplanar_spin_space_group,
 };
 
 // --- BLAS/LAPACK 后端（互斥，只能开一个） ---

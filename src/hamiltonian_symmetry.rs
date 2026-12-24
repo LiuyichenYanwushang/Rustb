@@ -102,7 +102,9 @@ use crate::crystal_symmetry::{
 };
 use crate::error::{Result, TbError};
 use crate::model::{Model, RMatrixData};
-use cryspglib::spin_group::{CoplanarAction, CoplanarOrder, CoplanarSpinGroup};
+use cryspglib::spin_group::{
+    CoplanarAction, CoplanarOrder, CoplanarSpinGroup, CoplanarSpinSpaceGroup,
+};
 use ndarray::{Array2, Array3, Array4, ArrayView3, Axis};
 use ndarray_linalg::{Inverse, UPLO};
 use num_complex::Complex64;
@@ -389,8 +391,10 @@ pub struct HamiltonianSymmetrizationParameters {
 /// Target group accepted by [`Model::symmetrize_hamiltonian`].
 ///
 /// Implemented for [`MagneticCrystalSymmetry`] and, on spinful three-dimensional
-/// models, for [`CoplanarSpinGroup`]. Both use the same localized basis
-/// representation trait and the same symmetrization parameters.
+/// models, for [`CoplanarSpinGroup`] and [`CoplanarSpinSpaceGroup`]. All use the
+/// same localized basis representation trait and the same symmetrization
+/// parameters; a coplanar spin-space group projects over its full
+/// [`finite_group`](cryspglib::spin_group::CoplanarSpinSpaceGroup::finite_group).
 pub trait HamiltonianSymmetrizationTarget<const SPIN: bool, R: RMatrixData> {
     /// Project `model` onto this target and return a new model.
     fn symmetrize<P>(
@@ -1526,16 +1530,24 @@ pub(crate) fn validate_action(
 
     // Exact Laurent unitarity: sum_{t-s=delta} D_s^dagger D_t is I for
     // delta=0 and zero for every other shift.
+    let sparse_sectors = sectors
+        .iter()
+        .map(|sector| SparseActionSector::new(&sector.matrix))
+        .collect::<Vec<_>>();
     let mut correlations: BTreeMap<[isize; 3], Array2<Complex64>> = BTreeMap::new();
-    for left in &sectors {
-        let dagger = left.matrix.t().mapv(|value| value.conj());
-        for right in &sectors {
+    for (left_index, left) in sectors.iter().enumerate() {
+        for (right_index, right) in sectors.iter().enumerate() {
             let delta = checked_shift_difference(right.shift, left.shift).ok_or_else(|| {
                 BasisRepresentationError::Invalid(
                     "cell-shift difference overflows isize".to_string(),
                 )
             })?;
-            let contribution = dagger.dot(&right.matrix);
+            let contribution = multiply_sector_adjoint_left(
+                &left.matrix,
+                &sparse_sectors[left_index],
+                &right.matrix,
+                &sparse_sectors[right_index],
+            );
             correlations
                 .entry(delta)
                 .and_modify(|matrix| *matrix += &contribution)
@@ -1710,24 +1722,232 @@ fn transformed_support_domain(
     Ok(domain)
 }
 
-fn transformed_hamiltonian_at(
+struct SparseActionSector {
+    /// Nonzeros of `D` grouped by source column: `(target_row, D[target, source])`.
+    columns: Vec<Vec<(usize, Complex64)>>,
+    /// Nonzeros of `D` grouped by target row: `[(source_col, D[target, source])]`.
+    rows: Vec<Vec<(usize, Complex64)>>,
+    nonempty_rows: Vec<usize>,
+    sparse: bool,
+}
+
+struct SparseLocalizedAction {
+    sectors: Vec<SparseActionSector>,
+}
+
+impl SparseActionSector {
+    fn new(matrix: &Array2<Complex64>) -> Self {
+        let dimension = matrix.nrows();
+        if matrix.ncols() != dimension || dimension < 32 {
+            return Self {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                nonempty_rows: Vec::new(),
+                sparse: false,
+            };
+        }
+        let limit = dimension.saturating_mul(dimension) / 4;
+        let mut nonzero = 0usize;
+        'count: for row in 0..dimension {
+            for column in 0..dimension {
+                let value = matrix[[row, column]];
+                if value.re != 0.0 || value.im != 0.0 {
+                    nonzero += 1;
+                    if nonzero > limit {
+                        break 'count;
+                    }
+                }
+            }
+        }
+        if nonzero == 0 || nonzero > limit {
+            return Self {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                nonempty_rows: Vec::new(),
+                sparse: false,
+            };
+        }
+        let mut columns = vec![Vec::new(); dimension];
+        let mut rows = vec![Vec::new(); dimension];
+        let mut nonempty_rows = Vec::new();
+        for row in 0..dimension {
+            let mut entries = Vec::new();
+            for column in 0..dimension {
+                let value = matrix[[row, column]];
+                if value.re != 0.0 || value.im != 0.0 {
+                    columns[column].push((row, value));
+                    entries.push((column, value));
+                }
+            }
+            if !entries.is_empty() {
+                rows[row] = entries;
+                nonempty_rows.push(row);
+            }
+        }
+        Self {
+            columns,
+            rows,
+            nonempty_rows,
+            sparse: true,
+        }
+    }
+}
+
+impl SparseLocalizedAction {
+    fn new(action: &LocalizedBasisAction) -> Self {
+        Self {
+            sectors: action
+                .sectors
+                .iter()
+                .map(|sector| SparseActionSector::new(&sector.matrix))
+                .collect(),
+        }
+    }
+}
+
+fn multiply_sector_adjoint_left(
+    left_matrix: &Array2<Complex64>,
+    left_sparse: &SparseActionSector,
+    right_matrix: &Array2<Complex64>,
+    right_sparse: &SparseActionSector,
+) -> Array2<Complex64> {
+    let dimension = left_matrix.nrows();
+    if left_sparse.sparse && right_sparse.sparse {
+        let mut output = Array2::zeros((dimension, dimension));
+        for source in 0..dimension {
+            let entries = &left_sparse.columns[source];
+            if entries.is_empty() {
+                continue;
+            }
+            let mut output_row = output.row_mut(source);
+            for &(target, left_value) in entries {
+                let left_scalar = left_value.conj();
+                for &(column, right_value) in &right_sparse.rows[target] {
+                    output_row[column] += left_scalar * right_value;
+                }
+            }
+        }
+        output
+    } else {
+        left_matrix.t().mapv(|value| value.conj()).dot(right_matrix)
+    }
+}
+
+fn multiply_sector(
+    left_matrix: &Array2<Complex64>,
+    left_sparse: &SparseActionSector,
+    right_matrix: &Array2<Complex64>,
+    right_sparse: &SparseActionSector,
+    conjugate_right: bool,
+) -> Array2<Complex64> {
+    let dimension = left_matrix.nrows();
+    if left_sparse.sparse && right_sparse.sparse {
+        let mut output = Array2::zeros((dimension, dimension));
+        for row in 0..dimension {
+            let mut output_row = output.row_mut(row);
+            for &(inner, left_value) in &left_sparse.rows[row] {
+                for &(column, right_value) in &right_sparse.rows[inner] {
+                    let right_value = if conjugate_right {
+                        right_value.conj()
+                    } else {
+                        right_value
+                    };
+                    output_row[column] += left_value * right_value;
+                }
+            }
+        }
+        output
+    } else if conjugate_right {
+        let right = right_matrix.mapv(|value| value.conj());
+        left_matrix.dot(&right)
+    } else {
+        left_matrix.dot(right_matrix)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_transformed_pair(
+    covariance: &mut Array2<Complex64>,
+    workspace: &mut Array2<Complex64>,
+    hamiltonian: &Array2<Complex64>,
+    left_matrix: &Array2<Complex64>,
+    left_sparse: &SparseActionSector,
+    right_matrix: &Array2<Complex64>,
+    right_sparse: &SparseActionSector,
+    antiunitary: bool,
+) {
+    let dimension = hamiltonian.nrows();
+    if left_sparse.sparse {
+        workspace.fill(Complex64::new(0.0, 0.0));
+        for (source, entries) in left_sparse.columns.iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            let mut output_row = workspace.row_mut(source);
+            for &(target, value) in entries {
+                let scalar = value.conj();
+                let input_row = hamiltonian.row(target);
+                for (slot, input) in output_row.iter_mut().zip(input_row.iter()) {
+                    *slot += scalar * *input;
+                }
+            }
+        }
+    } else {
+        let dagger = left_matrix.t().mapv(|value| value.conj());
+        workspace.assign(&dagger.dot(hamiltonian));
+    }
+    if right_sparse.sparse {
+        for source_row in 0..dimension {
+            let workspace_row = workspace.row(source_row);
+            let mut output_row = covariance.row_mut(source_row);
+            for &target_row in &right_sparse.nonempty_rows {
+                let coefficient = workspace_row[target_row];
+                if coefficient.re == 0.0 && coefficient.im == 0.0 {
+                    continue;
+                }
+                for &(column, value) in &right_sparse.rows[target_row] {
+                    let contribution = coefficient * value;
+                    output_row[column] += if antiunitary {
+                        contribution.conj()
+                    } else {
+                        contribution
+                    };
+                }
+            }
+        }
+    } else {
+        let product = workspace.dot(right_matrix);
+        if antiunitary {
+            for (slot, value) in covariance.iter_mut().zip(product.iter()) {
+                *slot += value.conj();
+            }
+        } else {
+            for (slot, value) in covariance.iter_mut().zip(product.iter()) {
+                *slot += *value;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transformed_hamiltonian_into(
     support: &HamiltonianSupport,
     operation: &CrystalSymmetryOperation,
     action: &LocalizedBasisAction,
+    sparse_action: &SparseLocalizedAction,
     lattice_vector: [isize; 3],
     remove_scalar_onsite: bool,
-) -> std::result::Result<Array2<Complex64>, BasisRepresentationError> {
+    covariance: &mut Array2<Complex64>,
+    workspace: &mut Array2<Complex64>,
+) -> std::result::Result<(), BasisRepresentationError> {
     let rotated =
         checked_rotation_vector(&operation.rotation, lattice_vector).ok_or_else(|| {
             BasisRepresentationError::Invalid(
                 "rotated Hamiltonian lattice vector overflows isize".to_string(),
             )
         })?;
-    let dimension = action.sectors[0].matrix.nrows();
-    let mut covariance = Array2::zeros((dimension, dimension));
-    for left in &action.sectors {
-        let dagger = left.matrix.t().mapv(|value| value.conj());
-        for right in &action.sectors {
+    for (left_index, left) in action.sectors.iter().enumerate() {
+        for (right_index, right) in action.sectors.iter().enumerate() {
             let image = [
                 rotated[0]
                     .checked_add(right.shift[0])
@@ -1750,15 +1970,44 @@ fn transformed_hamiltonian_at(
                 support.matrices.get(&image)
             };
             if let Some(hamiltonian) = hamiltonian {
-                covariance += &dagger.dot(hamiltonian).dot(&right.matrix);
+                accumulate_transformed_pair(
+                    covariance,
+                    workspace,
+                    hamiltonian,
+                    &left.matrix,
+                    &sparse_action.sectors[left_index],
+                    &right.matrix,
+                    &sparse_action.sectors[right_index],
+                    operation.time_reversal,
+                );
             }
         }
     }
-    if operation.time_reversal {
-        Ok(covariance.mapv(|value| value.conj()))
-    } else {
-        Ok(covariance)
-    }
+    Ok(())
+}
+
+fn transformed_hamiltonian_at(
+    support: &HamiltonianSupport,
+    operation: &CrystalSymmetryOperation,
+    action: &LocalizedBasisAction,
+    lattice_vector: [isize; 3],
+    remove_scalar_onsite: bool,
+) -> std::result::Result<Array2<Complex64>, BasisRepresentationError> {
+    let dimension = action.sectors[0].matrix.nrows();
+    let sparse_action = SparseLocalizedAction::new(action);
+    let mut covariance = Array2::zeros((dimension, dimension));
+    let mut workspace = Array2::zeros((dimension, dimension));
+    transformed_hamiltonian_into(
+        support,
+        operation,
+        action,
+        &sparse_action,
+        lattice_vector,
+        remove_scalar_onsite,
+        &mut covariance,
+        &mut workspace,
+    )?;
+    Ok(covariance)
 }
 
 pub(crate) fn hamiltonian_residual(
@@ -1769,6 +2018,9 @@ pub(crate) fn hamiltonian_residual(
 ) -> std::result::Result<HamiltonianResidual, BasisRepresentationError> {
     let domain = transformed_support_domain(support, operation, action)?;
     let dimension = action.sectors[0].matrix.nrows();
+    let sparse_action = SparseLocalizedAction::new(action);
+    let mut covariance = Array2::zeros((dimension, dimension));
+    let mut workspace = Array2::zeros((dimension, dimension));
     let threshold = tolerances.absolute + tolerances.relative * support.max_element;
     let first_vector = domain.first().copied().unwrap_or([0, 0, 0]);
     let mut witness = HamiltonianResidualWitness {
@@ -1782,8 +2034,17 @@ pub(crate) fn hamiltonian_residual(
     let mut residual_norm_squared = 0.0_f64;
 
     for lattice_vector in domain {
-        let predicted =
-            transformed_hamiltonian_at(support, operation, action, lattice_vector, true)?;
+        covariance.fill(Complex64::new(0.0, 0.0));
+        transformed_hamiltonian_into(
+            support,
+            operation,
+            action,
+            &sparse_action,
+            lattice_vector,
+            true,
+            &mut covariance,
+            &mut workspace,
+        )?;
         let original = if lattice_vector == [0, 0, 0] {
             support.centered_onsite.as_ref()
         } else {
@@ -1794,7 +2055,7 @@ pub(crate) fn hamiltonian_residual(
                 let original_value = original
                     .map(|matrix| matrix[[row, column]])
                     .unwrap_or_else(|| Complex64::new(0.0, 0.0));
-                let transformed_value = predicted[[row, column]];
+                let transformed_value = covariance[[row, column]];
                 let residual = (original_value - transformed_value).norm();
                 residual_norm_squared += residual * residual;
                 if residual > max_absolute {
@@ -1935,9 +2196,19 @@ fn compose_localized_actions(
     left_action: &LocalizedBasisAction,
     right_action: &LocalizedBasisAction,
 ) -> std::result::Result<BTreeMap<[isize; 3], Array2<Complex64>>, BasisRepresentationError> {
+    let left_sparse = left_action
+        .sectors
+        .iter()
+        .map(|sector| SparseActionSector::new(&sector.matrix))
+        .collect::<Vec<_>>();
+    let right_sparse = right_action
+        .sectors
+        .iter()
+        .map(|sector| SparseActionSector::new(&sector.matrix))
+        .collect::<Vec<_>>();
     let mut composed: BTreeMap<[isize; 3], Array2<Complex64>> = BTreeMap::new();
-    for left in &left_action.sectors {
-        for right in &right_action.sectors {
+    for (left_index, left) in left_action.sectors.iter().enumerate() {
+        for (right_index, right) in right_action.sectors.iter().enumerate() {
             let rotated_right = checked_rotation_vector(&left_operation.rotation, right.shift)
                 .ok_or_else(|| {
                     BasisRepresentationError::Invalid(
@@ -1954,12 +2225,13 @@ fn compose_localized_actions(
                     "cell shift overflows while composing basis actions".to_string(),
                 )
             })?;
-            let right_matrix = if left_operation.time_reversal {
-                right.matrix.mapv(|value| value.conj())
-            } else {
-                right.matrix.clone()
-            };
-            let contribution = left.matrix.dot(&right_matrix);
+            let contribution = multiply_sector(
+                &left.matrix,
+                &left_sparse[left_index],
+                &right.matrix,
+                &right_sparse[right_index],
+                left_operation.time_reversal,
+            );
             composed
                 .entry(shift)
                 .and_modify(|matrix| *matrix += &contribution)
@@ -2396,17 +2668,32 @@ fn symmetrized_support(
     }
 
     let dimension = support.matrices.values().next().map_or(0, Array2::nrows);
+    let sparse_actions = operations_and_actions
+        .iter()
+        .map(|(_, action)| SparseLocalizedAction::new(action))
+        .collect::<Vec<_>>();
     let normalizer = operations_and_actions.len() as f64;
     let domain = domain.into_iter().collect::<Vec<_>>();
     let mut averaged = domain
         .into_par_iter()
         .map(|lattice_vector| {
             let mut matrix = Array2::zeros((dimension, dimension));
+            let mut workspace = Array2::zeros((dimension, dimension));
             // Preserve group-order accumulation inside each block so the
             // parallel implementation is bitwise deterministic.
-            for (operation, action) in operations_and_actions {
-                matrix +=
-                    &transformed_hamiltonian_at(support, operation, action, lattice_vector, false)?;
+            for ((operation, action), sparse_action) in
+                operations_and_actions.iter().zip(&sparse_actions)
+            {
+                transformed_hamiltonian_into(
+                    support,
+                    operation,
+                    action,
+                    sparse_action,
+                    lattice_vector,
+                    false,
+                    &mut matrix,
+                    &mut workspace,
+                )?;
             }
             matrix.mapv_inplace(|value| value / normalizer);
             Ok((lattice_vector, matrix))
@@ -3169,8 +3456,9 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     /// Return a new Model whose Hamiltonian is forced to preserve `target`.
     ///
     /// `target` is either a [`MagneticCrystalSymmetry`] (obtained from the
-    /// current model or a compatible source) or a [`CoplanarSpinGroup`] on a
-    /// spinful model. Both use the same [`BasisSymmetryRepresentation`] provider
+    /// current model or a compatible source), a [`CoplanarSpinGroup`], or a
+    /// [`CoplanarSpinSpaceGroup`] on a spinful model. All use the same
+    /// [`BasisSymmetryRepresentation`] provider
     /// (for example [`AtomicOrbitalBasis`]) and the same
     /// [`HamiltonianSymmetrizationParameters`]. The input model is unchanged.
     ///
@@ -3667,6 +3955,20 @@ impl<R: RMatrixData> HamiltonianSymmetrizationTarget<true, R> for CoplanarSpinGr
         P: BasisSymmetryRepresentation<true, R> + Sync,
     {
         model.symmetrize_coplanar_spin_hamiltonian(self, representation, parameters)
+    }
+}
+
+impl<R: RMatrixData> HamiltonianSymmetrizationTarget<true, R> for CoplanarSpinSpaceGroup {
+    fn symmetrize<P>(
+        &self,
+        model: &Model<true, 3, R>,
+        representation: &P,
+        parameters: &HamiltonianSymmetrizationParameters,
+    ) -> Result<Model<true, 3, R>>
+    where
+        P: BasisSymmetryRepresentation<true, R> + Sync,
+    {
+        model.symmetrize_coplanar_spin_hamiltonian(self.finite_group(), representation, parameters)
     }
 }
 
@@ -5598,5 +5900,137 @@ mod tests {
             .map(|(row, column)| (matrix[row][column] - expected[row][column]).norm())
             .fold(0.0_f64, f64::max);
         assert!(residual < 1e-10, "identity spin lift residual {residual:e}");
+    }
+
+    fn sparse_test_matrix(dimension: usize, sparse: bool, offset: usize) -> Array2<Complex64> {
+        let mut matrix = Array2::zeros((dimension, dimension));
+        if sparse {
+            for row in 0..dimension {
+                let column = (row * 3 + offset) % dimension;
+                matrix[[row, column]] = Complex64::new(0.5 + row as f64 * 0.01, -0.25);
+                let second = (row * 5 + 7 + offset) % dimension;
+                if second != column {
+                    matrix[[row, second]] = Complex64::new(-0.125, 0.75);
+                }
+            }
+        } else {
+            for row in 0..dimension {
+                for column in 0..dimension {
+                    matrix[[row, column]] = Complex64::new(
+                        ((row * 17 + column * 31 + offset) % 101) as f64 / 50.0 - 1.0,
+                        ((row * 13 + column * 29 + offset) % 97) as f64 / 60.0 - 0.7,
+                    );
+                }
+            }
+        }
+        matrix
+    }
+
+    #[test]
+    fn sparse_action_products_match_dense_reference() {
+        let dimension = 48;
+        let hamiltonian = sparse_test_matrix(dimension, false, 0);
+        for (left_sparse, right_sparse) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let left = sparse_test_matrix(dimension, left_sparse, 3);
+            let right = sparse_test_matrix(dimension, right_sparse, 11);
+            let ls = SparseActionSector::new(&left);
+            let rs = SparseActionSector::new(&right);
+            assert_eq!(ls.sparse, left_sparse);
+            assert_eq!(rs.sparse, right_sparse);
+            let expected_adjoint = left.t().mapv(|value| value.conj()).dot(&right);
+            let actual_adjoint = multiply_sector_adjoint_left(&left, &ls, &right, &rs);
+            assert_eq!(actual_adjoint.dim(), expected_adjoint.dim());
+            let adjoint_residual = actual_adjoint
+                .iter()
+                .zip(expected_adjoint.iter())
+                .map(|(a, b)| (a - b).norm())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                adjoint_residual < 1e-10,
+                "adjoint residual {adjoint_residual:e}"
+            );
+            let expected_product = left.dot(&right);
+            let actual_product = multiply_sector(&left, &ls, &right, &rs, false);
+            let product_residual = actual_product
+                .iter()
+                .zip(expected_product.iter())
+                .map(|(a, b)| (a - b).norm())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                product_residual < 1e-10,
+                "product residual {product_residual:e}"
+            );
+            for antiunitary in [false, true] {
+                let mut covariance = Array2::zeros((dimension, dimension));
+                let mut workspace = Array2::zeros((dimension, dimension));
+                accumulate_transformed_pair(
+                    &mut covariance,
+                    &mut workspace,
+                    &hamiltonian,
+                    &left,
+                    &ls,
+                    &right,
+                    &rs,
+                    antiunitary,
+                );
+                let mut expected = left
+                    .t()
+                    .mapv(|value| value.conj())
+                    .dot(&hamiltonian)
+                    .dot(&right);
+                if antiunitary {
+                    expected.mapv_inplace(|value| value.conj());
+                }
+                let residual = covariance
+                    .iter()
+                    .zip(expected.iter())
+                    .map(|(a, b)| (a - b).norm())
+                    .fold(0.0_f64, f64::max);
+                assert!(residual < 1e-10, "contraction residual {residual:e}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_sparse_action_contraction() {
+        let dimension = 952;
+        let hamiltonian = sparse_test_matrix(dimension, false, 0);
+        let left = sparse_test_matrix(dimension, true, 3);
+        let right = sparse_test_matrix(dimension, true, 11);
+        let ls = SparseActionSector::new(&left);
+        let rs = SparseActionSector::new(&right);
+        let iterations = 5;
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = left
+                .t()
+                .mapv(|value| value.conj())
+                .dot(&hamiltonian)
+                .dot(&right);
+        }
+        let dense = start.elapsed().as_secs_f64() / iterations as f64;
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let mut covariance = Array2::zeros((dimension, dimension));
+            let mut workspace = Array2::zeros((dimension, dimension));
+            accumulate_transformed_pair(
+                &mut covariance,
+                &mut workspace,
+                &hamiltonian,
+                &left,
+                &ls,
+                &right,
+                &rs,
+                false,
+            );
+        }
+        let sparse = start.elapsed().as_secs_f64() / iterations as f64;
+        println!(
+            "n={dimension} dense={dense:.4}s sparse={sparse:.4}s speedup={:.1}x",
+            dense / sparse
+        );
     }
 }

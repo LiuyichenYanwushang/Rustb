@@ -2600,8 +2600,27 @@ let symmetric = model.symmetrize_hamiltonian(
 )?;
 ~~~
 
-`model.coplanar_spin_group_from_atoms` is the counterpart of
-`magnetic_crystal_symmetry_from_atoms`; `detect_coplanar_spin_group` remains
+For the full coplanar spin-space-group decomposition (spatial space group,
+finite spin point group, and their projections/pairing), use
+`coplanar_spin_space_group_from_atoms` and pass the resulting
+`CoplanarSpinSpaceGroup` directly to the same projection entry; it projects
+over its `finite_group()` while exposing `spatial_space_group()`,
+`spin_point_group()`, `spatial_projection()`, `spin_projection()`, and
+`spin_only_kernel()`:
+
+~~~rust
+let ssg = model.coplanar_spin_space_group_from_atoms(SpinTolerances::default())?;
+let symmetric = model.symmetrize_hamiltonian(
+    &ssg,
+    &AtomicOrbitalBasis,
+    &HamiltonianSymmetrizationParameters::default(),
+)?;
+~~~
+
+`model.coplanar_spin_group_from_atoms` and
+`model.coplanar_spin_space_group_from_atoms` are the counterparts of
+`magnetic_crystal_symmetry_from_atoms`; `detect_coplanar_spin_group`,
+`detect_coplanar_spin_space_group`, and `coplanar_spin_space_group` remain
 available when a prebuilt `cryspglib::Crystal` or an explicit moment array is
 desired. For coplanar operations, the same `BasisSymmetryRepresentation`
 provider receives `BasisActionContext::spin_action = Some(matrix)`; this 2×2

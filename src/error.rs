@@ -42,6 +42,10 @@ pub enum TbError {
     SpinGroup(#[from] cryspglib::spin_group::SpinGroupError),
 
     #[cfg(feature = "cryspglib")]
+    #[error("coplanar spin-space-group analysis failed: {0}")]
+    SpinSpaceGroup(#[from] cryspglib::spin_group::CoplanarSpinSpaceGroupError),
+
+    #[cfg(feature = "cryspglib")]
     #[error("invalid crystal-symmetry input '{parameter}': {message}")]
     InvalidCrystalSymmetryInput {
         parameter: &'static str,

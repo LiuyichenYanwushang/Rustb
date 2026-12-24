@@ -560,9 +560,12 @@ model. For spinless models, `symmetrize_centres` changes centres alone;
 `symmetrize` uses the full certified spin group and `symmetrize_unitary` uses
 its unitary subset. A channel swap need not be antiunitary. For coplanar
 non-collinear moments on a spinful model, obtain the target with
-`model.coplanar_spin_group_from_atoms(SpinTolerances::default())` (or the free
-`detect_coplanar_spin_group`) and pass it to the same
-`symmetrize_hamiltonian(&group, &AtomicOrbitalBasis, &params)` entry. The
+`model.coplanar_spin_group_from_atoms(SpinTolerances::default())` or
+`model.coplanar_spin_space_group_from_atoms(SpinTolerances::default())` (or the
+free detect functions) and pass it to the same
+`symmetrize_hamiltonian(&target, &AtomicOrbitalBasis, &params)` entry; a
+`CoplanarSpinSpaceGroup` projects over its `finite_group()` and also exposes the
+spatial space group, finite spin point group, and projection/pairing maps. The
 independent `O(2)` spin action reaches the ordinary
 `BasisSymmetryRepresentation` provider through `BasisActionContext::spin_action`;
 `AtomicOrbitalBasis`, `ScalarSiteBasis` and `CenterResolvedBasis` honor it
