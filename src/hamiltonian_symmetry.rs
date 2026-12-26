@@ -1187,6 +1187,30 @@ fn integer_shift_if_close(
     best.and_then(|(shift, norm)| (norm <= tolerance).then_some(shift))
 }
 
+/// Reduce one validated operation translation to its canonical representative
+/// modulo integer lattice vectors.
+///
+/// A coplanar spin-group certificate may retain any integer-shifted
+/// representative of an operation translation, for example `[1, 0, 0]` for the
+/// identity. Localized basis actions encode cell sectors relative to the chosen
+/// representative, so integer lattice vectors must be removed after certificate
+/// validation and before action construction. Only integer lattice vectors are
+/// subtracted: a translation already within the group's Cartesian position
+/// tolerance of an integer lattice vector keeps its (possibly tiny negative)
+/// residual so the identity action rounds to the zero-cell sector, while an
+/// ordinary fractional translation keeps its fractional part in the half-open
+/// `[0, 1)` representative interval.
+fn canonical_operation_translation(
+    translation: [f64; 3],
+    lattice: &Array2<f64>,
+    tolerance: f64,
+) -> [f64; 3] {
+    if let Some(integer) = integer_shift_if_close(translation, lattice, tolerance) {
+        return std::array::from_fn(|axis| translation[axis] - integer[axis] as f64);
+    }
+    translation.map(|value| value - value.floor())
+}
+
 fn scalar_spin_action<const SPIN: bool, R: RMatrixData>(
     model: &Model<SPIN, 3, R>,
     operation: &CrystalSymmetryOperation,
@@ -3840,11 +3864,16 @@ impl<R: RMatrixData> Model<true, 3, R> {
             ),
         })?;
         let order = group.order();
+        let translation_tolerance = target.tolerances().position;
         let mut operation_specs = Vec::with_capacity(group.len());
         for (index, operation) in group.operations().iter().enumerate() {
             let spatial = CrystalSymmetryOperation {
                 rotation: operation.rotation,
-                translation: operation.translation,
+                translation: canonical_operation_translation(
+                    operation.translation,
+                    &self.lat,
+                    translation_tolerance,
+                ),
                 time_reversal: operation.kind.is_antiunitary(),
             };
             let spin_action =
@@ -6032,5 +6061,48 @@ mod tests {
             "n={dimension} dense={dense:.4}s sparse={sparse:.4}s speedup={:.1}x",
             dense / sparse
         );
+    }
+
+    #[test]
+    fn canonical_operation_translation_only_subtracts_integers() {
+        let lattice = Array2::eye(3);
+        let tolerance = 1e-5;
+        assert_eq!(
+            canonical_operation_translation([1.0, 0.0, 0.0], &lattice, tolerance),
+            [0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            canonical_operation_translation([-1.0, 2.0, -3.0], &lattice, tolerance),
+            [0.0, 0.0, 0.0]
+        );
+        // Near-integer residuals, including tiny negative ones, are retained
+        // rather than wrapping into the next cell.
+        let near_integer = [1.0 - 1e-9, 0.0, 0.0];
+        let canonical = canonical_operation_translation(near_integer, &lattice, tolerance);
+        assert!((canonical[0] + 1e-9).abs() < 1e-15);
+        assert_eq!(canonical[1], 0.0);
+        assert_eq!(canonical[2], 0.0);
+        // Equivalent half translations share the half-open representative, and
+        // a near-zero component is not absorbed by the tolerance.
+        assert_eq!(
+            canonical_operation_translation([0.5, 0.0, 0.0], &lattice, tolerance),
+            canonical_operation_translation([-0.5, 0.0, 0.0], &lattice, tolerance)
+        );
+        assert_eq!(
+            canonical_operation_translation([1.5, 0.0, 0.0], &lattice, tolerance),
+            canonical_operation_translation([-0.5, 0.0, 0.0], &lattice, tolerance)
+        );
+        let fractional = [1e-6, 0.5, 2.0 / 3.0];
+        let canonical = canonical_operation_translation(fractional, &lattice, tolerance);
+        for axis in 0..3 {
+            let difference = canonical[axis] - fractional[axis];
+            assert!(
+                (difference - difference.round()).abs() < 1e-12,
+                "axis {axis} changed by non-integer {difference:e}"
+            );
+        }
+        assert!((canonical[0] - 1e-6).abs() < 1e-18);
+        assert!((canonical[1] - 0.5).abs() < 1e-15);
+        assert!((canonical[2] - 2.0 / 3.0).abs() < 1e-15);
     }
 }

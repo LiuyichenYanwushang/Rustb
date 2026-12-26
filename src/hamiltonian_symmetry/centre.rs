@@ -130,41 +130,67 @@ fn atom_shift<const SPIN: bool, R: RMatrixData>(
 }
 
 fn nearest_integer_lattice_shift(
-    displacement: [f64; 3],
+    orbital: ndarray::ArrayView1<'_, f64>,
+    atom: &Array1<f64>,
     lattice: &Array2<f64>,
 ) -> Option<[isize; 3]> {
-    let rounded = displacement.map(f64::round);
-    if rounded
-        .iter()
-        .any(|value| !value.is_finite() || *value < isize::MIN as f64 || *value > isize::MAX as f64)
-    {
-        return None;
+    let mut base = [0_isize; 3];
+    let mut residual = [0.0; 3];
+    let mut uncertainty = [0.0; 3];
+    for axis in 0..3 {
+        // Keep whole cells out of the metric and resolve half-cell ties toward the lower cell.
+        let x = orbital[axis];
+        let a = atom[axis];
+        let cells = x.floor() - a.floor();
+        if !cells.is_finite() || cells < isize::MIN as f64 || cells >= -(isize::MIN as f64) {
+            return None;
+        }
+        let mut delta = (x - x.floor()) - (a - a.floor());
+        let half_ulp = |v: f64| {
+            if v.fract() == 0.0 {
+                0.0
+            } else {
+                0.5 * (v.abs() - v.abs().next_down())
+            }
+        };
+        uncertainty[axis] = half_ulp(x) + half_ulp(a) + f64::EPSILON;
+        let half_cell = (2.0 * delta).round() * 0.5;
+        if (delta - half_cell).abs() <= uncertainty[axis] {
+            delta = half_cell;
+        }
+        let shift = (delta - 0.5).ceil();
+        base[axis] = (cells as isize).checked_add(shift as isize)?;
+        residual[axis] = delta - shift;
     }
-    let base = rounded.map(|value| value as isize);
-    let mut best = base;
-    let mut best_norm = {
-        let residual = std::array::from_fn(|axis| displacement[axis] - best[axis] as f64);
-        cartesian_norm(&residual, lattice)
-    };
-    for offset_x in -1..=1_isize {
-        for offset_y in -1..=1_isize {
-            for offset_z in -1..=1_isize {
-                let candidate = [
-                    base[0].checked_add(offset_x)?,
-                    base[1].checked_add(offset_y)?,
-                    base[2].checked_add(offset_z)?,
-                ];
-                let residual =
-                    std::array::from_fn(|axis| displacement[axis] - candidate[axis] as f64);
-                let norm = cartesian_norm(&residual, lattice);
-                if norm < best_norm {
-                    best_norm = norm;
+    let metric = lattice.dot(&lattice.t());
+    let mut best = [0_isize; 3];
+    // At a tie, retain the neighborhoods of both adjacent cell representatives.
+    let upper = residual.map(|d| if d == 0.5 { 2 } else { 1 });
+    for x in -1..=upper[0] {
+        for y in -1..=upper[1] {
+            for z in -1..=upper[2] {
+                let candidate = [x, y, z];
+                // Compare squared distances along the bisector normal; orthogonal errors cancel.
+                let mut gain = 0.0;
+                let mut error = 0.0;
+                for i in 0..3 {
+                    let normal = (0..3)
+                        .map(|j| metric[[i, j]] * (candidate[j] - best[j]) as f64)
+                        .sum::<f64>();
+                    let delta = residual[i] - 0.5 * (candidate[i] + best[i]) as f64;
+                    gain += normal * delta;
+                    error += normal.abs() * (uncertainty[i] + 8.0 * f64::EPSILON * delta.abs());
+                }
+                if gain > error {
                     best = candidate;
                 }
             }
         }
     }
-    Some(best)
+    for axis in 0..3 {
+        base[axis] = base[axis].checked_add(best[axis])?;
+    }
+    Some(base)
 }
 
 fn orbital_atom_cell_offset<const SPIN: bool, R: RMatrixData>(
@@ -173,13 +199,12 @@ fn orbital_atom_cell_offset<const SPIN: bool, R: RMatrixData>(
     orbital: usize,
 ) -> std::result::Result<[isize; 3], BasisRepresentationError> {
     let atom = &model.atoms[atom_index];
-    let displacement =
-        std::array::from_fn(|axis| model.orb[[orbital, axis]] - atom.position_ref()[axis]);
-    nearest_integer_lattice_shift(displacement, &model.lat).ok_or_else(|| {
-        BasisRepresentationError::Invalid(format!(
-            "orbital {orbital} cell representative overflows isize"
-        ))
-    })
+    nearest_integer_lattice_shift(model.orb.row(orbital), atom.position_ref(), &model.lat)
+        .ok_or_else(|| {
+            BasisRepresentationError::Invalid(format!(
+                "orbital {orbital} cell representative overflows isize"
+            ))
+        })
 }
 
 fn rotate_cell_offset(rotation: &[[i32; 3]; 3], offset: [isize; 3]) -> Option<[isize; 3]> {
@@ -2059,6 +2084,102 @@ mod tests {
                 .iter()
                 .all(|sector| sector.matrix.iter().all(|value| value.norm().is_finite()))
         );
+    }
+
+    #[test]
+    fn half_cell_inversion_shift_tracks_the_orbital_representative() {
+        for (parent, translation, atom_shift) in [(0.0, 0.0, 0), (0.6, 0.2, -1)] {
+            let inversion = CrystalSymmetryOperation {
+                rotation: [[-1, 0, 0], [0, -1, 0], [0, 0, -1]],
+                translation: [translation, 0.0, 0.0],
+                time_reversal: false,
+            };
+            let mut model = displaced_p_model();
+            model.atoms[0].set_position(array![parent, 0.0, 0.0]);
+            model.orb.column_mut(0).mapv_inplace(|x| x + parent);
+            for cell in [-17, -2, -1, 0, 1, 14, 15] {
+                model
+                    .orb
+                    .row_mut(0)
+                    .assign(&array![parent + 0.5 + cell as f64, 0.0, 0.0]);
+                let action = CenterResolvedBasis::new()
+                    .resolve(BasisActionContext {
+                        model: &model,
+                        operation: &inversion,
+                        spin_action: None,
+                        position_tolerance: 1e-6,
+                        representation_tolerance: 1e-6,
+                    })
+                    .unwrap();
+                let px = action
+                    .sectors
+                    .iter()
+                    .find(|s| s.matrix[[0, 0]].norm() > 0.9)
+                    .unwrap();
+                assert_eq!(px.shift, [atom_shift - 2 * cell, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn oblique_cell_ties_survive_translation_on_another_axis() {
+        let atom = array![0.0, 0.6, 0.0];
+        let lattice = array![
+            [1.0, 0.0, 0.0],
+            [0.5, 0.75_f64.sqrt(), 0.0],
+            [0.0, 0.0, 1.0]
+        ];
+        for cell in [-17, 0, 16, 256] {
+            for (x, y) in [(0.5, 0.6), (0.4, 0.8)] {
+                let orbital = array![x, y + cell as f64, 0.0];
+                assert_eq!(
+                    nearest_integer_lattice_shift(orbital.view(), &atom, &lattice),
+                    Some([0, cell, 0])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn half_cell_search_keeps_both_neighbor_sets() {
+        let lattice = array![[1.0, 0.0, 0.0], [1.25, 1.5, 0.0], [1.25, 0.0, 1.5]];
+        for cell in [-1, 0, 1] {
+            let orbital = array![0.5 + cell as f64, 7.0 / 16.0, 7.0 / 16.0];
+            assert_eq!(
+                nearest_integer_lattice_shift(orbital.view(), &Array1::zeros(3), &lattice),
+                Some([2 + cell, 0, 0])
+            );
+        }
+    }
+
+    #[test]
+    fn orthogonal_translation_preserves_a_resolved_oblique_offset() {
+        let atom = array![0.0, 0.0, 0.0];
+        let lattice = array![
+            [1.0, 0.0, 0.0],
+            [0.5, 0.75_f64.sqrt(), 0.0],
+            [0.0, 0.0, 8.0]
+        ];
+        for cell in [0, 256] {
+            let orbital = array![0.5, 1e-12, 0.25 + cell as f64];
+            assert_eq!(
+                nearest_integer_lattice_shift(orbital.view(), &atom, &lattice),
+                Some([1, 0, cell])
+            );
+        }
+    }
+
+    #[test]
+    fn half_cell_roundoff_does_not_hide_resolved_offsets() {
+        let atom = array![0.6, 0.0, 0.0];
+        let lattice = Array2::eye(3);
+        for (delta, expected) in [(-1e-12, 15), (1e-12, 16)] {
+            let orbital = array![16.1 + delta, 0.0, 0.0];
+            assert_eq!(
+                nearest_integer_lattice_shift(orbital.view(), &atom, &lattice),
+                Some([expected, 0, 0])
+            );
+        }
     }
 
     #[test]

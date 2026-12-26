@@ -36,16 +36,19 @@
 //!
 //! Degeneracy is decided by floating-point precision, the eigenpair residual,
 //! projection-rounding scale and Hamiltonian subspace mixing, not by a thermal
-//! width. Projection rounding uses the row-ket orbital support of the `P`
-//! eigenvectors contracted with the original `V`/`W` magnitudes (`|C_P| |O|
-//! |C_P|^T`), so exact zero support on `Q` excludes `P`-`Q` and `Q`-`Q` blocks
-//! from the rounding estimate. Residual/gap subspace leakage separately uses a
-//! `P`-`Q`-inclusive coupling scale. For curvature blocks the pre-cancellation
-//! magnitude of `PWP` and the virtual-transition sum is retained so a cancelled
-//! small curvature is not split by projection noise. These tolerances are
-//! heuristic floating-point error estimates, not rigorous perturbation bounds:
-//! strong multi-term cancellation or leakage from an unrelated block can still
-//! exceed them.
+//! width. Pairwise energy tolerances use the smaller of the local Hamiltonian
+//! and eigenenergy scales, the measured eigenpair residuals and a separate
+//! allowance for Fourier cancellation on the eigenvectors' orbital support.
+//! Exactly equal energies are never split. Projection rounding uses the row-ket
+//! orbital support of the `P` eigenvectors contracted with the original `V`/`W`
+//! magnitudes (`|C_P| |O| |C_P|^T`), so exact zero support on `Q` excludes
+//! `P`-`Q` and `Q`-`Q` blocks from the rounding estimate. Residual/gap subspace
+//! leakage separately uses a `P`-`Q`-inclusive coupling scale. For curvature
+//! blocks the pre-cancellation magnitude of `PWP` and the virtual-transition sum
+//! is retained so a cancelled small curvature is not split by projection noise.
+//! These tolerances are heuristic floating-point error estimates, not rigorous
+//! perturbation bounds: strong multi-term cancellation or leakage from an
+//! unrelated block can still exceed them.
 //!
 //! Slope splittings are classified in three ways. A splitting within the
 //! typical rounding scale (support contraction plus projected-block residual)
@@ -110,8 +113,8 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// The Hamiltonian and all derivatives are evaluated in the fixed
     /// Lattice gauge. `direction` is an unnormalised Cartesian weight vector:
     /// `velocity` is `∂E_n/∂k` dotted with `direction`, and `curvature` is the
-    /// corresponding second directional derivative. The values use energy ×
-    /// length units with `ℏ = 1`. The derivatives are ordinary derivatives of
+    /// corresponding second directional derivative. Their units are energy × length
+    /// and energy × length², respectively, with `ℏ = 1`. Both are ordinary derivatives of
     /// `H(k)`, not the position-commutator velocity of [`crate::velocity`].
     /// `operator` is a constant Hermitian matrix in the same basis.
     ///
@@ -126,9 +129,12 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     /// # Degeneracies and errors
     ///
     /// Degeneracy is detected from floating-point accuracy and eigenpair
-    /// residuals, without a thermal width or denominator clamping. A
-    /// same-slope/same-curvature residual multiplet has no unique per-band
-    /// labels and returns [`TbError::AmbiguousBandBasis`]. Equal-slope states
+    /// residuals, without a thermal width or denominator clamping. Energy
+    /// grouping accounts for cancellation in the Fourier sum separately from
+    /// eigensolver rounding, so a decoupled far band does not set the local
+    /// tolerance for a small gap. A same-slope/same-curvature residual multiplet
+    /// has no unique per-band labels and returns [`TbError::AmbiguousBandBasis`].
+    /// Equal-slope states
     /// whose splitting lies between the typical rounding scale and the
     /// conservative error estimate are numerically undecidable and also return
     /// [`TbError::AmbiguousBandBasis`]; the cubic kernel shares this
@@ -235,14 +241,14 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         if nk == 0 {
             return Ok(out);
         }
-        let r_cart = self.derivative_r_cart();
+        let input = self.derivative_input();
         if parallel {
             let locals: Vec<Result<PointDerivatives>> = (0..nk)
                 .into_par_iter()
                 .map(|ik| {
                     self.band_derivatives_projected_point(
                         points.row(ik),
-                        &r_cart,
+                        &input,
                         direction,
                         operator,
                     )
@@ -256,7 +262,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             for ik in 0..nk {
                 let local = self.band_derivatives_projected_point(
                     points.row(ik),
-                    &r_cart,
+                    &input,
                     direction,
                     operator,
                 )?;
@@ -283,11 +289,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         if nk == 0 {
             return Ok(out);
         }
-        let r_cart = self.derivative_r_cart();
+        let input = self.derivative_input();
         if parallel {
             let locals: Vec<Result<Array3<f64>>> = (0..nk)
                 .into_par_iter()
-                .map(|ik| self.band_hessian_point(points.row(ik), &r_cart))
+                .map(|ik| self.band_hessian_point(points.row(ik), &input))
                 .collect();
             for (ik, local) in locals.into_iter().enumerate() {
                 let local = local?;
@@ -295,7 +301,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             }
         } else {
             for ik in 0..nk {
-                let local = self.band_hessian_point(points.row(ik), &r_cart)?;
+                let local = self.band_hessian_point(points.row(ik), &input)?;
                 out.index_axis_mut(Axis(0), ik).assign(&local);
             }
         }
@@ -321,11 +327,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         if nk == 0 {
             return Ok(out);
         }
-        let r_cart = self.derivative_r_cart();
+        let input = self.derivative_input();
         if parallel {
             let locals: Vec<Result<Array2<f64>>> = (0..nk)
                 .into_par_iter()
-                .map(|ik| self.expectation_gradient_point(points.row(ik), &r_cart, operator))
+                .map(|ik| self.expectation_gradient_point(points.row(ik), &input, operator))
                 .collect();
             for (ik, local) in locals.into_iter().enumerate() {
                 let local = local?;
@@ -333,7 +339,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
             }
         } else {
             for ik in 0..nk {
-                let local = self.expectation_gradient_point(points.row(ik), &r_cart, operator)?;
+                let local = self.expectation_gradient_point(points.row(ik), &input, operator)?;
                 out.index_axis_mut(Axis(0), ik).assign(&local);
             }
         }
@@ -374,10 +380,10 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         }
         validate_direction::<DIM>(&direction)?;
         validate_operator(operator, self.nsta())?;
-        let r_cart = self.derivative_r_cart();
-        let (h, v, w) = self.directional_matrices_at(k, &r_cart, &direction);
+        let input = self.derivative_input();
+        let (h, v, w) = self.directional_matrices_at(k, &input, &direction);
         validate_directional_matrices(&h, &v, &w, operator, self.nsta())?;
-        let analysis = analyze_blocks(&h, &v, &w, operator)?;
+        let analysis = analyze_blocks(&h, &input.hopping_magnitudes, &v, &w, operator)?;
         if let Some(message) = analysis.undecidable_slopes {
             return Err(TbError::AmbiguousBandBasis {
                 context: "cubic_terms_at",
@@ -393,38 +399,60 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         Ok(analysis.cubic_rows)
     }
 
-    fn derivative_r_cart(&self) -> Array2<f64> {
+    fn derivative_input(&self) -> DerivativeInput {
         let nr = self.hamR.nrows();
-        Array2::from_shape_fn((nr, DIM), |(ir, axis)| {
+        let r_cart = Array2::from_shape_fn((nr, DIM), |(ir, axis)| {
             (0..DIM)
                 .map(|component| self.hamR[[ir, component]] as f64 * self.lat[[component, axis]])
                 .sum::<f64>()
-        })
+        });
+        let hopping_magnitudes = self
+            .ham
+            .fold_axis(Axis(0), 0.0, |sum, value| sum + value.norm());
+        DerivativeInput {
+            r_cart,
+            hopping_magnitudes,
+        }
+    }
+
+    fn derivative_phase(&self, ir: usize, k: ArrayView1<'_, f64>) -> Complex64 {
+        // Remove whole periods before rounding the product for long, nearly cancelling bonds.
+        let cycles = (0..DIM)
+            .map(|axis| {
+                let r = self.hamR[[ir, axis]] as f64;
+                let q = k[axis] - k[axis].round();
+                r.mul_add(q, -(r * q).round())
+            })
+            .sum::<f64>();
+        // Exact quarter turns keep sin(π) noise from splitting a quadratic contact.
+        let turns = (4.0 * cycles).round();
+        let (sin, cos) = (TAU * (cycles - 0.25 * turns)).sin_cos();
+        match (turns as i32).rem_euclid(4) {
+            0 => Complex64::new(cos, sin),
+            1 => Complex64::new(-sin, cos),
+            2 => Complex64::new(-cos, -sin),
+            _ => Complex64::new(sin, -cos),
+        }
     }
 
     fn directional_matrices_at(
         &self,
         k: ArrayView1<'_, f64>,
-        r_cart: &Array2<f64>,
+        input: &DerivativeInput,
         direction: &[f64],
     ) -> (Array2<Complex64>, Array2<Complex64>, Array2<Complex64>) {
         let nr = self.hamR.nrows();
-        let nsta = self.nsta();
         let mut coefficients = Array2::<Complex64>::zeros((3, nr));
         for ir in 0..nr {
-            let dot = (0..DIM)
-                .map(|axis| self.hamR[[ir, axis]] as f64 * k[axis])
-                .sum::<f64>();
-            let phase = Complex64::from_polar(1.0, TAU * dot);
+            let phase = self.derivative_phase(ir, k);
             let rw = (0..DIM)
-                .map(|axis| r_cart[[ir, axis]] * direction[axis])
+                .map(|axis| input.r_cart[[ir, axis]] * direction[axis])
                 .sum::<f64>();
             coefficients[[0, ir]] = phase;
             coefficients[[1, ir]] = phase * Complex64::new(0.0, rw);
             coefficients[[2, ir]] = phase * Complex64::new(-rw * rw, 0.0);
         }
-        let mut matrices =
-            fourier_matrices(fourier_sum(&coefficients.view(), &self.ham), nsta).into_iter();
+        let mut matrices = fourier_matrices(&coefficients, &self.ham).into_iter();
         (
             matrices.next().expect("Hamiltonian Fourier block"),
             matrices.next().expect("first derivative Fourier block"),
@@ -435,7 +463,7 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     fn full_derivative_matrices_at(
         &self,
         k: ArrayView1<'_, f64>,
-        r_cart: &Array2<f64>,
+        input: &DerivativeInput,
         include_hessian: bool,
     ) -> (
         Array2<Complex64>,
@@ -443,31 +471,27 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         Vec<Array2<Complex64>>,
     ) {
         let nr = self.hamR.nrows();
-        let nsta = self.nsta();
         let second_count = if include_hessian { DIM * DIM } else { 0 };
         let rows = 1 + DIM + second_count;
         let mut coefficients = Array2::<Complex64>::zeros((rows, nr));
         for ir in 0..nr {
-            let dot = (0..DIM)
-                .map(|axis| self.hamR[[ir, axis]] as f64 * k[axis])
-                .sum::<f64>();
-            let phase = Complex64::from_polar(1.0, TAU * dot);
+            let phase = self.derivative_phase(ir, k);
             coefficients[[0, ir]] = phase;
             for alpha in 0..DIM {
-                coefficients[[1 + alpha, ir]] = phase * Complex64::new(0.0, r_cart[[ir, alpha]]);
+                coefficients[[1 + alpha, ir]] =
+                    phase * Complex64::new(0.0, input.r_cart[[ir, alpha]]);
             }
             if include_hessian {
                 for alpha in 0..DIM {
                     for beta in 0..DIM {
                         let row = 1 + DIM + alpha * DIM + beta;
-                        let product = r_cart[[ir, alpha]] * r_cart[[ir, beta]];
+                        let product = input.r_cart[[ir, alpha]] * input.r_cart[[ir, beta]];
                         coefficients[[row, ir]] = phase * Complex64::new(-product, 0.0);
                     }
                 }
             }
         }
-        let mut matrices =
-            fourier_matrices(fourier_sum(&coefficients.view(), &self.ham), nsta).into_iter();
+        let mut matrices = fourier_matrices(&coefficients, &self.ham).into_iter();
         let h = matrices.next().expect("Hamiltonian Fourier block");
         let mut v_axes = Vec::with_capacity(DIM);
         for _ in 0..DIM {
@@ -483,13 +507,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     fn band_derivatives_projected_point(
         &self,
         k: ArrayView1<'_, f64>,
-        r_cart: &Array2<f64>,
+        input: &DerivativeInput,
         direction: &[f64],
         operator: &Array2<Complex64>,
     ) -> Result<PointDerivatives> {
-        let (h, v, w) = self.directional_matrices_at(k, r_cart, direction);
+        let (h, v, w) = self.directional_matrices_at(k, input, direction);
         validate_directional_matrices(&h, &v, &w, operator, self.nsta())?;
-        let analysis = analyze_blocks(&h, &v, &w, operator)?;
+        let analysis = analyze_blocks(&h, &input.hopping_magnitudes, &v, &w, operator)?;
         if let Some(message) = analysis.undecidable_slopes {
             return Err(TbError::AmbiguousBandBasis {
                 context: "band_derivatives_projected",
@@ -514,12 +538,13 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     fn band_hessian_point(
         &self,
         k: ArrayView1<'_, f64>,
-        r_cart: &Array2<f64>,
+        input: &DerivativeInput,
     ) -> Result<Array3<f64>> {
         let nsta = self.nsta();
-        let (h, v_axes, w_axes) = self.full_derivative_matrices_at(k, r_cart, true);
+        let (h, v_axes, w_axes) = self.full_derivative_matrices_at(k, input, true);
         validate_full_matrices(&h, &v_axes, &w_axes, nsta)?;
-        let (energies, vectors) = isolated_eigensystem(&h, "band_hessian")?;
+        let (energies, vectors) =
+            isolated_eigensystem(&h, &input.hopping_magnitudes, "band_hessian")?;
         let v_band: Vec<Array2<Complex64>> = v_axes
             .iter()
             .map(|v| transform_basis(&vectors, v))
@@ -568,13 +593,14 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
     fn expectation_gradient_point(
         &self,
         k: ArrayView1<'_, f64>,
-        r_cart: &Array2<f64>,
+        input: &DerivativeInput,
         operator: &Array2<Complex64>,
     ) -> Result<Array2<f64>> {
         let nsta = self.nsta();
-        let (h, v_axes, _) = self.full_derivative_matrices_at(k, r_cart, false);
+        let (h, v_axes, _) = self.full_derivative_matrices_at(k, input, false);
         validate_first_matrices(&h, &v_axes, operator, nsta)?;
-        let (energies, vectors) = isolated_eigensystem(&h, "expectation_gradient")?;
+        let (energies, vectors) =
+            isolated_eigensystem(&h, &input.hopping_magnitudes, "expectation_gradient")?;
         let o_band = transform_basis(&vectors, operator);
         if !matrix_is_finite(&o_band) {
             return Err(TbError::InvalidBandDerivativeParameter {
@@ -617,6 +643,11 @@ impl<const SPIN: bool, const DIM: usize, R: RMatrixData> Model<SPIN, DIM, R> {
         }
         Ok(gradient)
     }
+}
+
+struct DerivativeInput {
+    r_cart: Array2<f64>,
+    hopping_magnitudes: Array2<f64>,
 }
 
 struct PointDerivatives {
@@ -676,6 +707,10 @@ fn validate_operator(operator: &Array2<Complex64>, nsta: usize) -> Result<()> {
     check_hermitian_matrix(operator, "operator")
 }
 
+fn hermitian_tolerance(matrix: &Array2<Complex64>) -> f64 {
+    1e-10 * matrix.iter().map(|z| z.norm()).fold(0.0_f64, f64::max)
+}
+
 fn check_hermitian_matrix(matrix: &Array2<Complex64>, parameter: &'static str) -> Result<()> {
     let n = matrix.nrows();
     if matrix.ncols() != n {
@@ -690,10 +725,9 @@ fn check_hermitian_matrix(matrix: &Array2<Complex64>, parameter: &'static str) -
             message: "matrix elements must be finite".into(),
         });
     }
-    let scale = matrix.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
-    let tolerance = 1e-10 * scale;
+    let tolerance = hermitian_tolerance(matrix);
     for i in 0..n {
-        for j in 0..n {
+        for j in i..n {
             if (matrix[[i, j]] - matrix[[j, i]].conj()).norm() > tolerance {
                 return Err(TbError::InvalidBandDerivativeParameter {
                     parameter,
@@ -771,17 +805,19 @@ struct EigenSystem {
     energies: Array1<f64>,
     vectors: Array2<Complex64>,
     scale: f64,
+    residuals: Array1<f64>,
     residual: f64,
 }
 
-fn eigen_residual_max(
+fn eigen_residuals(
     matrix: &Array2<Complex64>,
     energies: &Array1<f64>,
     vectors: &Array2<Complex64>,
-) -> f64 {
+) -> Array1<f64> {
     let n = matrix.nrows();
-    let mut residual = 0.0_f64;
+    let mut residuals = Array1::<f64>::zeros(n);
     for band in 0..n {
+        let mut residual = 0.0_f64;
         for alpha in 0..n {
             let mut value = Complex64::new(0.0, 0.0);
             for beta in 0..n {
@@ -790,8 +826,9 @@ fn eigen_residual_max(
             value -= vectors[[band, alpha]] * energies[band];
             residual = residual.max(value.norm());
         }
+        residuals[band] = residual;
     }
-    residual
+    residuals
 }
 
 fn hermitian_eigensystem(matrix: &Array2<Complex64>) -> Result<EigenSystem> {
@@ -803,11 +840,13 @@ fn hermitian_eigensystem(matrix: &Array2<Complex64>) -> Result<EigenSystem> {
     }
     let (energies, vectors) = eigh_full(matrix, UPLO::Lower)?;
     let scale = matrix.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
-    let residual = eigen_residual_max(matrix, &energies, &vectors);
+    let residuals = eigen_residuals(matrix, &energies, &vectors);
+    let residual = residuals.iter().copied().fold(0.0_f64, f64::max);
     if energies.iter().any(|value| !value.is_finite())
         || vectors
             .iter()
             .any(|z| !z.re.is_finite() || !z.im.is_finite())
+        || residuals.iter().any(|value| !value.is_finite())
         || !residual.is_finite()
     {
         return Err(TbError::Other(
@@ -818,6 +857,7 @@ fn hermitian_eigensystem(matrix: &Array2<Complex64>) -> Result<EigenSystem> {
         energies,
         vectors,
         scale,
+        residuals,
         residual,
     })
 }
@@ -832,6 +872,38 @@ fn numerical_tolerance(scale: f64, size: usize, residual: f64) -> f64 {
     const EPS_FACTOR: f64 = 64.0;
     const RESIDUAL_FACTOR: f64 = 8.0;
     EPS_FACTOR * f64::EPSILON * (size.max(1) as f64) * scale.abs() + RESIDUAL_FACTOR * residual
+}
+
+fn energy_tolerance<'a>(
+    h: &Array2<Complex64>,
+    hopping_magnitudes: &Array2<f64>,
+    eigen: &'a EigenSystem,
+) -> Result<impl Fn(usize, usize) -> f64 + 'a> {
+    let nsta = h.nrows();
+    let support = eigen.vectors.mapv(|value| value.norm());
+    let h_magnitude = h.mapv(|value| value.norm());
+    let contract = |matrix: &Array2<f64>| {
+        let weighted = support.dot(matrix);
+        Array1::from_shape_fn(nsta, |band| weighted.row(band).dot(&support.row(band)))
+    };
+    let scales = contract(&h_magnitude);
+    // Even an exact eigenpair of H(k) cannot detect rounding in a cancelled Fourier sum.
+    let cancellation = (hopping_magnitudes - &h_magnitude).mapv_into(|x| x.max(0.0));
+    let fourier = contract(&cancellation).mapv_into(|scale| numerical_tolerance(scale, 1, 0.0));
+    if scales.iter().chain(&fourier).any(|x| !x.is_finite()) {
+        return Err(TbError::InvalidBandDerivativeParameter {
+            parameter: "derivative",
+            message: "nonfinite local energy rounding scale for band derivatives".into(),
+        });
+    }
+    let global = numerical_tolerance(eigen.scale, nsta, eigen.residual);
+    Ok(move |i, j| {
+        let support_scale = scales[i].max(scales[j]);
+        let energy_scale = eigen.energies[i].abs().max(eigen.energies[j].abs());
+        let residual = eigen.residuals[i].max(eigen.residuals[j]);
+        let solver = numerical_tolerance(support_scale.min(energy_scale), nsta, residual);
+        solver.min(global).max(fourier[i].max(fourier[j]))
+    })
 }
 
 /// Local band-basis magnitude including `P`-`Q` couplings.
@@ -923,54 +995,96 @@ fn projected_trusted_tolerance(rounding_scale: f64, size: usize, residual: f64) 
         + RESIDUAL_FACTOR * residual.abs()
 }
 
-fn group_sorted_values(values: &Array1<f64>, tolerance: f64) -> Vec<(usize, usize)> {
+fn group_sorted_values_by<F>(values: &Array1<f64>, tolerance: F) -> Vec<(usize, usize)>
+where
+    F: Fn(usize, usize) -> f64,
+{
     let mut groups = Vec::new();
     if values.is_empty() {
         return groups;
     }
     let mut start = 0usize;
-    for index in 1..values.len() {
-        // Compare with the group's first value (the anchor), not the previous
-        // entry: chaining adjacent sub-tolerance gaps could otherwise fold a
-        // deeply offset value into the group even though its total span from
-        // the anchor exceeds the tolerance.
-        if (values[index] - values[start]).abs() > tolerance {
-            groups.push((start, index));
-            start = index;
+    let mut boundary = 0usize;
+    while boundary < values.len() {
+        // Exact equal values form one atomic contiguous segment. Merge a new
+        // segment only when every existing group member is compatible with
+        // every member of the new segment; pairwise tolerance need not be
+        // uniform, so checking only the group's anchor is insufficient.
+        let mut run_end = boundary + 1;
+        while run_end < values.len() && values[run_end] == values[boundary] {
+            run_end += 1;
         }
+        if boundary > 0 {
+            let compatible = (start..boundary).all(|existing| {
+                (boundary..run_end).all(|candidate| {
+                    (values[candidate] - values[existing]).abs() <= tolerance(existing, candidate)
+                })
+            });
+            if !compatible {
+                groups.push((start, boundary));
+                start = boundary;
+            }
+        }
+        boundary = run_end;
     }
     groups.push((start, values.len()));
     groups
 }
 
-fn fourier_matrices(blocks: Array2<Complex64>, nsta: usize) -> Vec<Array2<Complex64>> {
-    blocks
+fn group_sorted_values(values: &Array1<f64>, tolerance: f64) -> Vec<(usize, usize)> {
+    group_sorted_values_by(values, |_, _| tolerance)
+}
+
+fn fourier_matrices(
+    coefficients: &Array2<Complex64>,
+    ham: &Array3<Complex64>,
+) -> Vec<Array2<Complex64>> {
+    let nsta = ham.len_of(Axis(1));
+    fourier_sum(&coefficients.view(), ham)
         .outer_iter()
-        .map(|row| {
-            let data: Vec<Complex64> = row.iter().copied().collect();
-            Array2::from_shape_vec((nsta, nsta), data).expect("Fourier block shape")
+        .zip(coefficients.outer_iter())
+        .map(|(row, weights)| {
+            let mut matrix =
+                Array2::from_shape_vec((nsta, nsta), row.to_vec()).expect("Fourier block shape");
+            let tolerance = hermitian_tolerance(&matrix);
+            let recompute = |i: usize, j: usize| {
+                weights
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &w)| w * ham[[r, i, j]])
+                    .sum::<Complex64>()
+            };
+            for i in 0..nsta {
+                for j in i..nsta {
+                    // Recheck fused-product roundoff without imposing Hermiticity on the input.
+                    if (matrix[[i, j]] - matrix[[j, i]].conj()).norm() > tolerance {
+                        matrix[[i, j]] = recompute(i, j);
+                        if i != j {
+                            matrix[[j, i]] = recompute(j, i);
+                        }
+                    }
+                }
+            }
+            matrix
         })
         .collect()
 }
 
 fn isolated_eigensystem(
     h: &Array2<Complex64>,
+    hopping_magnitudes: &Array2<f64>,
     context: &'static str,
 ) -> Result<(Array1<f64>, Array2<Complex64>)> {
-    let EigenSystem {
-        energies,
-        vectors,
-        scale,
-        residual,
-    } = hermitian_eigensystem(h)?;
-    let tolerance = numerical_tolerance(scale, h.nrows(), residual);
-    if let Some((start, _)) = group_sorted_values(&energies, tolerance)
-        .into_iter()
-        .find(|&(start, end)| end - start > 1)
-    {
-        let first = energies[start];
-        let second = energies[start + 1];
+    let eigen = hermitian_eigensystem(h)?;
+    let tolerance = energy_tolerance(h, hopping_magnitudes, &eigen)?;
+    for start in 0..eigen.energies.len().saturating_sub(1) {
+        let first = eigen.energies[start];
+        let second = eigen.energies[start + 1];
         let gap = second - first;
+        let tolerance = tolerance(start, start + 1);
+        if gap.is_finite() && gap > tolerance {
+            continue;
+        }
         return Err(TbError::AmbiguousBandBasis {
             context,
             message: format!(
@@ -979,24 +1093,29 @@ fn isolated_eigensystem(
             ),
         });
     }
-    Ok((energies, vectors))
+    drop(tolerance);
+    Ok((eigen.energies, eigen.vectors))
 }
 
 fn analyze_blocks(
     h: &Array2<Complex64>,
+    hopping_magnitudes: &Array2<f64>,
     v: &Array2<Complex64>,
     w: &Array2<Complex64>,
     operator: &Array2<Complex64>,
 ) -> Result<BlockAnalysis> {
     let nsta = h.nrows();
+    let eigen = hermitian_eigensystem(h)?;
+    let energy_groups = group_sorted_values_by(
+        &eigen.energies,
+        energy_tolerance(h, hopping_magnitudes, &eigen)?,
+    );
     let EigenSystem {
         energies,
         vectors,
-        scale,
         residual,
-    } = hermitian_eigensystem(h)?;
-    let energy_tol = numerical_tolerance(scale, nsta, residual);
-    let energy_groups = group_sorted_values(&energies, energy_tol);
+        ..
+    } = eigen;
     let has_multiplet = energy_groups.iter().any(|&(start, end)| end - start > 1);
     let v_magnitude = has_multiplet.then(|| v.mapv(|value| value.norm()));
     let w_magnitude = has_multiplet.then(|| w.mapv(|value| value.norm()));
@@ -1136,6 +1255,7 @@ fn analyze_blocks(
             vectors: u_a,
             scale: a_scale,
             residual: a_residual,
+            ..
         } = hermitian_eigensystem(&a)?;
         let (trusted_slope_tol, a_tol) = if m > 1 {
             let slope_rounding_scale = v_rounding_scale.max(a_scale);
@@ -1201,6 +1321,7 @@ fn analyze_blocks(
                 vectors: r_g,
                 scale: b_scale,
                 residual: b_residual,
+                ..
             } = hermitian_eigensystem(&b_sub)?;
             let b_tol = if s > 1 {
                 let curvature_scale = curvature_rounding_scale.max(b_scale);
@@ -1379,7 +1500,7 @@ fn analyze_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::group_sorted_values;
+    use super::{group_sorted_values, group_sorted_values_by};
     use ndarray::array;
 
     #[test]
@@ -1399,6 +1520,30 @@ mod tests {
         assert_eq!(
             group_sorted_values(&values, tolerance),
             vec![(0, 2), (2, 3)]
+        );
+    }
+
+    #[test]
+    fn value_grouping_checks_every_pair_under_nonuniform_tolerance() {
+        let values = array![0.0, 1.0, 2.0];
+        let tolerance = |first: usize, second: usize| {
+            if first == 1 && second == 2 { 0.0 } else { 3.0 }
+        };
+        assert_eq!(
+            group_sorted_values_by(&values, tolerance),
+            vec![(0, 2), (2, 3)]
+        );
+    }
+
+    #[test]
+    fn value_grouping_keeps_equal_run_whole_when_only_one_member_conflicts() {
+        let values = array![0.0, 1.0, 1.0];
+        let tolerance = |first: usize, second: usize| {
+            if first == 0 && second == 2 { 0.0 } else { 3.0 }
+        };
+        assert_eq!(
+            group_sorted_values_by(&values, tolerance),
+            vec![(0, 1), (1, 3)]
         );
     }
 }

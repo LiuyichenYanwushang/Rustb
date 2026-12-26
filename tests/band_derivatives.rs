@@ -1,8 +1,8 @@
 //! Black-box regression tests for band derivatives and operator expectations.
 //!
 //! Models use the periodic representations `sin q` (first derivative) and
-//! `1 - cos q` (second derivative) along a Cartesian direction on an oblique
-//! lattice. `q σz + λ q² σx` exercises eigenvector rotation; `q σz + δ σx`
+//! `1 - cos q` (second derivative) along a Cartesian direction on oblique or
+//! unit Cartesian lattices. `q σz + λ q² σx` exercises eigenvector rotation; `q σz + δ σx`
 //! keeps a small avoided gap. Analytic expectations are checked against
 //! independent finite differences, complex unitary conjugation and parallel
 //! batch ordering.
@@ -1557,5 +1557,591 @@ fn cancelled_curvature_reports_per_band_ambiguity_and_zero_cubic_gamma() {
             ANALYTIC_TOL,
             &format!("{label} cancelled-curvature cubic response"),
         );
+    }
+}
+
+/// `H(q) = diag(0, delta, F, 2F) + sin(q) sigma_x` on states 0 and 1: a tiny
+/// resolved gap between bands 0 and 1 with a decoupled far block of scale `F`.
+fn four_state_small_gap_model(delta: f64, far_scale: f64) -> Model<false, 2> {
+    let mut model = Model::<false, 2>::new(oblique_lattice(), Array2::zeros((4, 2)), None).unwrap();
+    model
+        .set_onsite(&array![0.0, delta, far_scale, 2.0 * far_scale], None)
+        .unwrap();
+    model
+        .add_hop(Complex64::new(0.0, -0.5), 0, 1, &array![1, 0], None)
+        .unwrap();
+    model
+        .add_hop(Complex64::new(0.0, 0.5), 0, 1, &array![-1, 0], None)
+        .unwrap();
+    model.validate().unwrap();
+    model
+}
+
+fn four_state_hadamard() -> FourByFour {
+    let h = 0.5;
+    [[h, h, h, h], [h, -h, h, -h], [h, h, -h, -h], [h, -h, -h, h]]
+}
+
+#[test]
+fn fourier_cancellation_preserves_crossings_away_from_gamma() {
+    for (kx, rx, hopping) in [
+        (0.5, 1, Complex64::new(0.0, -0.5)),
+        (0.5, 11, Complex64::new(0.0, -0.5)),
+        (2.0 / 3.0, 6, Complex64::new(0.0, -0.5)),
+        (-1.0 / 3.0, 6, Complex64::new(0.0, -0.5)),
+        (1.0 + 2.0 / 3.0, 6, Complex64::new(0.0, -0.5)),
+        (1.0 - 1.0 / 3.0, 12, Complex64::new(0.0, -0.5)),
+        (0.8, 5, Complex64::new(0.0, -0.5)),
+        (-0.2, 5, Complex64::new(0.0, -0.5)),
+        (0.125, 1, Complex64::new(0.5, 0.5)),
+    ] {
+        for n in [2, 3] {
+            let mut model =
+                Model::<false, 2>::new(Array2::eye(2), Array2::zeros((n, 2)), None).unwrap();
+            if n == 3 {
+                model.set_onsite(&array![0.0, 0.0, 1.0], None).unwrap();
+            }
+            model.add_hop(hopping, 0, 0, &array![rx, 0], None).unwrap();
+            model.add_hop(-hopping, 1, 1, &array![rx, 0], None).unwrap();
+            for sign in [-1, 1] {
+                model
+                    .add_hop(
+                        Complex64::new(0.0, -0.5 * sign as f64),
+                        0,
+                        1,
+                        &array![0, sign],
+                        None,
+                    )
+                    .unwrap();
+            }
+            let k = array![kx, 0.0];
+            let op = Array2::eye(n);
+            let result = model
+                .band_derivatives_projected(at(&k.view()), [0.0, 1.0], &op)
+                .unwrap();
+            assert_close(
+                &f64_values(result.velocity.iter()),
+                &[-1.0, 1.0, 0.0][..n],
+                1e-12,
+                "crossing slopes",
+            );
+            assert!(result.curvature.iter().all(|c| c.abs() < 1e-12));
+            assert!(matches!(
+                model.band_hessian(at(&k.view())),
+                Err(TbError::AmbiguousBandBasis { .. })
+            ));
+            assert!(matches!(
+                model.expectation_gradient(at(&k.view()), &op),
+                Err(TbError::AmbiguousBandBasis { .. })
+            ));
+
+            let nearby = array![kx + 1e-12, 0.0];
+            let isolated = model.band_hessian(at(&nearby.view())).unwrap();
+            assert!(isolated[[1, 1, 0]] < -1e10 && isolated[[1, 1, 1]] > 1e10);
+            if kx == 0.125 {
+                let k = array![0.125000063, 0.0];
+                let hessian = model.band_hessian(at(&k.view())).unwrap();
+                let q = std::f64::consts::TAU * k[0];
+                assert!((hessian[[0, 0, 0]] - (q.sin() - q.cos())).abs() < 1e-12);
+                let mut split = model.clone();
+                split.ham[[0, 0, 0]].re = 1e-13;
+                for x in [kx, kx + 1024.0] {
+                    let point = array![x, 0.0];
+                    let hessian = split.band_hessian(at(&point.view())).unwrap();
+                    assert!(hessian[[1, 1, 0]] < -1e13 && hessian[[1, 1, 1]] > 1e13);
+                }
+            }
+
+            model.ham[[0, 0, 0]].im += 1e-5;
+            assert!(matches!(
+                model.band_hessian(at(&k.view())),
+                Err(TbError::InvalidBandDerivativeParameter {
+                    parameter: "hamiltonian",
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[test]
+fn cosine_crossing_at_one_third_has_equivalent_slopes() {
+    let mut model = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((3, 2)), None).unwrap();
+    model.set_onsite(&array![1.0, -1.0, 1.0], None).unwrap();
+    model.add_hop(1.0, 0, 0, &array![11, 0], None).unwrap();
+    model.add_hop(-1.0, 1, 1, &array![11, 0], None).unwrap();
+    for r in [-1, 1] {
+        model
+            .add_hop(
+                Complex64::new(0.0, -0.5 * r as f64),
+                0,
+                1,
+                &array![0, r],
+                None,
+            )
+            .unwrap();
+    }
+    for x in [2.0 / 3.0, -1.0 / 3.0] {
+        let k = array![x, 0.0];
+        let result = model
+            .band_derivatives_projected(at(&k.view()), [0.0, 1.0], &Array2::eye(3))
+            .unwrap();
+        assert_close(
+            &f64_values(result.velocity.iter()),
+            &[-1.0, 1.0, 0.0],
+            1e-12,
+            "cosine crossing",
+        );
+        assert!(matches!(
+            model.band_hessian(at(&k.view())),
+            Err(TbError::AmbiguousBandBasis { .. })
+        ));
+    }
+}
+
+#[test]
+fn long_harmonic_retains_resolved_minimum_gap() {
+    let delta = 2.0_f64.powi(-44);
+    let mut model = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((3, 2)), None).unwrap();
+    model
+        .set_onsite(&array![1.0 + delta, -1.0 - delta, 1.0], None)
+        .unwrap();
+    for (i, t) in [(0, -0.5), (1, 0.5)] {
+        model.add_hop(t, i, i, &array![64, 0], None).unwrap();
+    }
+    for r in [-1, 1] {
+        model
+            .add_hop(
+                Complex64::new(0.0, -0.5 * r as f64),
+                0,
+                1,
+                &array![0, r],
+                None,
+            )
+            .unwrap();
+    }
+    for x in [0.0, 0.125, 0.25, 0.5] {
+        let k = array![x, 0.0];
+        let result = model
+            .band_derivatives_projected(at(&k.view()), [0.0, 1.0], &Array2::eye(3))
+            .unwrap();
+        assert_close(
+            &f64_values(result.curvature.iter()),
+            &[-1.0 / delta, 1.0 / delta, 0.0],
+            1e-12,
+            "long harmonic gap",
+        );
+        assert_eq!(
+            model.band_hessian(at(&k.view())).unwrap()[[1, 1, 0]],
+            -1.0 / delta
+        );
+    }
+}
+
+#[test]
+fn zone_boundary_quadratic_contact_resolves_curvature_not_spurious_slopes() {
+    let mut model = Model::<false, 1>::new(Array2::eye(1), Array2::zeros((2, 1)), None).unwrap();
+    model.set_onsite(&array![1.0, -1.0], None).unwrap();
+    model.add_hop(1.0, 0, 1, &array![0], None).unwrap();
+    model.add_hop(0.5, 0, 0, &array![1], None).unwrap();
+    model.add_hop(-0.5, 1, 1, &array![1], None).unwrap();
+    for r in [-2, 2] {
+        model.add_hop(-0.5, 0, 1, &array![r], None).unwrap();
+    }
+    let k = array![0.5];
+    let result = model
+        .band_derivatives_projected(at(&k.view()), [1.0], &Array2::eye(2))
+        .unwrap();
+    let curvature = 17.0_f64.sqrt();
+    assert_close(
+        &f64_values(result.curvature.iter()),
+        &[-curvature, curvature],
+        1e-12,
+        "quadratic contact",
+    );
+    let sigma_x = array![[0.0, 1.0], [1.0, 0.0]].mapv(Complex64::from);
+    assert!(matches!(
+        model.band_derivatives_projected(at(&k.view()), [1.0], &sigma_x),
+        Err(TbError::ThirdOrderEffectiveTermRequired { .. })
+    ));
+}
+
+#[test]
+fn long_bond_phase_preserves_equivalent_crossings() {
+    for (r, x, y) in [
+        (10, 0.44, 0.19),
+        (11, 0.74, 0.24),
+        (11, -0.26, 0.24),
+        (4, 1.0 / 3.0, -2.0 / 3.0),
+        (4, 1.0 / 3.0, 1.0 / 3.0),
+    ] {
+        let mut model =
+            Model::<false, 3>::new(Array2::eye(3), Array2::zeros((3, 3)), None).unwrap();
+        model.set_onsite(&array![0.0, 0.0, 1.0], None).unwrap();
+        for (i, sign) in [(0, -0.5), (1, 0.5)] {
+            model
+                .add_hop(Complex64::new(0.0, sign), i, i, &array![r, -r, 0], None)
+                .unwrap();
+        }
+        for z in [-1, 1] {
+            model
+                .add_hop(
+                    Complex64::new(0.0, -0.5 * z as f64),
+                    0,
+                    1,
+                    &array![0, 0, z],
+                    None,
+                )
+                .unwrap();
+        }
+        let k = array![x, y, 0.0];
+        let result = model
+            .band_derivatives_projected(at(&k.view()), [0.0, 0.0, 1.0], &Array2::eye(3))
+            .unwrap();
+        assert_close(
+            &f64_values(result.velocity.iter()),
+            &[-1.0, 1.0, 0.0],
+            1e-12,
+            "long bond slopes",
+        );
+        assert!(result.curvature.iter().all(|c| c.abs() < 1e-12));
+        assert!(matches!(
+            model.band_hessian(at(&k.view())),
+            Err(TbError::AmbiguousBandBasis { .. })
+        ));
+    }
+}
+
+#[test]
+fn off_diagonal_cancellation_keeps_hermitian_derivatives() {
+    let mut model = Model::<false, 2>::new(Array2::eye(2), Array2::zeros((3, 2)), None).unwrap();
+    model.set_onsite(&array![0.0, 0.0, 1.0], None).unwrap();
+    for (i, j) in [(0, 1), (1, 0)] {
+        model
+            .add_hop(Complex64::new(0.5, 0.5), i, j, &array![1, 0], None)
+            .unwrap();
+    }
+    for (i, sign) in [(0, -0.5), (1, 0.5)] {
+        model
+            .add_hop(Complex64::new(0.0, sign), i, i, &array![0, 1], None)
+            .unwrap();
+    }
+    let k = array![0.125, 0.0];
+    let result = model
+        .band_derivatives_projected(at(&k.view()), [1.0, 0.0], &Array2::eye(3))
+        .unwrap();
+    let slope = std::f64::consts::SQRT_2;
+    assert_close(
+        &f64_values(result.velocity.iter()),
+        &[-slope, slope, 0.0],
+        1e-12,
+        "rotated crossing slopes",
+    );
+    assert!(result.curvature.iter().all(|c| c.abs() < 1e-12));
+    model.set_onsite(&array![0.0, 0.0, 0.0], None).unwrap();
+    let result = model
+        .band_derivatives_projected(at(&k.view()), [0.0, 1.0], &Array2::eye(3))
+        .unwrap();
+    assert_close(
+        &f64_values(result.velocity.iter()),
+        &[-1.0, 0.0, 1.0],
+        1e-12,
+        "threefold crossing slopes",
+    );
+    model.ham[[0, 0, 1]].re += 1e-5;
+    assert!(matches!(
+        model.band_hessian(at(&k.view())),
+        Err(TbError::InvalidBandDerivativeParameter {
+            parameter: "hamiltonian",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn small_resolvable_gap_is_not_merged_by_far_bands() {
+    const DELTA: f64 = 1.0e-13;
+    let k = array![0.0, 0.0];
+    let operator = Array2::<Complex64>::eye(4);
+    let expected_curvature = [-2.0 / DELTA, 2.0 / DELTA, 0.0, 0.0];
+    for far_scale in [1.0_f64, 1.0e6, 67_108_864.0] {
+        let model = four_state_small_gap_model(DELTA, far_scale);
+        let result = model
+            .band_derivatives_projected(at(&k.view()), [1.0, 0.0], &operator)
+            .unwrap();
+        let energies = f64_values(result.energies.iter());
+        let gap = energies[1] - energies[0];
+        assert!(
+            (gap - DELTA).abs() <= 1e-8 * DELTA,
+            "far_scale={far_scale:e}: resolved gap {gap:e} must match analytic {DELTA:e}, energies {energies:?}"
+        );
+        assert_close(
+            &energies,
+            &[0.0, DELTA, far_scale, 2.0 * far_scale],
+            1e-12,
+            &format!("far_scale={far_scale:e} energies"),
+        );
+        assert_close(
+            &f64_values(result.velocity.iter()),
+            &[0.0; 4],
+            1e-12,
+            &format!("far_scale={far_scale:e} velocity"),
+        );
+        assert_close(
+            &f64_values(result.curvature.iter()),
+            &expected_curvature,
+            1e-10,
+            &format!("far_scale={far_scale:e} curvature"),
+        );
+        // The isolated-band tensors share the local energy grouping and must
+        // accept the same resolved gap.
+        let hessian = model.band_hessian(at(&k.view())).unwrap();
+        for band in 0..4 {
+            let bound = 1e-10 * (1.0 + expected_curvature[band].abs());
+            assert!(
+                (hessian[[0, 0, band]] - expected_curvature[band]).abs() <= bound,
+                "far_scale={far_scale:e}: hessian[{band}]={} expected {}",
+                hessian[[0, 0, band]],
+                expected_curvature[band]
+            );
+        }
+        let gradient = model
+            .expectation_gradient(at(&k.view()), &operator)
+            .unwrap();
+        assert_close(
+            &f64_values(gradient.iter()),
+            &[0.0; 8],
+            1e-12,
+            &format!("far_scale={far_scale:e} expectation gradient"),
+        );
+    }
+}
+
+#[test]
+fn true_degeneracy_with_far_bands_survives_basis_rotation() {
+    let gamma = array![0.0];
+    let identity = Array2::<Complex64>::eye(4);
+    let zero = [[0.0_f64; 4]; 4];
+    let hadamard = four_state_hadamard();
+    for far_scale in [1.0_f64, 1.0e6, 67_108_864.0] {
+        let h0 = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, far_scale, 0.0],
+            [0.0, 0.0, 0.0, 2.0 * far_scale],
+        ];
+        let v = [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let rotated_h0 = four_state_transform(&hadamard, &h0);
+        let rotated_v = four_state_transform(&hadamard, &v);
+        for (label, (model_h0, model_v)) in [
+            ("physical", (&h0, &v)),
+            ("hadamard", (&rotated_h0, &rotated_v)),
+        ] {
+            let model = four_state_model(model_h0, model_v, &zero);
+            let result = model
+                .band_derivatives_projected(at(&gamma.view()), [1.0], &identity)
+                .unwrap();
+            let energies = f64_values(result.energies.iter());
+            let spectral_scale = 2.0 * far_scale;
+            let energy_bound = 64.0 * f64::EPSILON * spectral_scale;
+            let low_gap = (energies[1] - energies[0]).abs();
+            assert!(
+                low_gap <= energy_bound,
+                "{label} far_scale={far_scale:e}: two low bands must share energy, gap {low_gap:e} > bound {energy_bound:e}, energies {energies:?}"
+            );
+            for (band, &energy) in energies[..2].iter().enumerate() {
+                assert!(
+                    energy.abs() <= energy_bound,
+                    "{label} far_scale={far_scale:e}: degenerate band {band} energy {energy:e} exceeds bound {energy_bound:e}"
+                );
+            }
+            for (offset, (&actual, expected)) in energies[2..]
+                .iter()
+                .zip([far_scale, 2.0 * far_scale])
+                .enumerate()
+            {
+                let bound = 64.0 * f64::EPSILON * spectral_scale.max(expected.abs());
+                assert!(
+                    (actual - expected).abs() <= bound,
+                    "{label} far_scale={far_scale:e}: far band {offset} energy {actual:e} does not match {expected:e} within {bound:e}"
+                );
+            }
+            assert_close(
+                &f64_values(result.velocity.iter()),
+                &[-1.0, 1.0, 0.0, 0.0],
+                1e-12,
+                &format!("{label} far_scale={far_scale:e} velocity"),
+            );
+            assert_close(
+                &f64_values(result.curvature.iter()),
+                &[0.0; 4],
+                1e-12,
+                &format!("{label} far_scale={far_scale:e} curvature"),
+            );
+            assert!(matches!(
+                model.band_hessian(at(&gamma.view())),
+                Err(TbError::AmbiguousBandBasis { .. })
+            ));
+            assert!(matches!(
+                model.expectation_gradient(at(&gamma.view()), &identity),
+                Err(TbError::AmbiguousBandBasis { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn nonzero_energy_offset_keeps_resolvable_small_diagonal_split() {
+    let lower = 1.0_f64;
+    let upper = lower + 8.0e-14_f64;
+    let split = upper - lower;
+    assert!(
+        split > 64.0 * f64::EPSILON * 4.0 * 1.2,
+        "test split {split:e} must stay above the old global tolerance"
+    );
+    let mut model = Model::<false, 2>::new(oblique_lattice(), Array2::zeros((4, 2)), None).unwrap();
+    model
+        .set_onsite(&array![lower, upper, 1.1, 1.2], None)
+        .unwrap();
+    model.validate().unwrap();
+    let k = array![0.0, 0.0];
+    let operator = Array2::<Complex64>::eye(4);
+    let result = model
+        .band_derivatives_projected(at(&k.view()), [1.0, 0.0], &operator)
+        .unwrap();
+    let energies = f64_values(result.energies.iter());
+    let offset_tolerance = 16.0 * f64::EPSILON * 4.0 * 1.2;
+    for (band, (&actual, expected)) in energies.iter().zip([lower, upper, 1.1, 1.2]).enumerate() {
+        assert!(
+            (actual - expected).abs() <= offset_tolerance,
+            "nonzero-offset diagonal energies[{band}] = {actual}, expected {expected}, tolerance {offset_tolerance:e}"
+        );
+    }
+    assert!(
+        (energies[1] - energies[0] - split).abs() <= offset_tolerance,
+        "diagonal split {split:e} must stay resolved, got energies {energies:?}"
+    );
+    assert_close(
+        &f64_values(result.velocity.iter()),
+        &[0.0; 4],
+        1e-12,
+        "nonzero-offset velocity",
+    );
+    assert_close(
+        &f64_values(result.curvature.iter()),
+        &[0.0; 4],
+        1e-12,
+        "nonzero-offset curvature",
+    );
+    let hessian = model.band_hessian(at(&k.view())).unwrap();
+    for band in 0..4 {
+        assert!(
+            hessian[[0, 0, band]].abs() <= 1e-12,
+            "nonzero-offset hessian[{band}]={}",
+            hessian[[0, 0, band]]
+        );
+    }
+    let gradient = model
+        .expectation_gradient(at(&k.view()), &operator)
+        .unwrap();
+    assert_close(
+        &f64_values(gradient.iter()),
+        &[0.0; 8],
+        1e-12,
+        "nonzero-offset expectation gradient",
+    );
+}
+
+/// `H(q) = (F * ones(2,2)) ⊕ diag(1e-8, 2e-8) + sin(q) sigma_x` on the last
+/// two states, on a unit Cartesian lattice. The rank-one far block has a zero
+/// eigenvalue whose eigenvector has support only on the far-scale entries,
+/// while the last two states carry a resolved 1e-8 gap with analytic
+/// curvatures ±2e8.
+fn four_state_rank_one_far_block_model(far_scale: f64) -> Model<false, 2> {
+    let mut model =
+        Model::<false, 2>::new(array![[1.0, 0.0], [0.0, 1.0]], Array2::zeros((4, 2)), None)
+            .unwrap();
+    model
+        .set_onsite(&array![far_scale, far_scale, 1.0e-8, 2.0e-8], None)
+        .unwrap();
+    model
+        .add_hop(Complex64::new(far_scale, 0.0), 0, 1, &array![0, 0], None)
+        .unwrap();
+    model
+        .add_hop(Complex64::new(0.0, -0.5), 2, 3, &array![1, 0], None)
+        .unwrap();
+    model
+        .add_hop(Complex64::new(0.0, 0.5), 2, 3, &array![-1, 0], None)
+        .unwrap();
+    model.validate().unwrap();
+    model
+}
+
+#[test]
+fn four_state_rank_one_far_block_keeps_analytical_low_pair_curvature() {
+    const DELTA: f64 = 1.0e-8;
+    let k = array![0.0, 0.0];
+    let operator = Array2::<Complex64>::eye(4);
+    let expected_curvatures = [0.0, -2.0 / DELTA, 2.0 / DELTA, 0.0];
+    for far_scale in [1.0e6, 67_108_864.0] {
+        let model = four_state_rank_one_far_block_model(far_scale);
+        let expected_energies = [0.0, DELTA, 2.0 * DELTA, 2.0 * far_scale];
+        let result = model
+            .band_derivatives_projected(at(&k.view()), [1.0, 0.0], &operator)
+            .unwrap();
+        let energies = f64_values(result.energies.iter());
+        let velocities = f64_values(result.velocity.iter());
+        let curvatures = f64_values(result.curvature.iter());
+        assert_eq!(energies.len(), 4, "far_scale={far_scale:e} energies");
+        assert_eq!(velocities.len(), 4, "far_scale={far_scale:e} velocities");
+        assert_eq!(curvatures.len(), 4, "far_scale={far_scale:e} curvatures");
+        for (band, (&actual, expected)) in energies.iter().zip(expected_energies).enumerate() {
+            let tol = 1.0e-10 * (1.0 + expected.abs());
+            assert!(
+                (actual - expected).abs() <= tol,
+                "far_scale={far_scale:e} projected energies[{band}] = {actual:e}, expected {expected:e}, tolerance {tol:e}, all {energies:?}"
+            );
+        }
+        assert_close(
+            &velocities,
+            &[0.0; 4],
+            1e-10,
+            &format!(
+                "far_scale={far_scale:e} rank-one far block projected velocity {velocities:?}"
+            ),
+        );
+        for (band, (&actual, expected)) in curvatures.iter().zip(expected_curvatures).enumerate() {
+            let tol = if expected == 0.0 {
+                1.0e-2
+            } else {
+                1.0e-6 * expected.abs()
+            };
+            assert!(
+                (actual - expected).abs() <= tol,
+                "far_scale={far_scale:e} projected curvatures[{band}] = {actual:e}, expected {expected:e}, tolerance {tol:e}, all {curvatures:?}"
+            );
+        }
+
+        let hessian = model.band_hessian(at(&k.view())).unwrap();
+        let hessian_values = (0..4).map(|band| hessian[[0, 0, band]]).collect::<Vec<_>>();
+        assert_eq!(hessian_values.len(), 4, "far_scale={far_scale:e} hessian");
+        for (band, (&actual, expected)) in
+            hessian_values.iter().zip(expected_curvatures).enumerate()
+        {
+            let tol = if expected == 0.0 {
+                1.0e-2
+            } else {
+                1.0e-6 * expected.abs()
+            };
+            assert!(
+                (actual - expected).abs() <= tol,
+                "far_scale={far_scale:e} hessian[{band}] = {actual:e}, expected {expected:e}, tolerance {tol:e}, all {hessian_values:?}"
+            );
+        }
     }
 }
