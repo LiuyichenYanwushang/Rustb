@@ -2325,7 +2325,7 @@ model.atoms[0].clear_magnetic_moment();
 let structural = model.crystal_symmetry(&SymmetryParameters::default())?;
 let kpoints = structural.high_symmetry_kpoints()?;
 let character_table = structural.character_table_at("GM")?;
-let character_columns = structural.character_table_operations()?;
+let database_group = structural.character_table_operations()?;
 
 let field_parameters = SymmetryParameters {
     external_fields: ExternalFields {
@@ -2350,9 +2350,10 @@ Magnetic order is separate. Every Atom has an optional finite Cartesian moment;
 `clear_magnetic_moment` removes it. Use
 `magnetic_crystal_symmetry_from_atoms` and
 `magnetic_irreducible_kmesh_from_atoms` for stored moments, or the explicit
-`&moments` variants for a per-call override. Character-table column headers
-come from `character_table_operations()` in canonical database basis; do not
-positionally pair them with `operations`, which stays in model basis. For
+`&moments` variants for a per-call override. Read the ordered Seitz columns
+from the character table header. `character_table_operations()` returns the
+full group in the verified data-Hall basis, not the ordered columns at a
+specific k point. Do not zip either with the model-basis `operations`. For
 mappings onto `KMesh` order, use
 `IrreducibleKMesh::rustb_full_to_irreducible`. The mesh methods are always
 Gamma-centered, matching `KMesh`; use `cryspglib::stabilized_reciprocal_mesh`

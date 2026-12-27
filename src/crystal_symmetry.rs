@@ -28,8 +28,8 @@
 //! let symmetry = model.crystal_symmetry(&SymmetryParameters::default())?;
 //! let points = symmetry.high_symmetry_kpoints()?;
 //! let table = symmetry.character_table_at("GM")?;
-//! let columns = symmetry.character_table_operations()?;
-//! assert!(!points.is_empty() && !table.is_empty() && !columns.is_empty());
+//! let group_ops = symmetry.character_table_operations()?;
+//! assert!(!points.is_empty() && !table.is_empty() && !group_ops.is_empty());
 //!
 //! // Uniform E/B fields already encoded in H are per-analysis context.
 //! let fields = SymmetryParameters {
@@ -65,13 +65,11 @@ use crate::error::{Result, TbError};
 
 use crate::model::{Model, RMatrixData};
 use cryspglib::irrep::LabelConvention;
-use cryspglib::irrep::corep::symmetry_operations_of;
 use cryspglib::irrep::magnetic_summary::{
     MagneticCharacterTableColumns, format_magnetic_character_table_with_columns,
     magnetic_irrep_summary_by_uni,
 };
-use cryspglib::irrep::query::{format_character_table, irreps_of, kpoints_of};
-use cryspglib::irrep::types::generated_data::SG_DATA_HALL;
+use cryspglib::irrep::query::{data_hall_number, format_character_table, irreps_of, kpoints_of};
 use cryspglib::spin_group::{
     CoplanarSpinGroup, CoplanarSpinSpaceGroup, SpinTolerances, detect_coplanar_spin_group,
     detect_coplanar_spin_space_group,
@@ -156,7 +154,7 @@ pub struct ExternalFields {
 pub struct CrystalSymmetryOperation {
     /// Integer fractional-coordinate rotation.
     pub rotation: [[i32; 3]; 3],
-    /// Fractional translation in the original model's lattice basis.
+    /// Fractional translation in the basis specified by the returning API.
     pub translation: [f64; 3],
     /// Whether the operation is anti-unitary.
     pub time_reversal: bool,
@@ -210,27 +208,32 @@ pub struct HighSymmetryKPoint {
 }
 
 impl CrystalSymmetryDataset {
-    fn ensure_database_symmetry_is_effective(&self) -> Result<()> {
+    fn checked_data_hall(&self) -> Result<cryspglib::HallNumber> {
         if self.field_preserving_operations.len() != self.operations.len() {
             return Err(TbError::FieldReducedSymmetryData {
                 structural_operations: self.operations.len(),
                 effective_operations: self.field_preserving_operations.len(),
             });
         }
-        if !(1..=230).contains(&self.spacegroup_number) {
-            return Err(TbError::InvalidCrystalSymmetryInput {
+        let sg =
+            cryspglib::SpaceGroupNumber::try_from(self.spacegroup_number).map_err(|error| {
+                TbError::InvalidCrystalSymmetryInput {
+                    parameter: "spacegroup_number",
+                    message: error.to_string(),
+                }
+            })?;
+        let data_hall =
+            data_hall_number(sg).ok_or_else(|| TbError::InvalidCrystalSymmetryInput {
                 parameter: "spacegroup_number",
-                message: format!("{} is outside 1..=230", self.spacegroup_number),
-            });
-        }
-        let data_hall = SG_DATA_HALL[self.spacegroup_number] as usize;
-        if data_hall != self.hall_number {
+                message: format!("no irrep data Hall setting for space group {sg}"),
+            })?;
+        if data_hall.get() != self.hall_number {
             return Err(TbError::UnsupportedHighSymmetrySetting {
                 detected_hall: self.hall_number,
-                data_hall,
+                data_hall: data_hall.get(),
             });
         }
-        Ok(())
+        Ok(data_hall)
     }
 
     /// Return high-symmetry records in both canonical and original model bases.
@@ -240,11 +243,11 @@ impl CrystalSymmetryDataset {
     /// different detected Hall setting is rejected instead of returning
     /// silently incorrect coordinates.
     pub fn high_symmetry_kpoints(&self) -> Result<Vec<HighSymmetryKPoint>> {
-        self.ensure_database_symmetry_is_effective()?;
+        self.checked_data_hall()?;
         let sg = self.spacegroup_number as u8;
         let irreps = irreps_of(sg);
         kpoints_of(sg, LabelConvention::Cdml)
-            .into_iter()
+            .iter()
             .map(|point| {
                 let (kx, ky, kz, denominator) = point.coords;
                 if denominator == 0 {
@@ -278,14 +281,14 @@ impl CrystalSymmetryDataset {
 
     /// Complete operation-column character table at a selected label.
     ///
-    /// Its operation columns use cryspglib's canonical database basis, not the
-    /// original model basis. Use [`Self::character_table_operations`] to obtain
-    /// the headers in exactly that order and coordinate frame.
+    /// Read the ordered Seitz columns from the table header. They are in the
+    /// irrep database basis, not the original model basis or necessarily in
+    /// the order of the full group from [`Self::character_table_operations`].
     pub fn character_table_at(&self, label: &str) -> Result<String> {
-        self.ensure_database_symmetry_is_effective()?;
+        self.checked_data_hall()?;
         let sg = self.spacegroup_number as u8;
         let mut matches = kpoints_of(sg, LabelConvention::Cdml)
-            .into_iter()
+            .iter()
             .filter(|point| point.labels.cdml == label);
         let point = matches
             .next()
@@ -306,20 +309,14 @@ impl CrystalSymmetryDataset {
         Ok(format_character_table(sg, kx, ky, kz, kd))
     }
 
-    /// Canonical operation columns used by [`Self::character_table_at`].
+    /// Full space-group operations in the verified irrep data-Hall setting.
     ///
-    /// These operations deliberately remain in the irrep database basis; they
-    /// must not be positionally matched against [`Self::operations`] for an
-    /// input cell related by a nontrivial basis transformation.
+    /// These are not the k-dependent columns of [`Self::character_table_at`]:
+    /// ordering, count and translation representatives may differ. Do not zip
+    /// them with the table or with [`Self::operations`] in the model basis.
     pub fn character_table_operations(&self) -> Result<Vec<CrystalSymmetryOperation>> {
-        self.ensure_database_symmetry_is_effective()?;
-        let sg = u8::try_from(self.spacegroup_number).map_err(|_| {
-            TbError::InvalidCrystalSymmetryInput {
-                parameter: "spacegroup_number",
-                message: format!("{} is outside 1..=230", self.spacegroup_number),
-            }
-        })?;
-        Ok(symmetry_operations_of(sg)?
+        let hall = self.checked_data_hall()?;
+        Ok(cryspglib::SymmetryOps::from_hall_number(hall)?
             .iter()
             .copied()
             .map(convert_operation)
@@ -1149,7 +1146,53 @@ mod tests {
     }
 
     #[test]
-    fn character_table_columns_expose_their_canonical_basis_operations() {
+    fn database_operations_use_the_verified_irrep_setting() {
+        // Isolate routing, not structure detection: SG 48 has two origin choices.
+        let mut dataset = simple_cubic()
+            .crystal_symmetry(&SymmetryParameters::default())
+            .unwrap();
+        dataset.spacegroup_number = 48;
+        dataset.hall_number = 229;
+        let operations = dataset.character_table_operations().unwrap();
+        assert_eq!(operations.len(), 8);
+        let expected: Vec<_> = cryspglib::SymmetryOps::from_database(229)
+            .unwrap()
+            .iter()
+            .copied()
+            .map(convert_operation)
+            .collect();
+        assert_eq!(operations, expected);
+        let points = dataset.high_symmetry_kpoints().unwrap();
+        assert!(points.iter().any(|p| p.label == "GM"));
+        assert!(points.iter().any(|p| p.canonical_coordinate != [0.0; 3]));
+        let table = dataset.character_table_at("GM").unwrap();
+        assert!(table.starts_with("// SG 48 k-point ("));
+        assert!(table.contains("| CDML | BC |"));
+        let inversion = [[-1, 0, 0], [0, -1, 0], [0, 0, -1]];
+        let op = operations
+            .iter()
+            .find(|op| op.rotation == inversion)
+            .unwrap();
+        assert_eq!(op.translation, [0.0; 3]); // At Hall 228 this is [0.5; 3].
+
+        dataset.hall_number = 228;
+        for result in [
+            dataset.high_symmetry_kpoints().map(|_| ()),
+            dataset.character_table_at("GM").map(|_| ()),
+            dataset.character_table_operations().map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(TbError::UnsupportedHighSymmetrySetting {
+                    detected_hall: 228,
+                    data_hall: 229
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn database_operations_remain_in_the_canonical_basis() {
         let mut model = simple_cubic();
         model.lat = array![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
         let dataset = model
@@ -1256,6 +1299,16 @@ mod tests {
         ));
         assert!(matches!(
             electric.character_table_at("GM"),
+            Err(TbError::FieldReducedSymmetryData { .. })
+        ));
+        assert!(matches!(
+            electric.character_table_operations(),
+            Err(TbError::FieldReducedSymmetryData { .. })
+        ));
+        let mut invalid = electric;
+        invalid.spacegroup_number = usize::MAX;
+        assert!(matches!(
+            invalid.character_table_at("missing"),
             Err(TbError::FieldReducedSymmetryData { .. })
         ));
         assert!(
