@@ -2324,8 +2324,19 @@ model.atoms[0].clear_magnetic_moment();
 
 let structural = model.crystal_symmetry(&SymmetryParameters::default())?;
 let kpoints = structural.high_symmetry_kpoints()?;
-let character_table = structural.character_table_at("GM")?;
-let database_group = structural.character_table_operations()?;
+for point in &kpoints {
+    let k_model = point.model_coordinate.components(); // [f64; 3] for model APIs
+    let k_data = point.canonical_coordinate.as_array(); // borrowed data-Hall components
+    println!("{}: model={k_model:?}, data={k_data:?}", point.label);
+}
+let table = structural.structured_character_table_at("GM")?;
+for row in table.rows() {
+    for (operation, character) in row.entries() {
+        println!("{} {operation:?}: {character:?}", row.irrep().ml);
+    }
+}
+let rendered = table.to_string(); // or structural.character_table_at("GM")? for text only
+let database_group = structural.data_hall_operations()?;
 
 let field_parameters = SymmetryParameters {
     external_fields: ExternalFields {
@@ -2350,11 +2361,26 @@ Magnetic order is separate. Every Atom has an optional finite Cartesian moment;
 `clear_magnetic_moment` removes it. Use
 `magnetic_crystal_symmetry_from_atoms` and
 `magnetic_irreducible_kmesh_from_atoms` for stored moments, or the explicit
-`&moments` variants for a per-call override. Read the ordered Seitz columns
-from the character table header. `character_table_operations()` returns the
-full group in the verified data-Hall basis, not the ordered columns at a
-specific k point. Do not zip either with the model-basis `operations`. For
-mappings onto `KMesh` order, use
+`&moments` variants for a per-call override.
+
+For structural high-symmetry points, `canonical_coordinate` is a
+`KPoint<DataHall>` and `model_coordinate` is a `KPoint<InputCell>`
+(`cryspglib::coordinates`). The detected Hall number must match the irrep
+setting, including its origin choice. For `x_standard = P x_input + p`,
+the model coordinate is `Pᵀ k_standard`, with no shift or folding. Use
+`.components()` or `.as_array()` only at a raw-coordinate boundary. Obtain
+the dataset from `model.crystal_symmetry(...)`; editing its public fields
+cannot change the detected setting or undo field reduction.
+
+`structured_character_table_at(label)` takes a unique CDML label. Each
+`row.entries()` pairs `table.columns()` in order with optional characters;
+`None` means the row lacks that operation, not that the character is zero.
+`character_table_at(label)` renders the same table. `data_hall_operations()`
+returns the full group in the verified data-Hall basis, **not** the ordered
+columns at a specific k point. Do not zip the character rows with either
+the full group or the model-basis `operations`.
+
+For mappings onto `KMesh` order, use
 `IrreducibleKMesh::rustb_full_to_irreducible`. The mesh methods are always
 Gamma-centered, matching `KMesh`; use `cryspglib::stabilized_reciprocal_mesh`
 directly for a shifted (Monkhorst-Pack) mesh.

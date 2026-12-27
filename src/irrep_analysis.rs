@@ -65,7 +65,9 @@ use crate::hamiltonian_symmetry::{
 };
 use crate::ndarray_lapack::eigh_full;
 use crate::{AtomicOrbitalBasis, Gauge, Model, RMatrixData};
-use cryspglib::irrep::magnetic_summary::{MagneticKPointSummary, magnetic_irrep_summary_by_uni};
+use cryspglib::irrep::magnetic_summary::{
+    MagneticCharacter, MagneticKPointSummary, magnetic_irrep_summary_by_uni,
+};
 use cryspglib::irrep::wigner::SettingTransform;
 use ndarray::{Array1, Array2, s};
 use ndarray_linalg::{LeastSquaresSvd, UPLO};
@@ -964,81 +966,38 @@ fn prepare_formal_coreps<const SPIN: bool>(
     point
         .coreps
         .iter()
-        .filter(|corep| {
+        .enumerate()
+        .filter(|(_, corep)| {
             !corep.source_irreps.is_empty()
                 && corep
                     .source_irreps
                     .iter()
                     .all(|source| source.spinor == SPIN)
         })
-        .map(|corep| {
+        .map(|(row, corep)| {
+            let invalid_row = |detail: String| TbError::IrrepCalculation {
+                message: format!(
+                    "SG {unitary_sg} k-point {} corep {}: strict summary {detail}",
+                    point.label, corep.label
+                ),
+            };
             if corep.dim == 0 {
-                return Err(formal_corep_error(
-                    unitary_sg,
-                    point,
-                    &corep.label,
-                    None,
-                    "strict summary contains a zero-dimensional corepresentation".to_string(),
-                ));
+                return Err(invalid_row(format!(
+                    "contains a zero-dimensional corepresentation (row {row})"
+                )));
             }
-            if corep.characters.len() != point.operations.len()
-                || corep.timerev.len() != point.operations.len()
-            {
-                return Err(formal_corep_error(
-                    unitary_sg,
-                    point,
-                    &corep.label,
-                    None,
-                    format!(
-                        "strict summary character/timerev lengths ({}, {}) disagree with {} operation columns",
-                        corep.characters.len(),
-                        corep.timerev.len(),
-                        point.operations.len()
-                    ),
-                ));
-            }
+            // Keep a slot for every original column. Antiunitary sewing is
+            // checked separately, never fitted as a trace (even for a defined zero).
             let characters = point
-                .operations
-                .iter()
-                .zip(&corep.timerev)
-                .zip(&corep.characters)
-                .enumerate()
-                .map(|(column, ((operation, &time_reversal), character))| {
-                    if operation.column != column || operation.time_reversal != time_reversal {
-                        return Err(formal_corep_error(
-                            unitary_sg,
-                            point,
-                            &corep.label,
-                            None,
-                            format!(
-                                "strict summary column {column} is not aligned with its operation metadata"
-                            ),
-                        ));
+                .character_cells(row)
+                .map_err(|error| invalid_row(error.to_string()))?
+                .map(|cell| match cell.character() {
+                    MagneticCharacter::Unitary(value) => Some(value),
+                    MagneticCharacter::Antiunitary(_) | MagneticCharacter::AntiunitaryPending => {
+                        None
                     }
-                    if operation.time_reversal {
-                        return Ok(None);
-                    }
-                    let value = character.ok_or_else(|| {
-                        formal_corep_error(
-                            unitary_sg,
-                            point,
-                            &corep.label,
-                            None,
-                            format!("unitary strict-summary column {column} is undefined"),
-                        )
-                    })?;
-                    if !value.re.is_finite() || !value.im.is_finite() {
-                        return Err(formal_corep_error(
-                            unitary_sg,
-                            point,
-                            &corep.label,
-                            None,
-                            format!("unitary strict-summary column {column} is non-finite: {value}"),
-                        ));
-                    }
-                    Ok(Some(value))
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect();
             Ok(FormalCorep {
                 label: corep.label.clone(),
                 dimension: corep.dim,
@@ -1046,23 +1005,6 @@ fn prepare_formal_coreps<const SPIN: bool>(
             })
         })
         .collect()
-}
-
-fn formal_corep_error(
-    unitary_sg: u8,
-    point: &MagneticKPointSummary,
-    corep_label: &str,
-    source: Option<&str>,
-    detail: String,
-) -> TbError {
-    TbError::IrrepCalculation {
-        message: format!(
-            "SG {unitary_sg} k-point {} corep {}{}: {detail}",
-            point.label,
-            corep_label,
-            source.map_or_else(String::new, |source| format!(" source {source}"))
-        ),
-    }
 }
 
 fn calculate_kpoint<const SPIN: bool, R: RMatrixData>(
@@ -2018,10 +1960,135 @@ mod tests {
                     .any(|character| character.im.abs() > 1.0),
                 "the regression must exercise a genuinely complex Type-C character"
             );
-            for (character, operation) in direct.characters.iter().zip(&point.operations) {
+            for (column, operation) in point.operations.iter().enumerate() {
+                let character = direct.characters[column];
                 assert_eq!(character.is_none(), operation.time_reversal);
+                if !operation.time_reversal {
+                    assert_eq!(character, corep.characters[column]);
+                }
             }
         }
+    }
+
+    fn p1_gamma_with_antiunitary_first(uni: usize) -> MagneticKPointSummary {
+        use cryspglib::irrep::magnetic_summary::magnetic_irrep_summary_from_ops;
+
+        let mut ops = cryspglib::SymmetryOps::from_magnetic_database(uni).unwrap();
+        ops.operations.sort_by_key(|op| !op.time_reversal);
+        magnetic_irrep_summary_from_ops(uni, &ops)
+            .unwrap()
+            .kpoints
+            .into_iter()
+            .find(|point| point.label == "GM")
+            .unwrap()
+    }
+
+    #[test]
+    fn strict_summary_keeps_defined_and_pending_antiunitary_slots() {
+        for (uni, spinor, antiunitary) in [
+            (
+                2,
+                false,
+                MagneticCharacter::Antiunitary(Complex64::new(1.0, 0.0)),
+            ),
+            (
+                2,
+                true,
+                MagneticCharacter::Antiunitary(Complex64::new(0.0, 0.0)),
+            ),
+            (3, false, MagneticCharacter::AntiunitaryPending),
+        ] {
+            let point = p1_gamma_with_antiunitary_first(uni);
+            let row = point
+                .coreps
+                .iter()
+                .position(|corep| corep.source_irreps[0].spinor == spinor)
+                .unwrap();
+            let source = &point.coreps[row];
+            let mut cells = point.character_cells(row).unwrap();
+            assert_eq!(cells.next().unwrap().character(), antiunitary);
+            assert!(matches!(
+                cells.next().unwrap().character(),
+                MagneticCharacter::Unitary(_)
+            ));
+            let formal = if spinor {
+                prepare_formal_coreps::<true>(1, &point)
+            } else {
+                prepare_formal_coreps::<false>(1, &point)
+            }
+            .unwrap();
+            assert_eq!(formal.len(), 1);
+            assert_eq!(formal[0].label, source.label);
+            assert_eq!(formal[0].dimension, source.dim);
+            assert_eq!(
+                formal[0].characters,
+                [None, Some(source.characters[1].unwrap())]
+            );
+        }
+    }
+
+    #[test]
+    fn strict_summary_checks_only_selected_rows_and_reports_original_indices() {
+        let mut point = p1_gamma_with_antiunitary_first(2);
+        let spinor = point
+            .coreps
+            .iter()
+            .find(|corep| corep.source_irreps[0].spinor)
+            .unwrap()
+            .clone();
+        // Malformed rows with no source, the opposite spin, or mixed sources
+        // must not be validated or renumber the selected row.
+        let mut scalar = spinor.clone();
+        scalar.source_irreps[0].spinor = false;
+        scalar.characters.clear();
+        let mut empty = scalar.clone();
+        empty.source_irreps.clear();
+        let mut mixed = spinor.clone();
+        mixed.source_irreps.push(scalar.source_irreps[0].clone());
+        mixed.dim = 0;
+        point.coreps = vec![empty, scalar, mixed, spinor];
+        let formal = prepare_formal_coreps::<true>(1, &point).unwrap();
+        assert_eq!(formal.len(), 1);
+        assert_eq!(formal[0].label, point.coreps[3].label);
+
+        let error = |point: &MagneticKPointSummary| {
+            let Err(TbError::IrrepCalculation { message }) =
+                prepare_formal_coreps::<true>(1, point)
+            else {
+                panic!("expected a formal corep error");
+            };
+            assert!(message.contains(&format!("SG 1 k-point GM corep {}", point.coreps[3].label)));
+            assert!(message.contains("row 3"), "{message}");
+            message
+        };
+        let mut bad = point.clone();
+        bad.coreps[3].dim = 0;
+        bad.coreps[3].characters.clear();
+        assert!(error(&bad).contains("zero-dimensional"));
+        bad.coreps[3].dim = point.coreps[3].dim;
+        assert!(error(&bad).contains("0 characters"));
+
+        let mut bad = point.clone();
+        bad.coreps[3].characters[1] = None;
+        assert!(error(&bad).contains("column 1"));
+        bad.coreps[3].characters[0] = Some(Complex64::new(0.0, f64::NAN));
+        assert!(error(&bad).contains("column 0"));
+        let mut bad = point.clone();
+        bad.operations[1].magnetic_operation_index = point.operations[0].magnetic_operation_index;
+        assert!(error(&bad).contains("column 1"));
+        let mut bad = point.clone();
+        bad.coreps[3].timerev[0] = false;
+        assert!(error(&bad).contains("column 0"));
+
+        point.operations.clear();
+        point.little_group_order = 0;
+        point.unitary_order = 0;
+        point.antiunitary_order = 0;
+        point.coreps[3].characters.clear();
+        point.coreps[3].timerev.clear();
+        let formal = prepare_formal_coreps::<true>(1, &point).unwrap();
+        assert_eq!(formal.len(), 1);
+        assert!(formal[0].characters.is_empty());
     }
 
     #[test]
@@ -2077,6 +2144,41 @@ mod tests {
                             summary.unitary_sg, point.label
                         )
                     });
+                    // Check each fitted row against the original strict table,
+                    // not just the number of coreps accepted in each spin sector.
+                    let mut fitted = coreps.iter();
+                    for (row, source) in point.coreps.iter().enumerate() {
+                        let first = source.source_irreps.first().unwrap_or_else(|| {
+                            panic!("UNI {uni} k-point {} row {row} has no source", point.label)
+                        });
+                        if first.spinor != spinor {
+                            continue;
+                        }
+                        assert!(
+                            source
+                                .source_irreps
+                                .iter()
+                                .all(|irrep| irrep.spinor == spinor)
+                        );
+                        let formal = fitted.next().expect("missing formal corep");
+                        assert_eq!(formal.label, source.label);
+                        assert_eq!(formal.dimension, source.dim);
+                        let cells = point.character_cells(row).unwrap();
+                        assert_eq!(formal.characters.len(), cells.len());
+                        for (column, cell) in cells.enumerate() {
+                            let expected = if cell.operation().time_reversal {
+                                None
+                            } else {
+                                Some(source.characters[column].expect("missing unitary character"))
+                            };
+                            assert_eq!(
+                                formal.characters[column], expected,
+                                "UNI {uni} k-point {} row {row} column {column}",
+                                point.label
+                            );
+                        }
+                    }
+                    assert!(fitted.next().is_none(), "unexpected extra formal corep");
                     formal_coreps += coreps.len();
                 }
             }
@@ -2102,24 +2204,47 @@ mod tests {
                 .unwrap_or_else(|error| panic!("UNI {uni} strict summary failed: {error:?}"));
             for point in &summary.kpoints {
                 points += 1;
-                for corep in &point.coreps {
+                for (row, corep) in point.coreps.iter().enumerate() {
                     assert_eq!(corep.characters.len(), point.operations.len());
-                    for (character, operation) in corep.characters.iter().zip(&point.operations) {
-                        match (character, operation.time_reversal) {
+                    assert_eq!(corep.timerev.len(), point.operations.len());
+                    let cells = point.character_cells(row).unwrap_or_else(|error| {
+                        panic!(
+                            "UNI {uni} k-point {} corep {}: {error}",
+                            point.label, corep.label
+                        )
+                    });
+                    assert_eq!(cells.len(), point.operations.len());
+                    for (column, cell) in cells.enumerate() {
+                        let operation = &point.operations[column];
+                        assert!(std::ptr::eq(cell.operation(), operation));
+                        assert_eq!(operation.column, column);
+                        assert_eq!(corep.timerev[column], operation.time_reversal);
+                        let expected = match (corep.characters[column], operation.time_reversal) {
                             (Some(value), false) => {
                                 assert!(value.re.is_finite() && value.im.is_finite());
                                 complex_unitary += usize::from(value.im != 0.0);
+                                MagneticCharacter::Unitary(value)
                             }
                             (Some(value), true) => {
                                 assert!(value.re.is_finite() && value.im.is_finite());
                                 defined_antiunitary += 1;
+                                MagneticCharacter::Antiunitary(value)
                             }
-                            (None, true) => pending_antiunitary += 1,
+                            (None, true) => {
+                                pending_antiunitary += 1;
+                                MagneticCharacter::AntiunitaryPending
+                            }
                             (None, false) => panic!(
                                 "UNI {uni} k-point {} corep {} has an undefined unitary column",
                                 point.label, corep.label
                             ),
-                        }
+                        };
+                        assert_eq!(
+                            cell.character(),
+                            expected,
+                            "UNI {uni} k-point {} row {row} column {column}",
+                            point.label
+                        );
                     }
                 }
             }
