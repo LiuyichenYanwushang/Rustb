@@ -70,11 +70,12 @@
 use crate::error::{Result, TbError};
 
 use crate::model::{Model, RMatrixData};
+use cryspglib::UniNumber;
 use cryspglib::coordinates::{DataHall, InputCell, KPoint, StandardCell, Transform};
 use cryspglib::irrep::LabelConvention;
 use cryspglib::irrep::magnetic_summary::{
-    MagneticCharacterTableColumns, format_magnetic_character_table_with_columns,
-    magnetic_irrep_summary_by_uni,
+    MagneticCharacterTableColumns, MagneticIrrepSummary,
+    format_magnetic_character_table_with_columns,
 };
 use cryspglib::irrep::query::{CharacterTable, character_table};
 use cryspglib::irrep::setting::{DataHallError, DataHallSetting};
@@ -92,7 +93,7 @@ use std::collections::BTreeMap;
 pub struct SymmetryParameters {
     /// Cartesian position tolerance.
     pub symprec: f64,
-    /// Angular tolerance in radians. A negative value requests automatic
+    /// Angular tolerance in degrees. A negative value requests automatic
     /// tolerance selection in cryspglib.
     pub angle_tolerance: f64,
     /// Optional uniform external fields used to determine the surviving
@@ -477,7 +478,7 @@ impl MagneticCrystalSymmetry {
     /// database setting.
     pub fn high_symmetry_kpoints(&self) -> Result<Vec<(String, [f64; 3])>> {
         self.ensure_database_symmetry_is_effective()?;
-        let summary = self.corep_summary()?;
+        let summary = corep_summary(self.uni_number)?;
         summary
             .kpoints
             .iter()
@@ -504,7 +505,7 @@ impl MagneticCrystalSymmetry {
     /// Formal magnetic character table at a selected fixed-k label.
     pub fn character_table_at(&self, label: &str, columns: MagneticTableColumns) -> Result<String> {
         self.ensure_database_symmetry_is_effective()?;
-        let summary = self.corep_summary()?;
+        let summary = corep_summary(self.uni_number)?;
         let mut matches = summary.kpoints.iter().filter(|point| point.label == label);
         let point = matches
             .next()
@@ -526,21 +527,19 @@ impl MagneticCrystalSymmetry {
         };
         Ok(format_magnetic_character_table_with_columns(point, columns))
     }
+}
 
-    fn corep_summary(&self) -> Result<cryspglib::irrep::magnetic_summary::MagneticIrrepSummary> {
-        if self.uni_number == 0 {
-            return Err(TbError::MagneticIrrepAnalysis {
-                uni: 0,
-                message: "the detected structure is non-magnetic".to_string(),
-            });
-        }
-        magnetic_irrep_summary_by_uni(self.uni_number).map_err(|error| {
-            TbError::MagneticIrrepAnalysis {
-                uni: self.uni_number,
-                message: format!("{error:?}"),
-            }
-        })
+pub(crate) fn corep_summary(uni: usize) -> Result<MagneticIrrepSummary> {
+    let invalid = |message| TbError::MagneticIrrepAnalysis { uni, message };
+    if uni == 0 {
+        return Err(invalid(
+            "the detected structure is non-magnetic".to_string(),
+        ));
     }
+    UniNumber::try_from(uni)
+        .map_err(|error| invalid(error.to_string()))?
+        .irrep_summary()
+        .map_err(|error| invalid(error.to_string()))
 }
 
 /// Symmetry-reduced reciprocal mesh with explicit multiplicities and weights.
@@ -725,7 +724,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
     /// Reduce a structural/non-magnetic mesh.
     ///
     /// The mesh is always Gamma-centered, matching [`crate::gen_kmesh`]; use
-    /// `cryspglib::stabilized_reciprocal_mesh` directly for a shifted
+    /// `cryspglib::SymmetryOps::irreducible_mesh` directly for a shifted
     /// (Monkhorst-Pack) mesh. `time_reversal=true` is an explicit assertion
     /// about the Hamiltonian; for magnetic order use
     /// [`Self::magnetic_irreducible_kmesh`] with site moments.
@@ -755,24 +754,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
             cryspglib_fields(parameters.external_fields),
             parameters.field_tolerance,
         )?;
-        let rotations = effective_operations
-            .iter()
-            .map(|operation| {
-                if operation.time_reversal {
-                    operation.rotation.map(|row| row.map(|value| -value))
-                } else {
-                    operation.rotation
-                }
-            })
-            .collect::<Vec<_>>();
-        let stabilized =
-            cryspglib::stabilized_reciprocal_mesh(mesh, [0, 0, 0], false, &rotations, &[])?;
-        let raw = cryspglib::IrMesh {
-            grid_addresses: stabilized.grid_addresses,
-            mapping_table: stabilized.mapping_table,
-            num_ir: stabilized.num_ir,
-        };
-        convert_mesh(raw, mesh)
+        convert_mesh(effective_operations.irreducible_mesh(mesh, [0; 3])?, mesh)
     }
 
     /// Mesh reduced by the magnetic operations detected from explicit site
@@ -815,31 +797,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
             cryspglib_fields(parameters.external_fields),
             parameters.field_tolerance,
         )?;
-        let reciprocal_actions = operations
-            .iter()
-            .map(|operation| {
-                if operation.time_reversal {
-                    operation.rotation.map(|row| row.map(|value| -value))
-                } else {
-                    operation.rotation
-                }
-            })
-            .collect::<Vec<_>>();
-        let stabilized = cryspglib::stabilized_reciprocal_mesh(
-            mesh,
-            [0, 0, 0],
-            false,
-            &reciprocal_actions,
-            &[],
-        )?;
-        convert_mesh(
-            cryspglib::IrMesh {
-                grid_addresses: stabilized.grid_addresses,
-                mapping_table: stabilized.mapping_table,
-                num_ir: stabilized.num_ir,
-            },
-            mesh,
-        )
+        convert_mesh(operations.irreducible_mesh(mesh, [0; 3])?, mesh)
     }
 
     /// Reduce a mesh by magnetic moments stored directly on the Atoms.

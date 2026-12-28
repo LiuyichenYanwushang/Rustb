@@ -56,7 +56,9 @@
 //! # }
 //! ```
 
-use crate::crystal_symmetry::{CrystalSymmetryOperation, MagneticCrystalSymmetry, cry_lattice};
+use crate::crystal_symmetry::{
+    CrystalSymmetryOperation, MagneticCrystalSymmetry, corep_summary, cry_lattice,
+};
 use crate::error::{Result, TbError};
 use crate::hamiltonian_symmetry::{
     BasisActionContext, BasisSymmetryRepresentation, HamiltonianSymmetrizationParameters,
@@ -65,9 +67,9 @@ use crate::hamiltonian_symmetry::{
 };
 use crate::ndarray_lapack::eigh_full;
 use crate::{AtomicOrbitalBasis, Gauge, Model, RMatrixData};
-use cryspglib::irrep::magnetic_summary::{
-    MagneticCharacter, MagneticKPointSummary, magnetic_irrep_summary_by_uni,
-};
+use cryspglib::characters::bloch::WaveVector;
+use cryspglib::exact::Phase;
+use cryspglib::irrep::magnetic_summary::{MagneticCharacter, MagneticKPointSummary};
 use cryspglib::irrep::wigner::SettingTransform;
 use ndarray::{Array1, Array2, s};
 use ndarray_linalg::{LeastSquaresSvd, UPLO};
@@ -324,14 +326,14 @@ struct PreparedOperation {
     action: LocalizedBasisAction,
     data_rotation: [[i32; 3]; 3],
     data_translation_modulo: [f64; 3],
-    data_translation_exact: [f64; 3],
+    data_translation_unreduced: [f64; 3],
 }
 
 #[derive(Clone)]
 struct PointOperation {
     prepared_index: usize,
     character_column: usize,
-    lattice_shift_in_data_frame: [f64; 3],
+    setting_phase: Option<Phase>,
 }
 
 #[derive(Clone)]
@@ -608,11 +610,7 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
                 message: format!("target magnetic-group identification failed: {error}"),
             })?;
         let uni = identification.uni_number;
-        let summary =
-            magnetic_irrep_summary_by_uni(uni).map_err(|error| TbError::MagneticIrrepAnalysis {
-                uni,
-                message: format!("{error:?}"),
-            })?;
+        let summary = corep_summary(uni)?;
 
         let input_to_standard = SettingTransform {
             basis: identification.transformation_matrix,
@@ -677,21 +675,19 @@ impl<const SPIN: bool, R: RMatrixData> Model<SPIN, 3, R> {
                         operation_index,
                         reason: error.to_string(),
                     })?;
-                let (data_rotation, data_translation_modulo) = input_to_data
-                    .transform_seitz(&operation.rotation, &operation.translation)
+                let (data_rotation, data_translation_unreduced) = input_to_data
+                    .transform_seitz_unreduced(&operation.rotation, &operation.translation)
                     .ok_or_else(|| TbError::IrrepCalculation {
                         message: format!(
                             "operation {operation_index} cannot be transformed to the irrep data-Hall frame"
                         ),
                     })?;
-                let data_translation_exact =
-                    exact_transformed_translation(&input_to_data, &operation, &data_rotation);
                 Ok(PreparedOperation {
                     operation,
                     action,
                     data_rotation,
-                    data_translation_modulo,
-                    data_translation_exact,
+                    data_translation_modulo: data_translation_unreduced.map(|x| x.rem_euclid(1.)),
+                    data_translation_unreduced,
                 })
             })
             .collect::<Vec<Result<_>>>()
@@ -867,22 +863,6 @@ fn validate_options(options: &IrrepCalculationOptions) -> Result<()> {
     Ok(())
 }
 
-fn exact_transformed_translation(
-    transform: &SettingTransform,
-    operation: &CrystalSymmetryOperation,
-    data_rotation: &[[i32; 3]; 3],
-) -> [f64; 3] {
-    std::array::from_fn(|row| {
-        transform.origin[row]
-            - (0..3)
-                .map(|column| f64::from(data_rotation[row][column]) * transform.origin[column])
-                .sum::<f64>()
-            + (0..3)
-                .map(|column| transform.basis[row][column] * operation.translation[column])
-                .sum::<f64>()
-    })
-}
-
 fn row_vector_times_matrix(vector: [f64; 3], matrix: &[[f64; 3]; 3]) -> [f64; 3] {
     std::array::from_fn(|column| (0..3).map(|row| vector[row] * matrix[row][column]).sum())
 }
@@ -899,6 +879,13 @@ fn map_point_operations(
     prepared: &[PreparedOperation],
     tolerance: f64,
 ) -> Result<Vec<PointOperation>> {
+    let (x, y, z, denominator) = point.coords;
+    let k =
+        WaveVector::new([x, y, z].map(i128::from), i128::from(denominator)).map_err(|error| {
+            TbError::IrrepCalculation {
+                message: format!("k point {}: {error}", point.label),
+            }
+        })?;
     point
         .operations
         .iter()
@@ -928,23 +915,33 @@ fn map_point_operations(
             }
             let (prepared_index, candidate) = matches[0];
             let shift = std::array::from_fn(|axis| {
-                candidate.data_translation_exact[axis] - operation.translation[axis]
+                candidate.data_translation_unreduced[axis] - operation.translation[axis]
             });
             if shift
                 .iter()
-                .any(|value| (*value - value.round()).abs() > tolerance)
+                .any(|value| !value.is_finite() || value.abs() >= (1_u64 << 53) as f64 || (*value - value.round()).abs() > tolerance)
             {
                 return Err(TbError::IrrepCalculation {
                     message: format!(
-                        "k point {} operation column {} has a non-integral setting translation shift {shift:?}",
+                        "k point {} operation column {} has an unresolved integer setting translation shift {shift:?}",
                         point.label, operation.column
                     ),
                 });
             }
+            // Rustb sewing carries −k·N, so return to the database representative with +k·N.
+            let setting_phase = if operation.time_reversal {
+                None
+            } else {
+                Some(k.translation_phase(shift.map(|v| v.round() as i64)).map_err(|error| {
+                    TbError::IrrepCalculation {
+                        message: format!("k point {} column {}: {error}", point.label, operation.column),
+                    }
+                })?)
+            };
             Ok(PointOperation {
                 prepared_index,
                 character_column: operation.column,
-                lattice_shift_in_data_frame: shift.map(f64::round),
+                setting_phase,
             })
         })
         .collect()
@@ -964,17 +961,14 @@ fn prepare_formal_coreps<const SPIN: bool>(
     point: &MagneticKPointSummary,
 ) -> Result<Vec<FormalCorep>> {
     point
-        .coreps
-        .iter()
-        .enumerate()
-        .filter(|(_, corep)| {
-            !corep.source_irreps.is_empty()
-                && corep
-                    .source_irreps
-                    .iter()
-                    .all(|source| source.spinor == SPIN)
+        .rows()
+        .filter(|entry| {
+            let sources = &entry.corep().source_irreps;
+            !sources.is_empty() && sources.iter().all(|source| source.spinor == SPIN)
         })
-        .map(|(row, corep)| {
+        .map(|entry| {
+            let row = entry.index();
+            let corep = entry.corep();
             let invalid_row = |detail: String| TbError::IrrepCalculation {
                 message: format!(
                     "SG {unitary_sg} k-point {} corep {}: strict summary {detail}",
@@ -988,8 +982,8 @@ fn prepare_formal_coreps<const SPIN: bool>(
             }
             // Keep a slot for every original column. Antiunitary sewing is
             // checked separately, never fitted as a trace (even for a defined zero).
-            let characters = point
-                .character_cells(row)
+            let characters = entry
+                .cells()
                 .map_err(|error| invalid_row(error.to_string()))?
                 .map(|cell| match cell.character() {
                     MagneticCharacter::Unitary(value) => Some(value),
@@ -1056,25 +1050,12 @@ fn calculate_kpoint<const SPIN: bool, R: RMatrixData>(
                 frobenius_norm_difference(&transformed, &reconstructed) / (dimension as f64).sqrt();
             let gram = projected.t().mapv(|value| value.conj()).dot(&projected);
             let unitarity = identity_residual(&gram) / (dimension as f64).sqrt();
-            let value = if summary_operation.time_reversal {
-                None
-            } else {
+            let value = mapped.setting_phase.map(|phase| {
                 let trace = (0..dimension)
                     .map(|index| projected[[index, index]])
                     .sum::<Complex64>();
-                let phase_argument = point
-                    .canonical_coordinate
-                    .iter()
-                    .zip(mapped.lattice_shift_in_data_frame)
-                    .map(|(component, shift)| component * shift)
-                    .sum::<f64>();
-                // x_data=P*x_input+s can change the chosen Seitz representative
-                // by a lattice translation N.  The database representative is
-                // recovered from the exact transformed action by exp(+ik.N).
-                let setting_phase =
-                    Complex64::new(0.0, std::f64::consts::TAU * phase_argument).exp();
-                Some(setting_phase * trace)
-            };
+                phase.to_complex() * trace
+            });
             characters.push(IrrepCharacter {
                 column: summary_operation.column,
                 rotation: summary_operation.rotation,
@@ -1382,6 +1363,8 @@ mod tests {
         Atom, AtomType, AtomicOrbitalBasis, CellShiftAction, NoRMatrix, OrbProj, OrbitalId,
         ScalarSiteBasis, at,
     };
+    use cryspglib::irrep::corep::CorepType;
+    use cryspglib::irrep::magnetic_summary::magnetic_irrep_summary_by_uni;
     use ndarray::{Array2, array};
 
     fn orbital_cubic<const SPIN: bool>(projections: &[OrbProj]) -> Model<SPIN, 3, NoRMatrix> {
@@ -1582,8 +1565,7 @@ mod tests {
 
     #[test]
     fn point_operation_mapping_honors_strict_translation_tolerance() {
-        let summary = magnetic_irrep_summary_by_uni(1).unwrap();
-        let point = &summary.kpoints[0];
+        let point = &p1_gamma_with_antiunitary_first(2);
         let mut prepared: Vec<_> = point
             .operations
             .iter()
@@ -1596,19 +1578,30 @@ mod tests {
                 action: LocalizedBasisAction { sectors: vec![] }, // mapping uses only Seitz data
                 data_rotation: operation.rotation,
                 data_translation_modulo: operation.translation,
-                data_translation_exact: operation.translation,
+                data_translation_unreduced: operation.translation,
             })
             .collect();
-        assert!(map_point_operations(point, &prepared, 1e-12).is_ok());
-        prepared[0].data_translation_modulo[0] += 5e-9;
-        prepared[0].data_translation_exact[0] += 5e-9;
+        let mapped = map_point_operations(point, &prepared, 1e-12).unwrap();
+        assert_eq!(mapped[0].setting_phase, None);
+        assert_eq!(mapped[1].setting_phase, Some(Phase::ONE));
+        prepared[1].data_translation_modulo[0] += 5e-9;
+        prepared[1].data_translation_unreduced[0] += 5e-9;
         assert!(map_point_operations(point, &prepared, 1e-8).is_ok());
         assert!(map_point_operations(point, &prepared, 1e-12).is_err());
-        // Integer lattice shifts remain equivalent even with strict matching.
-        prepared[0].data_translation_modulo = point.operations[0].translation;
-        prepared[0].data_translation_exact[0] = point.operations[0].translation[0] + 1.0;
-        let mapped = map_point_operations(point, &prepared, 1e-12).unwrap();
-        assert_eq!(mapped[0].lattice_shift_in_data_frame, [1.0, 0.0, 0.0]);
+        prepared[1].data_translation_modulo = point.operations[1].translation;
+        let mut third = magnetic_irrep_summary_by_uni(1).unwrap().kpoints.remove(0);
+        third.coords = (1, 0, 0, 3);
+        for shift in [1_i64, -1, (1 << 50) + 1, -(1 << 50) - 1] {
+            prepared[1].data_translation_unreduced[0] = shift as f64;
+            let mapped = map_point_operations(&third, &prepared, 1e-12).unwrap();
+            assert_eq!(mapped[0].prepared_index, 1);
+            assert_eq!(
+                mapped[0].setting_phase,
+                Some(Phase::from_turns(i128::from(shift % 3), 3).unwrap())
+            );
+        }
+        prepared[1].data_translation_unreduced[0] = (1_u64 << 53) as f64;
+        assert!(map_point_operations(&third, &prepared, 1e-12).is_err());
     }
 
     #[test]
@@ -1922,8 +1915,6 @@ mod tests {
 
     #[test]
     fn strict_summary_directly_supplies_complex_type_c_operation_columns() {
-        use cryspglib::irrep::corep::CorepType;
-
         let summary = magnetic_irrep_summary_by_uni(54)
             .expect("UNI 54 strict magnetic summary must remain available");
         let point = summary
@@ -1934,12 +1925,10 @@ mod tests {
         let formal = prepare_formal_coreps::<true>(summary.unitary_sg, point)
             .expect("strict summary columns must be directly consumable");
         let type_c = point
-            .coreps
-            .iter()
-            .filter(|corep| {
-                corep.corep_type == CorepType::C
-                    && corep.source_irreps.iter().all(|source| source.spinor)
-            })
+            .rows()
+            .filter(|entry| entry.wigner_type() == Some(CorepType::C))
+            .map(|entry| entry.corep())
+            .filter(|corep| corep.source_irreps.iter().all(|source| source.spinor))
             .collect::<Vec<_>>();
         assert!(
             !type_c.is_empty(),
@@ -1966,6 +1955,69 @@ mod tests {
                 if !operation.time_reversal {
                     assert_eq!(character, corep.characters[column]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fourfold_screw_spinors_fit_as_one_distinct_pair() {
+        for (uni, pair, screw_trace) in [
+            (767, [2, 4], 2.),
+            (775, [2, 4], 2.),
+            (799, [3, 5], -2.),
+            (807, [3, 5], -2.),
+        ] {
+            let summary = corep_summary(uni).unwrap();
+            for k in ["Z", "T"] {
+                let point = summary.kpoints.iter().find(|p| p.label == k).unwrap();
+                let formal = prepare_formal_coreps::<true>(summary.unitary_sg, point).unwrap();
+                assert_eq!(formal.len(), 3);
+                let expected = pair.map(|n| format!("{k}{n}"));
+                let row = point
+                    .rows()
+                    .find(|r| {
+                        r.wigner_type() == Some(CorepType::C)
+                            && r.corep()
+                                .source_irreps
+                                .iter()
+                                .map(|s| s.ml)
+                                .eq(expected.iter().map(String::as_str))
+                    })
+                    .unwrap();
+                // The transverse C₂ traces cancel; the two axial eigenvalues coincide.
+                let characters = point
+                    .operations
+                    .iter()
+                    .map(|op| IrrepCharacter {
+                        column: op.column,
+                        rotation: op.rotation,
+                        translation: op.translation,
+                        time_reversal: op.time_reversal,
+                        value: (!op.time_reversal).then(|| {
+                            Complex64::from(match (op.rotation[2][2], op.rotation[0][0]) {
+                                (-1, _) => 0.,
+                                (1, 1) => 2.,
+                                (1, -1) => screw_trace,
+                                _ => panic!("unexpected SG 20 rotation"),
+                            })
+                        }),
+                        subspace_leakage: 0.,
+                        projected_unitarity_residual: 0.,
+                    })
+                    .collect::<Vec<_>>();
+                let fit = fit_corepresentations(
+                    &formal,
+                    &characters,
+                    2,
+                    &IrrepCalculationOptions::default(),
+                )
+                .unwrap();
+                assert!(
+                    fit.diagnostics.is_empty(),
+                    "UNI {uni} {k}: {:?}",
+                    fit.diagnostics
+                );
+                assert_eq!(fit.label, row.corep().label);
             }
         }
     }
@@ -2147,7 +2199,8 @@ mod tests {
                     // Check each fitted row against the original strict table,
                     // not just the number of coreps accepted in each spin sector.
                     let mut fitted = coreps.iter();
-                    for (row, source) in point.coreps.iter().enumerate() {
+                    for (row, entry) in point.rows().enumerate() {
+                        let source = &point.coreps[row];
                         let first = source.source_irreps.first().unwrap_or_else(|| {
                             panic!("UNI {uni} k-point {} row {row} has no source", point.label)
                         });
@@ -2163,6 +2216,26 @@ mod tests {
                         let formal = fitted.next().expect("missing formal corep");
                         assert_eq!(formal.label, source.label);
                         assert_eq!(formal.dimension, source.dim);
+                        if let Some(kind) = entry.wigner_type() {
+                            let expected = match kind {
+                                CorepType::A => 1.0,
+                                CorepType::B => 4.0,
+                                CorepType::C => 2.0,
+                            };
+                            let norm = formal
+                                .characters
+                                .iter()
+                                .flatten()
+                                .map(|z| z.norm_sqr())
+                                .sum::<f64>()
+                                / point.unitary_order as f64;
+                            assert!(
+                                (norm - expected).abs() < 1e-8,
+                                "UNI {uni} {} {} {kind:?}: restriction norm {norm}, expected {expected}",
+                                point.label,
+                                formal.label
+                            );
+                        }
                         let cells = point.character_cells(row).unwrap();
                         assert_eq!(formal.characters.len(), cells.len());
                         for (column, cell) in cells.enumerate() {
@@ -2188,7 +2261,7 @@ mod tests {
         );
         assert_eq!(summaries, 1651);
         assert_eq!(points, 10390);
-        assert_eq!(formal_coreps, 52793);
+        assert_eq!(formal_coreps, 52_785);
     }
 
     #[test]
